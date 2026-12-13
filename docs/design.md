@@ -1640,7 +1640,7 @@ id로, lane event의 `session_id`·shim의 `CAUCUS_SESSION_ID`와 같다 — 행
 ← {"id":"l1","result":{"type":"ok"}}
 ← {"id":"l1","event":{"session_id":"…","panel_id":"…","agent_id":"…","agent_name":"worker-1",
     "role":"worker","index":3,"lane_event":{"kind":{"kind":"turn_completed"},"ts":"…"},
-    "transcript_path":"/…/conv.jsonl"}}
+    "transcript_path":"/…/conv.jsonl","host":"local"}}
 ← {"id":"l1","error":{"code":"events_lost","message":"..."}}
 ```
 
@@ -1648,6 +1648,9 @@ id로, lane event의 `session_id`·shim의 `CAUCUS_SESSION_ID`와 같다 — 행
   `lane_event`는 manifest JSON의 `lane_events` 항목과 같은 모양이다.
 - `transcript_path`는 그 event가 persist될 때 manifest가 알던 트랜스크립트 경로다.
   `turn_completed`에서는 방금 끝난 턴의 트랜스크립트라, 클라이언트는 그때 스냅샷을 뜬다.
+- `host`는 패널이 도는 호스트(`list_hosts` 이름, 이 머신이면 `"local"`)이고
+  `transcript_path`는 그 호스트의 경로다. manifest가 패널을 설치할 때 PTY에서 받아
+  적어 둔다.
 - 구독 콜은 큐에 넣기 전에 lane bus를 구독하고 멀티플렉서는 `ok`로만 답한다(snapshot
   없음). 구독 이전 event는 재생하지 않는다 — manifest JSON에 있다.
 - bus는 4096개(`BUS_CAPACITY`)다. 뒤처지면 `events_lost` 한 줄 뒤 연결이 닫히고,

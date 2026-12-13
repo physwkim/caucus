@@ -41,6 +41,9 @@ pub struct LaneEventRecord {
     /// this event was persisted. On a `TurnCompleted` it is the transcript that
     /// turn just ended in.
     pub transcript_path: Option<PathBuf>,
+    /// The host the panel runs on: a `list_hosts` name, `"local"` for this
+    /// machine. `transcript_path` is a path on that host.
+    pub host: String,
 }
 
 fn bus() -> &'static broadcast::Sender<LaneEventRecord> {

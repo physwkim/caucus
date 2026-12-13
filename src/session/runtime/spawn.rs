@@ -402,10 +402,11 @@ impl Multiplexer {
     fn install_panel(
         &mut self,
         mut panel: Panel,
-        manifest: AgentManifest,
+        mut manifest: AgentManifest,
         worktree_branch: Option<String>,
     ) {
         let panel_id = panel.id;
+        manifest.host = panel.pty.host().map(str::to_owned);
         // Turn-segmented capture spills to `<session>/panels/<panel>.log`
         // (`docs/design.md` §8.5).
         panel.set_capture_log_path(

@@ -1181,6 +1181,11 @@ mod tests {
         })
         .await;
         assert_eq!((back.panels[0].id, back.panels[0].agent_id), (id, agent));
+        assert_eq!(
+            back.manifests[&id].host.as_deref(),
+            Some("box"),
+            "the manifest names the host its panel was installed on"
+        );
         until("its output to replay", || {
             back.pump_all();
             shows(&back, id, "still here")

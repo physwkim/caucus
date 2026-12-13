@@ -92,6 +92,11 @@ pub struct AgentManifest {
     /// Kept once learned: a later signal that omits it does not clear it.
     #[serde(default)]
     pub(crate) transcript_path: Option<PathBuf>,
+    /// The sub-host the panel runs on (a `hosts.toml` name), as its PTY said
+    /// when the panel was installed; `None` for this machine. The paths here
+    /// (`transcript_path`, `worktree_path`) are on that host.
+    #[serde(default)]
+    pub(crate) host: Option<String>,
     /// The agent's most recent mid-turn note (`caucus signal note`), rendered
     /// as `[kind] body`. The full history is in the lane events; this scalar
     /// is the display convenience `list_panels` surfaces, like `last_message`.
@@ -145,6 +150,7 @@ impl AgentManifest {
             claude_session_id: None,
             conversation_started: false,
             transcript_path: None,
+            host: None,
             last_note: None,
             last_notification: None,
             published: 0,
@@ -623,6 +629,10 @@ fn to_disk(manifest: &mut AgentManifest, session_root: &Path) -> Result<(), Mani
             index,
             lane_event: event.clone(),
             transcript_path: manifest.transcript_path.clone(),
+            host: manifest
+                .host
+                .clone()
+                .unwrap_or_else(|| crate::config::hosts::LOCAL_HOST.to_owned()),
         });
     }
     manifest.published = manifest.lane_events.len();
@@ -1479,6 +1489,35 @@ mod tests {
         assert_eq!((got[0].index, got[1].index), (0, 1));
         assert_eq!(got[1].agent_id, manifest.agent_id);
         assert_eq!(got[1].role, "reviewer");
+    }
+
+    /// A lane record names the panel's host, `local` for this machine, and
+    /// the manifest keeps it on disk.
+    #[test]
+    fn a_published_event_names_its_host() {
+        let mut rx = super::super::lane_bus::subscribe();
+        let tmp = TempDir::new().unwrap();
+        let mut here = fresh_manifest();
+        write(&mut here, tmp.path(), None).unwrap();
+        let mut there = fresh_manifest();
+        there.host = Some("box".into());
+        write(&mut there, tmp.path(), None).unwrap();
+
+        let host = |m: &AgentManifest, rx: &mut _| {
+            let got = published_for(rx, m.session_id);
+            got.iter()
+                .find(|r| r.agent_id == m.agent_id)
+                .map(|r| r.host.clone())
+        };
+        assert_eq!(host(&here, &mut rx).as_deref(), Some("local"));
+        let mut rx = super::super::lane_bus::subscribe();
+        let removed = LaneEventKind::WorktreeRemoved {
+            path: PathBuf::from("/tmp/wt"),
+        };
+        let mut loaded = read(tmp.path(), there.agent_id).unwrap();
+        assert_eq!(loaded.host.as_deref(), Some("box"));
+        write(&mut loaded, tmp.path(), Some(LaneEvent::now(removed))).unwrap();
+        assert_eq!(host(&loaded, &mut rx).as_deref(), Some("box"));
     }
 
     /// An event whose write failed is not published; the next successful
