@@ -704,6 +704,14 @@ fn run_role(cmd: RoleCommand) -> Result<ExitCode> {
                 );
                 println!("permission_mode: {}", spec.permission_mode);
                 println!("allowed_tools:   {}", spec.allowed_tools_csv());
+                match &spec.tools {
+                    Some(tools) => println!("tools:           {}", tools.join(",")),
+                    None => println!("tools:           (CLI default)"),
+                }
+                if let Some(path) = &spec.mcp_config {
+                    println!("mcp_config:      {}", path.display());
+                }
+                println!("strict_mcp:      {}", spec.strict_mcp_config);
                 println!("prompt_template: {}", spec.system_prompt_template);
                 Ok(ExitCode::SUCCESS)
             }

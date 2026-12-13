@@ -456,10 +456,22 @@ in-band로 응답할 길이 없다(이것이 정확히 caucus가 피하려는 st
 
 따라서:
 
-- **실제 안전 경계는 tool allowlist 하나다.** agent가 *할 수 있는* 일은 role의
-  `allowed_tools`(claude `--allowedTools`/`--disallowedTools`)로만 제한된다 —
-  대화형 승인 게이트가 아니다. `Edit`/`Write`/`Bash`가 없는 `reviewer`는 파일을
-  바꿀 수 없다. allowlist를 보안 경계로 취급하라.
+- **`allowed_tools`는 경계가 아니다.** claude `--allowedTools`는 "프롬프트 없이
+  실행할 tool" 목록이라, 모든 프롬프트를 건너뛰는 패널에선 아무것도 막지 않는다 —
+  `Edit`/`Write`/`Bash`가 `allowed_tools`에 없는 내장 `reviewer`도 그 tool을 쓸 수
+  있다. tool을 *빼앗는* 것은 role의 선택 필드다:
+  - `tools = [...]` → `claude --tools <csv>`: agent가 가진 built-in tool 전체. `[]`는
+    `--tools ""`(built-in 없음). 생략하면 플래그 없음(CLI 기본 집합).
+  - `mcp_config = "<path>"` → `claude --mcp-config <path>`: repo root 기준 상대 경로
+    (절대 경로 가능). spawn 시 파일이 없으면 spawn 에러, sub-host에서는 거부(이
+    호스트의 파일이므로). main 패널에선 caucus 서버 config와 같은 `--mcp-config`
+    뒤에 붙는다.
+  - `strict_mcp_config = true` → `claude --strict-mcp-config`: `--mcp-config` 외의
+    사용자·프로젝트 MCP 설정을 무시.
+  - sub-agent의 `--disallowedTools AskUserQuestion`은 그대로 붙는다. `Task`는
+    `tools`에서도 제거된다(I-7). codex에는 대응 플래그가 없으므로 이 필드 중 하나라도
+    둔 role은 codex로 spawn되지 않는다(role 자체의 `agent_cli`든 override든 spawn 에러).
+  - 내장 role은 이 필드를 두지 않으므로 argv가 이전과 같다.
 - **`permission_mode`는 여기서 승인 게이트가 아니다.** claude에는 여전히
   `--permission-mode`로 전달되어 *행동* 효과는 남지만(특히 `plan`은 편집보다 계획
   우선), skip 플래그 위에 확인 단계를 더하지 않는다. `default` role도 허용된
@@ -469,8 +481,9 @@ in-band로 응답할 길이 없다(이것이 정확히 caucus가 피하려는 st
   else 가지)은 비프로덕션 fallback이다 — skip 플래그가 꺼졌을 때만 적용되는데
   라이브 spawn 경로는 그런 적이 없다.
 
-요지: caucus는 *신뢰하는* 저장소에서 돌리고, `allowed_tools`(+ execute-phase
-role의 패널별 worktree 격리)를 경계로 삼는다. 동작별 human-in-the-loop 확인은 없다.
+요지: caucus는 *신뢰하는* 저장소에서 돌리고, role의 `tools`/`mcp_config`/
+`strict_mcp_config`(+ execute-phase role의 패널별 worktree 격리)를 경계로 삼는다.
+동작별 human-in-the-loop 확인은 없다.
 
 ### 6.1 System prompt template (claw-code 4-제약 + role-specific)
 

@@ -55,6 +55,12 @@ pub struct RoleEntry {
     pub agent_cli: AgentCli,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub mcp_config: Option<PathBuf>,
+    #[serde(default)]
+    pub strict_mcp_config: bool,
 }
 
 fn default_permission_mode() -> String {
@@ -114,7 +120,7 @@ impl RolesConfig {
     /// Convert into [`RoleSpec`]s.
     ///
     /// The forbidden `Task` tool (`docs/design.md` §0 #13, Invariant I-7) is
-    /// stripped from every role's `allowed_tools` here, with a `warn!` per
+    /// stripped from every role's `allowed_tools` and `tools` here, with a `warn!` per
     /// offending role — a nested in-session sub-agent would be invisible to
     /// caucus, so it never reaches a spawned agent's allowlist.
     pub fn into_specs(self) -> Vec<RoleSpec> {
@@ -122,6 +128,7 @@ impl RolesConfig {
             .into_iter()
             .map(|(name, entry)| {
                 let allowed_tools = strip_task(&name, entry.allowed_tools);
+                let tools = entry.tools.map(|tools| strip_task(&name, tools));
                 RoleSpec {
                     name,
                     description: entry.description,
@@ -130,6 +137,9 @@ impl RolesConfig {
                     system_prompt_template: entry.system_prompt_template,
                     agent_cli: entry.agent_cli,
                     model: entry.model,
+                    tools,
+                    mcp_config: entry.mcp_config,
+                    strict_mcp_config: entry.strict_mcp_config,
                 }
             })
             .collect()
@@ -194,6 +204,9 @@ mod tests {
                     system_prompt_template: "g/backend.md".into(),
                     agent_cli: AgentCli::Claude,
                     model: None,
+                    tools: None,
+                    mcp_config: None,
+                    strict_mcp_config: false,
                 },
             )]),
             closed: None,
@@ -208,6 +221,9 @@ mod tests {
                     system_prompt_template: "p/backend.md".into(),
                     agent_cli: AgentCli::Claude,
                     model: None,
+                    tools: None,
+                    mcp_config: None,
+                    strict_mcp_config: false,
                 },
             )]),
             closed: None,
@@ -232,6 +248,26 @@ mod tests {
             global.override_with(parse("closed = [\"main\"]")).closed,
             Some(vec!["main".to_string()])
         );
+    }
+
+    /// The tool-restriction keys parse, and `Task` is stripped from `tools`
+    /// as from `allowed_tools` (Invariant I-7).
+    #[test]
+    fn parses_a_tool_restriction() {
+        let cfg: RolesConfig = toml::from_str(
+            r#"
+                [roles.bl-daq]
+                system_prompt_template = "roles/worker.md"
+                tools = ["Task"]
+                mcp_config = "gate/daq.json"
+                strict_mcp_config = true
+            "#,
+        )
+        .unwrap();
+        let spec = cfg.into_specs().remove(0);
+        assert_eq!(spec.tools, Some(Vec::new()));
+        assert_eq!(spec.mcp_config, Some(PathBuf::from("gate/daq.json")));
+        assert!(spec.strict_mcp_config);
     }
 
     #[test]

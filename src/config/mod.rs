@@ -111,6 +111,9 @@ pub fn embedded_defaults() -> Vec<RoleSpec> {
             system_prompt_template: format!("roles/{name}.md"),
             agent_cli: cli,
             model: model.map(str::to_string),
+            tools: None,
+            mcp_config: None,
+            strict_mcp_config: false,
         }
     }
     vec![
@@ -244,6 +247,9 @@ impl From<Vec<RoleSpec>> for RolesConfig {
                     system_prompt_template: s.system_prompt_template,
                     agent_cli: s.agent_cli,
                     model: s.model,
+                    tools: s.tools,
+                    mcp_config: s.mcp_config,
+                    strict_mcp_config: s.strict_mcp_config,
                 },
             );
         }

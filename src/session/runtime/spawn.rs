@@ -256,11 +256,27 @@ impl Multiplexer {
         // names a role on the fly and defines it with an inline prompt. A
         // closed role set refuses both, and any override of a registered role;
         // every spawn path passes here, so none can bypass it.
-        let spec =
+        let mut spec =
             match self.admit_role(role, agent_cli, model.as_deref(), inline_prompt.is_some())? {
                 Admission::Registered(s) => s.clone(),
                 Admission::AdHoc => self.generic_role_spec(role),
             };
+
+        // A role's MCP config is a file on this host, named relative to the
+        // repo root: resolve it here, where a worktree cwd cannot change what
+        // it names, and refuse a sub-host, where it does not exist.
+        if let Some(path) = &spec.mcp_config {
+            if remote.is_some() {
+                anyhow::bail!(
+                    "role '{role}' names an MCP config file on this host; it cannot run on a sub-host"
+                );
+            }
+            let path = self.session.repo_path.join(path);
+            if !path.is_file() {
+                anyhow::bail!("role '{role}': MCP config {} not found", path.display());
+            }
+            spec.mcp_config = Some(path);
+        }
 
         // The role's system prompt. An inline prompt (a free-form role's
         // instructions) wins outright and replaces the template; otherwise the
@@ -310,7 +326,7 @@ impl Multiplexer {
             session_dir,
             sock_path: Some(sock_path),
             // Panels are non-interactive for the agent's own prompts; the
-            // role allowlist remains the real boundary (`SpawnRequest` doc).
+            // role's tool restriction is the boundary (`SpawnRequest` doc).
             skip_permissions: true,
             mcp_config_path,
             resume_session_id,
@@ -733,6 +749,9 @@ impl Multiplexer {
                 system_prompt_template: "roles/worker.md".to_string(),
                 agent_cli: AgentCli::Claude,
                 model: Some("sonnet".to_string()),
+                tools: None,
+                mcp_config: None,
+                strict_mcp_config: false,
             });
         // The label is the caller's, the defaults are worker's.
         spec.name = role.to_string();
@@ -945,7 +964,30 @@ mod tests {
         assert!(mux.panels().is_empty(), "a refused spawn launches no panel");
     }
 
-    /// A free-form (non-preset) role label resolves to the generic `worker`
+    /// A role naming an MCP config file that is not there fails its spawn
+    /// with the resolved path, instead of a panel whose claude exits on it.
+    #[tokio::test]
+    async fn a_missing_role_mcp_config_fails_the_spawn() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".caucus")).unwrap();
+        std::fs::write(
+            tmp.path().join(".caucus").join("roles.toml"),
+            "[roles.gated]\n\
+             system_prompt_template = \"roles/worker.md\"\n\
+             mcp_config = \"gate/absent.json\"\n",
+        )
+        .unwrap();
+        let mut mux = mux(&tmp);
+        let err = mux.spawn_panel("gated", None, None, None).unwrap_err();
+        let expected = tmp.path().join("gate/absent.json");
+        assert!(
+            format!("{err:#}").contains(&format!("{} not found", expected.display())),
+            "{err:#}"
+        );
+        assert!(mux.panels().is_empty());
+    }
+
+    /// A free-form (non-preset) role label resolves to the generic `worker`    /// A free-form (non-preset) role label resolves to the generic `worker`
     /// defaults under that label — so the main worker can name a role caucus
     /// has never heard of and pair it with an inline prompt.
     #[tokio::test]

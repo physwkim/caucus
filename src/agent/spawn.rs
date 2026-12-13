@@ -84,8 +84,9 @@ pub struct SpawnRequest {
     #[allow(clippy::struct_field_names)]
     pub sock_path: Option<PathBuf>,
     /// When `true`, pass the backend CLI's "skip every permission prompt"
-    /// flag. The role's `allowed_tools` allowlist remains the real safety
-    /// boundary; this only suppresses interactive confirmations that would
+    /// flag, which also makes `allowed_tools` (an auto-approve list) moot: the
+    /// role's `tools` / `mcp_config` / `strict_mcp_config` are what restrict
+    /// the agent. This only suppresses interactive confirmations that would
     /// otherwise stall an agent inside a non-interactive panel.
     pub skip_permissions: bool,
     /// Path to an MCP-config JSON to register with the backend CLI
@@ -131,6 +132,9 @@ impl Default for SpawnRequest {
                 system_prompt_template: String::new(),
                 agent_cli: AgentCli::Claude,
                 model: None,
+                tools: None,
+                mcp_config: None,
+                strict_mcp_config: false,
             },
             agent_name: String::new(),
             agent_cli_override: None,
@@ -335,10 +339,11 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
 
 /// `claude` argv: `--model`, `--permission-mode`, `--allowedTools`,
 /// `--append-system-prompt <text>` for the role's system prompt, optionally
-/// `--dangerously-skip-permissions`, `--mcp-config <path>` for the main
-/// worker panel (so its claude loads the caucus MCP server),
-/// `--disallowedTools AskUserQuestion` for every sub-agent panel, and
-/// `--resume <id>` on the resume launch path.
+/// `--dangerously-skip-permissions`, `--mcp-config <path>...` for the main
+/// worker panel's caucus server and the role's own config,
+/// `--disallowedTools AskUserQuestion` for every sub-agent panel, the role's
+/// `--tools` / `--strict-mcp-config` when it sets them, and `--resume <id>` on
+/// the resume launch path.
 fn claude_args(
     role: &RoleSpec,
     model: Option<&str>,
@@ -370,6 +375,12 @@ fn claude_args(
         args.push("--allowedTools".into());
         args.push(tools.into());
     }
+    // `--allowedTools` only skips prompts, which every panel skips already;
+    // `--tools` is what takes a built-in tool away. An empty list is `""`.
+    if let Some(tools) = &role.tools {
+        args.push("--tools".into());
+        args.push(tools.join(",").into());
+    }
     // No human sits at a sub-agent's panel: an AskUserQuestion chooser would
     // stall it `Working` with no turn signal (§8.3). Disallow the tool; the
     // question contract (`build_command`) has the model ask in plain text and
@@ -383,9 +394,18 @@ fn claude_args(
     if skip_permissions {
         args.push("--dangerously-skip-permissions".into());
     }
-    if let Some(path) = mcp_config {
+    if role.strict_mcp_config {
+        args.push("--strict-mcp-config".into());
+    }
+    // `--mcp-config` takes several values; it stays last so nothing after it
+    // is read as one.
+    let mcp_configs: Vec<&std::path::Path> = mcp_config
+        .into_iter()
+        .chain(role.mcp_config.as_deref())
+        .collect();
+    if !mcp_configs.is_empty() {
         args.push("--mcp-config".into());
-        args.push(path.into());
+        args.extend(mcp_configs.into_iter().map(OsString::from));
     }
     args
 }
@@ -512,6 +532,15 @@ fn codex_args(
 /// (Invariant I-5); this function produces the [`PtyCommand`] and the fresh
 /// [`AgentManifest`] that the panel owner consumes.
 pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> {
+    // codex has no flag for any of them; spawning without would hand the
+    // agent the tools its role takes away.
+    if request.effective_cli() == AgentCli::Codex && request.role.restricts_tools() {
+        return Err(SpawnError::Spawn(format!(
+            "role `{}` restricts tools (`tools` / `mcp_config` / `strict_mcp_config`), \
+             which only the claude backend enforces",
+            request.role.name
+        )));
+    }
     let panel_id = PanelId::new();
     let command = build_command(request, panel_id);
     let cli = request.effective_cli();
@@ -550,6 +579,9 @@ mod tests {
             system_prompt_template: "roles/reviewer.md".into(),
             agent_cli: AgentCli::Claude,
             model: Some("opus".into()),
+            tools: None,
+            mcp_config: None,
+            strict_mcp_config: false,
         }
     }
 
@@ -1155,6 +1187,113 @@ mod tests {
         let args = args_of(&cmd);
         assert!(args.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
         assert!(!args.contains(&"--sandbox".to_string()));
+    }
+
+    /// No role caucus ships sets a tool restriction, so their argv carries
+    /// none of its flags: behaviour stays what `--allowedTools` gave before.
+    #[test]
+    fn shipped_roles_pass_no_tool_restriction_flags() {
+        for spec in crate::config::embedded_defaults() {
+            let req = SpawnRequest {
+                role: spec.clone(),
+                agent_name: "x-1".into(),
+                ..SpawnRequest::default()
+            };
+            let args = args_of(&build_command(&req, PanelId::new()));
+            for flag in ["--tools", "--strict-mcp-config", "--mcp-config"] {
+                assert!(
+                    !args.iter().any(|a| a == flag),
+                    "role {} passes {flag}: {args:?}",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    /// A restricting role passes `--tools` (empty list as `""`), then
+    /// `--strict-mcp-config`, then its config as the last `--mcp-config`.
+    #[test]
+    fn claude_argv_carries_the_role_tool_restriction() {
+        let mut r = role();
+        r.tools = Some(Vec::new());
+        r.mcp_config = Some(PathBuf::from("/srv/gate/daq.json"));
+        r.strict_mcp_config = true;
+        let req = SpawnRequest {
+            role: r,
+            agent_name: "bl-daq-1".into(),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert!(args.windows(2).any(|w| w == ["--tools", ""]), "{args:?}");
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert_eq!(
+            args[args.len() - 2..],
+            ["--mcp-config".to_string(), "/srv/gate/daq.json".to_string()]
+        );
+
+        let mut named = role();
+        named.tools = Some(vec!["Read".into(), "Grep".into()]);
+        let req = SpawnRequest {
+            role: named,
+            agent_name: "x-1".into(),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert!(args.windows(2).any(|w| w == ["--tools", "Read,Grep"]));
+    }
+
+    /// The main worker keeps its caucus server alongside its role's config,
+    /// in one `--mcp-config`, so `--strict-mcp-config` drops neither.
+    #[test]
+    fn claude_main_argv_passes_both_mcp_configs() {
+        let mut r = role();
+        r.mcp_config = Some(PathBuf::from("/srv/gate/main.json"));
+        r.strict_mcp_config = true;
+        let req = SpawnRequest {
+            role: r,
+            agent_name: "main-1".into(),
+            mcp_config_path: Some(PathBuf::from("/tmp/caucus/.mcp.json")),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert_eq!(
+            args[args.len() - 3..],
+            [
+                "--mcp-config".to_string(),
+                "/tmp/caucus/.mcp.json".to_string(),
+                "/srv/gate/main.json".to_string()
+            ]
+        );
+        assert_eq!(args.iter().filter(|a| *a == "--mcp-config").count(), 1);
+    }
+
+    /// codex cannot enforce a tool restriction, so a restricting role does
+    /// not spawn on it — natively or through a backend override.
+    #[test]
+    fn a_tool_restricting_role_does_not_spawn_on_codex() {
+        let mut r = role();
+        r.tools = Some(Vec::new());
+        let overridden = SpawnRequest {
+            role: r.clone(),
+            agent_name: "x-1".into(),
+            agent_cli_override: Some(AgentCli::Codex),
+            ..SpawnRequest::default()
+        };
+        assert!(spawn(&overridden).is_err());
+        r.agent_cli = AgentCli::Codex;
+        let native = SpawnRequest {
+            role: r.clone(),
+            agent_name: "x-1".into(),
+            ..SpawnRequest::default()
+        };
+        assert!(spawn(&native).is_err());
+        let claude = SpawnRequest {
+            role: r,
+            agent_name: "x-1".into(),
+            agent_cli_override: Some(AgentCli::Claude),
+            ..SpawnRequest::default()
+        };
+        assert!(spawn(&claude).is_ok());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Role specification: name, description, allowed tools, permission mode,
 //! prompt template, agent CLI, model. See `docs/design.md` §6.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// Which agent CLI runs in the panel for a given role (`docs/design.md` §0 #9).
@@ -37,8 +39,10 @@ impl AgentCli {
 pub struct RoleSpec {
     pub name: String,
     pub description: String,
-    /// Tool allowlist. `Task` MUST NOT appear here (`docs/design.md` §0 #13,
-    /// Invariant I-7) — `caucus doctor` warns if it does.
+    /// Tools that run without a permission prompt (`claude --allowedTools`).
+    /// Every panel skips prompts anyway, so this restricts nothing; `tools`
+    /// does. `Task` MUST NOT appear here (`docs/design.md` §0 #13, Invariant
+    /// I-7) — `caucus doctor` warns if it does.
     pub allowed_tools: Vec<String>,
     /// `--permission-mode` value passed to the backend CLI verbatim.
     pub permission_mode: String,
@@ -51,6 +55,18 @@ pub struct RoleSpec {
     /// Optional model override. `None` means the CLI's own default tier.
     #[serde(default)]
     pub model: Option<String>,
+    /// The built-in tools the agent has at all (`claude --tools`); empty is
+    /// none. `None` passes no flag, leaving the CLI's default set.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// An MCP config file for the agent (`claude --mcp-config`), relative to
+    /// the repo root unless absolute.
+    #[serde(default)]
+    pub mcp_config: Option<PathBuf>,
+    /// Load MCP servers only from `--mcp-config` (`claude
+    /// --strict-mcp-config`), ignoring user and project MCP config.
+    #[serde(default)]
+    pub strict_mcp_config: bool,
 }
 
 impl RoleSpec {
@@ -59,10 +75,27 @@ impl RoleSpec {
         self.allowed_tools.join(",")
     }
 
-    /// Whether this role's allowlist contains the forbidden `Task` tool
-    /// (Invariant I-7). `caucus doctor` surfaces this.
+    /// Whether this role's `allowed_tools` or `tools` contains the forbidden
+    /// `Task` tool (Invariant I-7). `caucus doctor` surfaces this.
     pub fn allows_task(&self) -> bool {
-        self.allowed_tools.iter().any(|t| t == "Task")
+        self.allowed_tools
+            .iter()
+            .chain(self.tools.iter().flatten())
+            .any(|t| t == "Task")
+    }
+
+    /// Drop `Task` from `allowed_tools` and `tools` (Invariant I-7).
+    pub fn strip_task(&mut self) {
+        self.allowed_tools.retain(|t| t != "Task");
+        if let Some(tools) = &mut self.tools {
+            tools.retain(|t| t != "Task");
+        }
+    }
+
+    /// Whether this role restricts the agent's tools — what only the claude
+    /// backend can enforce.
+    pub fn restricts_tools(&self) -> bool {
+        self.tools.is_some() || self.mcp_config.is_some() || self.strict_mcp_config
     }
 }
 
@@ -79,6 +112,9 @@ mod tests {
             system_prompt_template: format!("roles/{name}.md"),
             agent_cli: AgentCli::Claude,
             model: None,
+            tools: None,
+            mcp_config: None,
+            strict_mcp_config: false,
         }
     }
 
@@ -92,6 +128,12 @@ mod tests {
     fn detects_forbidden_task_tool() {
         assert!(sample("x", &["Read", "Task"]).allows_task());
         assert!(!sample("x", &["Read", "Grep"]).allows_task());
+        let mut restricted = sample("x", &["Read"]);
+        restricted.tools = Some(vec!["Read".into(), "Task".into()]);
+        assert!(restricted.allows_task());
+        restricted.strip_task();
+        assert!(!restricted.allows_task());
+        assert_eq!(restricted.tools, Some(vec!["Read".to_string()]));
     }
 
     #[test]

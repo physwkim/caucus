@@ -404,6 +404,9 @@ mod tests {
                 system_prompt_template: String::new(),
                 agent_cli: AgentCli::Claude,
                 model: None,
+                tools: None,
+                mcp_config: None,
+                strict_mcp_config: false,
             },
             agent_name: "reviewer-r1".into(),
             ..SpawnRequest::default()

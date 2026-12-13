@@ -793,6 +793,39 @@ mod tests {
         }
     }
 
+    /// A role's MCP config is a file on this host, so the role is refused on
+    /// a connected sub-host rather than started there without it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_role_with_an_mcp_config_file_is_refused_on_a_sub_host() {
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".caucus").join("gate")).unwrap();
+        std::fs::write(tmp.path().join(".caucus").join("gate/daq.json"), "{}").unwrap();
+        std::fs::write(
+            tmp.path().join(".caucus").join("roles.toml"),
+            "[roles.gated]\n\
+             system_prompt_template = \"roles/worker.md\"\n\
+             mcp_config = \".caucus/gate/daq.json\"\n",
+        )
+        .unwrap();
+        let (mut mux, mut daemon, _there) = with_host_checkout(&tmp, &host_tmp).await;
+
+        let err = error_of(mux.execute_control(ControlRequest::SpawnRole {
+            role: "gated".into(),
+            placement: Placement {
+                host: Some("box".into()),
+                worktree: false,
+            },
+            model: None,
+            agent_cli: None,
+            prompt: None,
+        }));
+        assert!(err.contains("cannot run on a sub-host"), "{err}");
+        assert!(mux.panels.is_empty());
+        mux.close_hosts().await;
+        daemon.stop().await;
+    }
+
     #[tokio::test]
     async fn spawn_role_on_an_unknown_or_unconnected_host_is_refused() {
         let tmp = TempDir::new().unwrap();

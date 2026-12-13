@@ -69,7 +69,7 @@ impl RoleRegistry {
     ///
     /// Final enforcement point for Invariant I-7 (`docs/design.md` §0 #13):
     /// the forbidden `Task` tool is stripped from every spec's `allowed_tools`
-    /// before it lands in the registry, so no code path can spawn an agent
+    /// and `tools` before it lands in the registry, so no code path can spawn an agent
     /// with `Task` granted even if a spec slipped past the config loader.
     pub fn from_specs<I: IntoIterator<Item = RoleSpec>>(specs: I) -> Self {
         let mut by_name = BTreeMap::new();
@@ -80,7 +80,7 @@ impl RoleRegistry {
                     "stripping forbidden `Task` tool from role allowlist \
                      (design.md §0 #13, Invariant I-7)"
                 );
-                spec.allowed_tools.retain(|t| t != "Task");
+                spec.strip_task();
             }
             by_name.insert(spec.name.clone(), spec);
         }
@@ -198,6 +198,9 @@ mod tests {
             system_prompt_template: format!("roles/{name}.md"),
             agent_cli: AgentCli::Claude,
             model: None,
+            tools: None,
+            mcp_config: None,
+            strict_mcp_config: false,
         }
     }
 

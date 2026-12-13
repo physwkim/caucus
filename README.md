@@ -410,11 +410,13 @@ on a prompt.
 
 The consequences you must account for:
 
-- **The tool allowlist is the only real boundary.** What an agent *can* do is
-  bounded by its role's `allowed_tools` (claude `--allowedTools` /
-  `--disallowedTools`, e.g. a `reviewer` with no `Edit`/`Write`/`Bash` cannot
-  modify files), **not** by interactive approval gating. Treat `allowed_tools`
-  as the security perimeter; pick a role whose tools match the trust you extend.
+- **`allowed_tools` is not a boundary.** It is claude's `--allowedTools`, the
+  tools that run without a prompt, so with every prompt skipped it takes nothing
+  away: a `reviewer` without `Edit`/`Write`/`Bash` there can still use them. A
+  role restricts tools with `tools = [...]` (claude `--tools`; `[]` is none),
+  `mcp_config = "<path>"` (`--mcp-config`, relative to the repo root) and
+  `strict_mcp_config = true` (`--strict-mcp-config`). Only claude enforces
+  these, so such a role does not spawn on codex. The shipped roles set none.
 - **`permission_mode` is not an approval gate here.** For `claude` it is still
   passed (`--permission-mode`), so its *behavioural* effect remains — notably
   `plan` keeps a role planning-first rather than editing — but it adds **no**

@@ -1223,6 +1223,9 @@ mod tests {
             system_prompt_template: "roles/rogue.md".into(),
             agent_cli: AgentCli::Claude,
             model: None,
+            tools: None,
+            mcp_config: None,
+            strict_mcp_config: false,
         };
         // `RoleSpec::allows_task` is the predicate `run` uses for the audit.
         assert!(spec.allows_task());
