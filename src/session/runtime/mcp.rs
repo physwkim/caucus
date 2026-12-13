@@ -2,12 +2,13 @@ use super::spawn_async::Site;
 use super::*;
 use crate::agent::derive_state::DerivedState;
 use crate::config::hosts::LOCAL_HOST;
-use crate::mcp::protocol::Placement;
+use crate::mcp::protocol::{ControlResponse, Placement, SendCondition};
 use crate::mcp::{HostSummary, McpError, McpToolSurface, PanelSummary, ReadPanelMode};
 use crate::panel::lifecycle::PanelState;
 use crate::role::spec::AgentCli;
 use crate::session::id::PanelId;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tracing::warn;
 
 /// A panel's state as `list_panels` reports it: the manifest's derived state
@@ -77,48 +78,9 @@ impl Multiplexer {
 /// the event loop, never concurrently with `pump_all` (Invariant I-5).
 impl McpToolSurface for Multiplexer {
     fn send_keys(&mut self, panel: PanelId, text: &str, enter: bool) -> Result<(), McpError> {
-        // Frame + write through the shared delivery path (see `deliver_text` /
-        // `plan_delivery`): a bracketed paste's submitting `\r` is held out of
-        // the burst and delivered later as a discrete keypress.
-        self.deliver_text(panel, text, enter)?;
-
-        // Delivering a prompt opens a capture turn and flips the panel to
-        // `Working` (`docs/design.md` §4) — only when the line is submitted,
-        // since a partial line is not yet a turn. The commitment is made here
-        // even when the submit is deferred: caucus has decided to submit, and
-        // the deferral is only the mechanical separation the agent needs to
-        // accept the Enter.
-        //
-        // A *local* slash command is not a prompt: it runs entirely inside the
-        // agent client, starts no agent turn, and so fires no Stop hook — the
-        // only other `Working -> Idle` producer. Treating one as work is not
-        // merely cosmetic: `note_prompt_delivered` opens a capture turn, flips
-        // the panel `Working`, **arms a worker watch**, and counts an
-        // outstanding prompt. The watch then reports the command's own screen
-        // to main as a finished task, and nothing ever closes the turn.
-        //
-        // Two kinds, and the difference is what closes them:
-        //  * hook-closed (`/compact`, `/clear`) — a lifecycle hook follows, so
-        //    the panel is *marked*: that marker is the only evidence its open
-        //    turn (if any) is not the command's, which `close_local_command`
-        //    needs to avoid closing a turn some later prompt opened.
-        //  * hookless (`/model`, `/status`, …) — nothing ever arrives. Marking
-        //    would leave a marker no one consumes, which would later suppress a
-        //    legitimate hand-typed `/compact` close, so no marker is recorded.
-        //
-        // Direct typing cannot be classified (keystrokes arrive byte-by-byte,
-        // so the submitted line never exists here) — that path is covered by
-        // the lifecycle hooks and `poll_lost_turns` reconciliation instead.
-        if enter {
-            match classify_local_slash_command(text) {
-                Some(LocalCommandKind::HookClosed) => {
-                    self.local_commands_without_turn.insert(panel);
-                }
-                Some(LocalCommandKind::Hookless) => {}
-                None => self.note_prompt_delivered(panel),
-            }
-        }
-        Ok(())
+        self.send_keys_with(panel, text, enter, None)
+            .map(drop)
+            .map_err(|u| u.error)
     }
 
     fn send_key(&mut self, panel: PanelId, key: &str) -> Result<(), McpError> {
@@ -320,6 +282,153 @@ impl McpToolSurface for Multiplexer {
     }
 }
 
+impl Multiplexer {
+    /// `send_keys` with its turn bookkeeping, carrying a conditional send's
+    /// `waiter` to whatever part of the input is still owed. The waiter comes
+    /// back when nothing is owed (the caller answers it) or with the error.
+    fn send_keys_with(
+        &mut self,
+        panel: PanelId,
+        text: &str,
+        enter: bool,
+        waiter: Option<SendWaiter>,
+    ) -> Result<Option<SendWaiter>, Undelivered> {
+        // Frame + write through the shared delivery path (see `deliver_text` /
+        // `plan_delivery`): a bracketed paste's submitting `\r` is held out of
+        // the burst and delivered later as a discrete keypress.
+        let done = self.deliver_text(panel, text, enter, waiter)?;
+
+        // Delivering a prompt opens a capture turn and flips the panel to
+        // `Working` (`docs/design.md` §4) — only when the line is submitted,
+        // since a partial line is not yet a turn. The commitment is made here
+        // even when the submit is deferred: caucus has decided to submit, and
+        // the deferral is only the mechanical separation the agent needs to
+        // accept the Enter.
+        //
+        // A *local* slash command is not a prompt: it runs entirely inside the
+        // agent client, starts no agent turn, and so fires no Stop hook — the
+        // only other `Working -> Idle` producer. Treating one as work is not
+        // merely cosmetic: `note_prompt_delivered` opens a capture turn, flips
+        // the panel `Working`, **arms a worker watch**, and counts an
+        // outstanding prompt. The watch then reports the command's own screen
+        // to main as a finished task, and nothing ever closes the turn.
+        //
+        // Two kinds, and the difference is what closes them:
+        //  * hook-closed (`/compact`, `/clear`) — a lifecycle hook follows, so
+        //    the panel is *marked*: that marker is the only evidence its open
+        //    turn (if any) is not the command's, which `close_local_command`
+        //    needs to avoid closing a turn some later prompt opened.
+        //  * hookless (`/model`, `/status`, …) — nothing ever arrives. Marking
+        //    would leave a marker no one consumes, which would later suppress a
+        //    legitimate hand-typed `/compact` close, so no marker is recorded.
+        //
+        // Direct typing cannot be classified (keystrokes arrive byte-by-byte,
+        // so the submitted line never exists here) — that path is covered by
+        // the lifecycle hooks and `poll_lost_turns` reconciliation instead.
+        if enter {
+            match classify_local_slash_command(text) {
+                Some(LocalCommandKind::HookClosed) => {
+                    self.local_commands_without_turn.insert(panel);
+                }
+                Some(LocalCommandKind::Hookless) => {}
+                None => self.note_prompt_delivered(panel),
+            }
+        }
+        Ok(done)
+    }
+
+    /// A conditional `send_keys`, from [`Multiplexer::drain_control`]. Refused
+    /// at once when the panel does not meet `condition`; otherwise written as
+    /// any `send_keys`, and answered once nothing of it is owed. Every later
+    /// write of it checks `condition` again, on this same loop, at the tick it
+    /// writes ([`Multiplexer::poll_pending_submits`]).
+    pub(crate) fn begin_send_keys_if(
+        &mut self,
+        panel: PanelId,
+        text: &str,
+        enter: bool,
+        condition: SendCondition,
+        reply: oneshot::Sender<ControlResponse>,
+    ) {
+        if let Err(refused) = self.meets(panel, &condition, false, "nothing was written") {
+            let _ = reply.send(refused);
+            return;
+        }
+        let waiter = SendWaiter {
+            opens_turn: enter && classify_local_slash_command(text).is_none(),
+            condition,
+            reply,
+        };
+        match self.send_keys_with(panel, text, enter, Some(waiter)) {
+            Ok(Some(waiter)) => waiter.answer(ControlResponse::Ok),
+            Ok(None) => {}
+            Err(Undelivered { error, waiter }) => {
+                if let Some(waiter) = waiter {
+                    waiter.answer(ControlResponse::error(error));
+                }
+            }
+        }
+    }
+
+    /// Whether `panel` meets `condition` now, as `list_panels` would report
+    /// it, `working` passing too when `own_working` (the send's own turn put
+    /// it there). The refusal names its state and role, and `written` what of
+    /// the input already reached the PTY.
+    fn meets(
+        &mut self,
+        panel: PanelId,
+        condition: &SendCondition,
+        own_working: bool,
+        written: &str,
+    ) -> Result<(), ControlResponse> {
+        let role = self
+            .panels
+            .iter()
+            .find(|p| p.id == panel)
+            .map(|p| p.role.clone());
+        let (Some(role), Some(state)) = (role, self.reported_state(panel)) else {
+            return Err(ControlResponse::error(McpError::NoSuchPanel(panel)));
+        };
+        let state = state.as_str();
+        let state_ok = (own_working && state == DerivedState::Working.as_str())
+            || condition
+                .states
+                .as_ref()
+                .is_none_or(|states| states.iter().any(|s| s == state));
+        let role_ok = condition.role.as_ref().is_none_or(|r| *r == role);
+        if state_ok && role_ok {
+            return Ok(());
+        }
+        let mut wanted = Vec::new();
+        if let Some(states) = &condition.states {
+            wanted.push(format!("state {}", states.join("|")));
+        }
+        if let Some(r) = &condition.role {
+            wanted.push(format!("role {r}"));
+        }
+        Err(ControlResponse::Refused {
+            message: format!(
+                "send_keys: panel {panel} is {state} with role {role}, not {}; {written}",
+                wanted.join(" and ")
+            ),
+            state: state.to_owned(),
+            role,
+        })
+    }
+
+    /// Answer every conditional send still owed input, dropping that input:
+    /// caucus is shutting down.
+    pub(crate) fn abort_pending_sends(&mut self) {
+        for pending in self.pending_submits.drain(..) {
+            for waiter in pending.stage.into_waiters() {
+                waiter.answer(ControlResponse::error(
+                    "caucus multiplexer is shutting down",
+                ));
+            }
+        }
+    }
+}
+
 /// Floor delay for holding a bracketed paste's submitting Enter before
 /// delivering it as a discrete keypress ([`Multiplexer::poll_pending_submits`]).
 ///
@@ -440,15 +549,66 @@ enum SubmitStage {
     /// order, and framed by [`plan_delivery`] once the mode is on.
     Booting(Vec<HeldText>),
     /// A bracketed paste was written; its submitting `\r` may be written at
-    /// this instant — `now + submit_delay_for(len)` at enqueue time (the hold
-    /// scales with the paste size).
-    Enter(Instant),
+    /// `due` — `now + submit_delay_for(len)` at enqueue time (the hold
+    /// scales with the paste size). One Enter submits every paste written
+    /// since the last, so it answers each of their `waiters`.
+    Enter {
+        due: Instant,
+        waiters: Vec<SendWaiter>,
+    },
+}
+
+impl SubmitStage {
+    fn into_waiters(self) -> Vec<SendWaiter> {
+        match self {
+            Self::Booting(queue) => queue.into_iter().filter_map(|h| h.waiter).collect(),
+            Self::Enter { waiters, .. } => waiters,
+        }
+    }
 }
 
 /// One `deliver_text` call held for a booting panel.
 struct HeldText {
     text: String,
     enter: bool,
+    waiter: Option<SendWaiter>,
+}
+
+/// A conditional `send_keys`'s condition and parked reply. It rides with the
+/// part of its input still owed and is answered once: when the last of that
+/// input is written, or when a check or a write refuses it.
+pub(crate) struct SendWaiter {
+    condition: SendCondition,
+    /// The send opened a turn when its text was written, so caucus itself
+    /// reports the panel `working` from then on: every later check passes
+    /// that state, or the send would refuse its own Enter.
+    opens_turn: bool,
+    reply: oneshot::Sender<ControlResponse>,
+}
+
+impl SendWaiter {
+    /// Whether `panel` still meets this send's condition, for a write after
+    /// its text was accepted.
+    fn still_met(
+        &self,
+        mux: &mut Multiplexer,
+        panel: PanelId,
+        written: &str,
+    ) -> Result<(), ControlResponse> {
+        mux.meets(panel, &self.condition, self.opens_turn, written)
+    }
+
+    fn answer(self, response: ControlResponse) {
+        // A closed channel: the client hung up; nothing to tell.
+        let _ = self.reply.send(response);
+    }
+}
+
+/// A delivery that failed, and the waiter it was carrying, for the caller to
+/// answer.
+pub(crate) struct Undelivered {
+    pub(crate) error: McpError,
+    waiter: Option<SendWaiter>,
 }
 
 /// How `send_keys` should deliver `text` to a panel's PTY, framed for the
@@ -523,68 +683,110 @@ impl Multiplexer {
     /// (`note_prompt_delivered`) — this only writes the bytes and schedules the
     /// deferred submit when one is needed. Input for a panel still booting is
     /// held instead ([`SubmitStage::Booting`]).
+    ///
+    /// A conditional send's `waiter` is stored with whatever stays owed, or
+    /// handed back: in `Ok` when the input is written in full, in the
+    /// [`Undelivered`] on failure.
     pub(crate) fn deliver_text(
         &mut self,
         panel: PanelId,
         text: &str,
         enter: bool,
-    ) -> Result<(), McpError> {
-        let p = self
-            .panels
-            .iter()
-            .find(|p| p.id == panel)
-            .ok_or(McpError::NoSuchPanel(panel))?;
+        waiter: Option<SendWaiter>,
+    ) -> Result<Option<SendWaiter>, Undelivered> {
+        let Some(p) = self.panels.iter().find(|p| p.id == panel) else {
+            return Err(Undelivered {
+                error: McpError::NoSuchPanel(panel),
+                waiter,
+            });
+        };
         let booting = p.state() == PanelState::Spawning && !p.grid().bracketed_paste();
         let held = HeldText {
             text: text.to_owned(),
             enter,
+            waiter,
         };
         let slot = self.pending_submits.iter_mut().find(|s| s.panel == panel);
         match slot.map(|s| &mut s.stage) {
             // Behind input already held, even once a prompt has moved the
             // panel past `Spawning`.
             Some(SubmitStage::Booting(queue)) => queue.push(held),
-            Some(stage) if booting => *stage = SubmitStage::Booting(vec![held]),
+            Some(stage) if booting => {
+                // An Enter owed from before the agent went back to booting is
+                // dropped, as its paste was not seen; its sends are told.
+                let dropped = std::mem::replace(stage, SubmitStage::Booting(vec![held]));
+                for waiter in dropped.into_waiters() {
+                    waiter.answer(ControlResponse::error(
+                        "send_keys: the agent restarted its input before the Enter was written",
+                    ));
+                }
+            }
             None if booting => self.pending_submits.push(PendingSubmit {
                 panel,
                 stage: SubmitStage::Booting(vec![held]),
             }),
-            _ => return self.write_delivery(panel, text, enter),
+            _ => return self.write_delivery(panel, text, enter, held.waiter),
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Write `text` framed for `panel`'s current input mode, deferring a
-    /// bracketed paste's `\r`.
-    fn write_delivery(&mut self, panel: PanelId, text: &str, enter: bool) -> Result<(), McpError> {
-        let p = self
-            .panels
-            .iter_mut()
-            .find(|p| p.id == panel)
-            .ok_or(McpError::NoSuchPanel(panel))?;
+    /// bracketed paste's `\r` and with it `waiter`.
+    fn write_delivery(
+        &mut self,
+        panel: PanelId,
+        text: &str,
+        enter: bool,
+        waiter: Option<SendWaiter>,
+    ) -> Result<Option<SendWaiter>, Undelivered> {
+        let Some(p) = self.panels.iter_mut().find(|p| p.id == panel) else {
+            return Err(Undelivered {
+                error: McpError::NoSuchPanel(panel),
+                waiter,
+            });
+        };
         let plan = plan_delivery(text.as_bytes(), enter, p.grid().bracketed_paste());
-        p.write_input(&plan.bytes)
-            .map_err(|e| McpError::Tool(format!("deliver_text: {e}")))?;
+        if let Err(e) = p.write_input(&plan.bytes) {
+            return Err(Undelivered {
+                error: McpError::Tool(format!("deliver_text: {e}")),
+                waiter,
+            });
+        }
         // A bracketed paste's submitting `\r` was held out of the burst — it
         // must land as a discrete keypress once the agent has ingested the
         // paste, or it is swallowed during the `[Pasted text #N]` commit. The
         // hold scales with the paste size (the commit it races is larger for a
         // bigger paste), so the byte count is threaded through.
         if plan.defer_submit {
-            self.enqueue_submit(panel, text.len());
+            self.enqueue_submit(panel, text.len(), waiter);
+            return Ok(None);
         }
-        Ok(())
+        Ok(waiter)
     }
 
     /// Record a deferred submit for `panel`: its held-back `\r` becomes
     /// writable after [`submit_delay_for`]`(paste_len)` — the hold scales with
     /// the paste size. Replaces any pending submit already queued for the same
-    /// panel (the latest paste wins) so a panel never accrues stale Enters.
-    fn enqueue_submit(&mut self, panel: PanelId, paste_len: usize) {
-        let stage = SubmitStage::Enter(Instant::now() + submit_delay_for(paste_len));
+    /// panel (the latest paste wins) so a panel never accrues stale Enters;
+    /// the one Enter then answers every waiter of the pastes it submits.
+    fn enqueue_submit(&mut self, panel: PanelId, paste_len: usize, waiter: Option<SendWaiter>) {
+        let due = Instant::now() + submit_delay_for(paste_len);
         match self.pending_submits.iter_mut().find(|s| s.panel == panel) {
-            Some(s) => s.stage = stage,
-            None => self.pending_submits.push(PendingSubmit { panel, stage }),
+            Some(s) => {
+                let mut waiters = match &mut s.stage {
+                    SubmitStage::Enter { waiters, .. } => std::mem::take(waiters),
+                    SubmitStage::Booting(_) => Vec::new(),
+                };
+                waiters.extend(waiter);
+                s.stage = SubmitStage::Enter { due, waiters };
+            }
+            None => self.pending_submits.push(PendingSubmit {
+                panel,
+                stage: SubmitStage::Enter {
+                    due,
+                    waiters: waiter.into_iter().collect(),
+                },
+            }),
         }
     }
 
@@ -597,39 +799,101 @@ impl Multiplexer {
         let now = Instant::now();
         let mut still_pending = Vec::with_capacity(self.pending_submits.len());
         for PendingSubmit { panel, stage } in std::mem::take(&mut self.pending_submits) {
-            if let SubmitStage::Enter(due) = stage
-                && due > now
+            if let SubmitStage::Enter { due, .. } = &stage
+                && *due > now
             {
                 still_pending.push(PendingSubmit { panel, stage });
                 continue;
             }
-            let Some(p) = self.panels.iter_mut().find(|p| p.id == panel) else {
+            let Some(p) = self.panels.iter().find(|p| p.id == panel) else {
+                for waiter in stage.into_waiters() {
+                    waiter.answer(ControlResponse::error(McpError::NoSuchPanel(panel)));
+                }
                 continue;
             };
+            let (exited, bracketed) = (p.state() == PanelState::Exited, p.grid().bracketed_paste());
             match stage {
-                SubmitStage::Booting(_) if p.state() == PanelState::Exited => {}
-                SubmitStage::Booting(queue) if p.grid().bracketed_paste() => {
-                    for HeldText { text, enter } in queue {
-                        match self.write_delivery(panel, &text, enter) {
-                            // A bare Enter has no paste to wait behind and
-                            // went inline: its submit reached the PTY now.
-                            Ok(()) if enter && !self.submit_pending(panel) => {
-                                self.note_submit_written(panel)
+                SubmitStage::Booting(queue) if exited => {
+                    for waiter in queue.into_iter().filter_map(|h| h.waiter) {
+                        waiter.answer(ControlResponse::error(format!(
+                            "send_keys: panel {panel} exited before its input was written"
+                        )));
+                    }
+                }
+                SubmitStage::Booting(queue) if bracketed => {
+                    for HeldText {
+                        text,
+                        enter,
+                        waiter,
+                    } in queue
+                    {
+                        if let Some(w) = &waiter
+                            && let Err(refused) = w.still_met(self, panel, "nothing was written")
+                        {
+                            if let Some(w) = waiter {
+                                w.answer(refused);
                             }
-                            Ok(()) => {}
-                            Err(e) => warn!(panel = %panel, error = %e, "held input write failed"),
+                            continue;
+                        }
+                        match self.write_delivery(panel, &text, enter, waiter) {
+                            Ok(done) => {
+                                // A bare Enter has no paste to wait behind and
+                                // went inline: its submit reached the PTY now.
+                                if enter && !self.submit_pending(panel) {
+                                    self.note_submit_written(panel);
+                                }
+                                if let Some(w) = done {
+                                    w.answer(ControlResponse::Ok);
+                                }
+                            }
+                            Err(Undelivered { error, waiter }) => {
+                                warn!(panel = %panel, error = %error, "held input write failed");
+                                if let Some(w) = waiter {
+                                    w.answer(ControlResponse::error(error));
+                                }
+                            }
                         }
                     }
                 }
-                SubmitStage::Enter(_) => match p.write_input(b"\r") {
-                    Ok(()) => self.note_submit_written(panel),
-                    Err(e) => warn!(panel = %panel, error = %e, "deferred submit write failed"),
-                },
+                SubmitStage::Enter { waiters, .. } => self.write_enter(panel, waiters),
                 stage => still_pending.push(PendingSubmit { panel, stage }),
             }
         }
         // Flushing held input above may have queued fresh Enters.
         self.pending_submits.extend(still_pending);
+    }
+
+    /// Write a held-back Enter, unless a send it would submit no longer meets
+    /// its condition: then none of them is submitted, since the one `\r`
+    /// would answer whatever the panel now shows (a chooser takes it as a
+    /// pick).
+    fn write_enter(&mut self, panel: PanelId, waiters: Vec<SendWaiter>) {
+        const WRITTEN: &str = "the text was pasted but its Enter was withheld";
+        let refused = waiters
+            .iter()
+            .find_map(|w| w.still_met(self, panel, WRITTEN).err());
+        let response = match refused {
+            Some(refused) => refused,
+            None => {
+                let written = match self.panels.iter_mut().find(|p| p.id == panel) {
+                    Some(p) => p.write_input(b"\r").map_err(|e| e.to_string()),
+                    None => Err(McpError::NoSuchPanel(panel).to_string()),
+                };
+                match written {
+                    Ok(()) => {
+                        self.note_submit_written(panel);
+                        ControlResponse::Ok
+                    }
+                    Err(e) => {
+                        warn!(panel = %panel, error = %e, "deferred submit write failed");
+                        ControlResponse::error(format!("send_keys: deferred submit: {e}"))
+                    }
+                }
+            }
+        };
+        for waiter in waiters {
+            waiter.answer(response.clone());
+        }
     }
 
     /// Whether `panel` has a submitting `\r` still held back.
@@ -638,7 +902,7 @@ impl Multiplexer {
             s.panel == panel
                 && match &s.stage {
                     SubmitStage::Booting(queue) => queue.iter().any(|h| h.enter),
-                    SubmitStage::Enter(_) => true,
+                    SubmitStage::Enter { .. } => true,
                 }
         })
     }
@@ -729,13 +993,16 @@ mod tests {
         fn enter_at(panel: PanelId, due: Instant) -> Self {
             Self {
                 panel,
-                stage: SubmitStage::Enter(due),
+                stage: SubmitStage::Enter {
+                    due,
+                    waiters: Vec::new(),
+                },
             }
         }
 
         fn due(&self) -> Option<Instant> {
             match self.stage {
-                SubmitStage::Enter(due) => Some(due),
+                SubmitStage::Enter { due, .. } => Some(due),
                 SubmitStage::Booting(_) => None,
             }
         }
@@ -807,11 +1074,11 @@ mod tests {
         let mut mux = mux(&tmp);
         let panel = PanelId::new();
 
-        mux.enqueue_submit(panel, 0);
+        mux.enqueue_submit(panel, 0, None);
         let first_due = mux.pending_submits[0].due();
         assert_eq!(mux.pending_submits.len(), 1);
 
-        mux.enqueue_submit(panel, 0);
+        mux.enqueue_submit(panel, 0, None);
         assert_eq!(mux.pending_submits.len(), 1, "same panel must not stack");
         assert!(
             mux.pending_submits[0].due() >= first_due,
@@ -1113,6 +1380,254 @@ mod tests {
         });
         mux.rebuild_layout_tree();
         id
+    }
+
+    // ── conditional send_keys ──
+
+    /// A cat panel with a manifest, so its state reads as `list_panels` shows
+    /// an agent's (`idle` until a prompt).
+    fn agent_panel(mux: &mut Multiplexer) -> PanelId {
+        use crate::agent::manifest::AgentManifest;
+        let id = push_cat_panel(mux, crate::panel::lifecycle::PanelState::Idle);
+        let mf = AgentManifest::new(
+            mux.session.id,
+            id,
+            "reviewer",
+            "reviewer-1",
+            AgentCli::Claude,
+            None,
+        );
+        mux.manifests.insert(id, mf);
+        id
+    }
+
+    fn pump_for(mux: &mut Multiplexer, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            mux.pump_all();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Turn bracketed paste on, as a TUI agent does, so a send's Enter is held
+    /// back.
+    fn bracket(mux: &mut Multiplexer, id: PanelId) {
+        mux.panels
+            .iter_mut()
+            .find(|p| p.id == id)
+            .unwrap()
+            .write_input(b"\x1b[?2004h\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mux
+            .panels
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .grid()
+            .bracketed_paste()
+        {
+            assert!(Instant::now() < deadline, "bracketed paste never came on");
+            mux.pump_all();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Put a selection menu on `id`'s screen as the scan cache sees it now.
+    fn show_menu(mux: &mut Multiplexer, id: PanelId) {
+        let generation = mux
+            .panels
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .grid()
+            .generation();
+        mux.screen_scan_cache.insert(
+            id,
+            (
+                generation,
+                rounds::ScreenScan {
+                    blocked: Some(rounds::BlockedPrompt::Selection(menu_of(
+                        "Proceed?",
+                        ["Yes", "No"],
+                        0,
+                    ))),
+                    activity: crate::term::ScreenActivity::Unknown,
+                    dialog: false,
+                },
+            ),
+        );
+    }
+
+    /// Make every held-back Enter due now.
+    fn enters_due(mux: &mut Multiplexer) {
+        for s in &mut mux.pending_submits {
+            if let SubmitStage::Enter { due, .. } = &mut s.stage {
+                *due = Instant::now() - Duration::from_millis(1);
+            }
+        }
+    }
+
+    fn when(states: &[&str], role: Option<&str>) -> SendCondition {
+        SendCondition {
+            states: Some(states.iter().map(|s| s.to_string()).collect()),
+            role: role.map(str::to_owned),
+        }
+    }
+
+    fn screen(mux: &Multiplexer, id: PanelId) -> String {
+        let grid = mux.panels.iter().find(|p| p.id == id).unwrap().grid();
+        (0..grid.size().1).map(|row| grid.row_text(row)).collect()
+    }
+
+    fn refused(response: ControlResponse) -> (String, String, String) {
+        match response {
+            ControlResponse::Refused {
+                state,
+                role,
+                message,
+            } => (state, role, message),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Outside its condition, by state or by role, a send writes nothing and
+    /// is refused at once with the state and role the panel had.
+    #[tokio::test]
+    async fn a_conditional_send_outside_its_condition_writes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+
+        let (tx, rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "by role", true, when(&["idle"], Some("bl-main")), tx);
+        let (state, role, message) = refused(rx.await.unwrap());
+        assert_eq!((state.as_str(), role.as_str()), ("idle", "reviewer"));
+        assert!(message.contains("nothing was written"), "{message}");
+
+        show_menu(&mut mux, id);
+        let (tx, rx) = oneshot::channel();
+        mux.begin_send_keys_if(
+            id,
+            "by state",
+            true,
+            when(&["idle", "working"], Some("reviewer")),
+            tx,
+        );
+        let (state, role, _) = refused(rx.await.unwrap());
+        assert_eq!(
+            (state.as_str(), role.as_str()),
+            ("awaiting_selection", "reviewer")
+        );
+
+        pump_for(&mut mux, Duration::from_millis(200));
+        assert!(!screen(&mux, id).contains("by "), "{}", screen(&mux, id));
+        assert!(!mux.submit_pending(id));
+        mux.shutdown();
+    }
+
+    /// With no Enter held back the send is answered as it is written.
+    #[tokio::test]
+    async fn a_conditional_send_written_in_full_is_answered_at_once() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "inline", true, when(&["idle"], None), tx);
+        assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
+        mux.shutdown();
+    }
+
+    /// A held-back Enter is written, and the send answered, only at the tick
+    /// it is due; the `working` the send's own turn put the panel in does not
+    /// count against an `idle`-only condition.
+    #[tokio::test]
+    async fn a_conditional_send_is_answered_when_its_enter_is_written() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "pasted", true, when(&["idle"], None), tx);
+        assert!(mux.submit_pending(id));
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(mux.reported_state(id).unwrap().as_str(), "working");
+
+        pump_for(&mut mux, Duration::from_millis(50));
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
+        assert_eq!(
+            mux.prompt_effect_armed(id),
+            Some(true),
+            "the Enter was written"
+        );
+        mux.shutdown();
+    }
+
+    /// A chooser that opens between the paste and its Enter keeps the Enter
+    /// unwritten (it would pick an option), and the send is refused with the
+    /// state the panel had then.
+    #[tokio::test]
+    async fn an_enter_is_withheld_when_the_panel_changed_under_its_paste() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "pasted", true, when(&["idle", "working"], None), tx);
+        pump_for(&mut mux, Duration::from_millis(50));
+        show_menu(&mut mux, id);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+
+        let (state, _, message) = refused(rx.try_recv().unwrap());
+        assert_eq!(state, "awaiting_selection");
+        assert!(message.contains("Enter was withheld"), "{message}");
+        assert_eq!(mux.prompt_effect_armed(id), Some(false), "no Enter written");
+        assert!(!mux.submit_pending(id));
+        mux.shutdown();
+    }
+
+    /// A send whose panel is killed before its Enter, or that is still owed
+    /// input at shutdown, is told so.
+    #[tokio::test]
+    async fn a_parked_send_is_told_when_its_panel_or_caucus_goes() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let gone = agent_panel(&mut mux);
+        let kept = agent_panel(&mut mux);
+        bracket(&mut mux, gone);
+        bracket(&mut mux, kept);
+        let (tx, mut gone_rx) = oneshot::channel();
+        mux.begin_send_keys_if(gone, "a", true, when(&["idle"], None), tx);
+        let (tx, mut kept_rx) = oneshot::channel();
+        mux.begin_send_keys_if(kept, "b", true, when(&["idle"], None), tx);
+
+        Multiplexer::kill_panel(&mut mux, gone).unwrap();
+        for s in &mut mux.pending_submits {
+            if s.panel == gone
+                && let SubmitStage::Enter { due, .. } = &mut s.stage
+            {
+                *due = Instant::now() - Duration::from_millis(1);
+            }
+        }
+        mux.poll_pending_submits();
+        match gone_rx.try_recv().unwrap() {
+            ControlResponse::Error { message } => {
+                assert!(message.contains("no such panel"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(kept_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        mux.shutdown();
+        match kept_rx.try_recv().unwrap() {
+            ControlResponse::Error { message } => {
+                assert!(message.contains("shutting down"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// `list_panels` and `read_menu` take the blocked prompt from the

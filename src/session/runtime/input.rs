@@ -224,8 +224,8 @@ impl Multiplexer {
         if Some(panel) == self.main_panel_id {
             self.main_compose_since = Some(Instant::now());
         }
-        if let Err(err) = self.deliver_text(panel, text, false) {
-            warn!(panel = %panel, error = %err, "panel paste write failed");
+        if let Err(undelivered) = self.deliver_text(panel, text, false, None) {
+            warn!(panel = %panel, error = %undelivered.error, "panel paste write failed");
         }
     }
 

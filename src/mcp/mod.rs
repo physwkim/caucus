@@ -231,6 +231,18 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
                         "type": "boolean",
                         "description": "Append a newline (submit the line).",
                         "default": false
+                    },
+                    "if_state": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Write only while the panel's list_panels state is one \
+                                        of these, checked at every write including a held-back \
+                                        Enter; otherwise refuse with the actual state."
+                    },
+                    "if_role": {
+                        "type": "string",
+                        "description": "Write only if the panel has this role."
                     }
                 },
                 "required": ["panel", "text"]

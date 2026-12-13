@@ -97,7 +97,10 @@ fn render_response(resp: ControlResponse) -> ToolOutcome {
         ControlResponse::Subscribed { .. } => {
             ToolOutcome::Err("subscribe_events streams; it is not an MCP tool".to_string())
         }
-        ControlResponse::Error { message } => ToolOutcome::Err(message),
+        // Never a `result`: a reply decodes them as errors.
+        ControlResponse::Error { message } | ControlResponse::Refused { message, .. } => {
+            ToolOutcome::Err(message)
+        }
     }
 }
 

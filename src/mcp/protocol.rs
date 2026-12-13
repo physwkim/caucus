@@ -71,6 +71,20 @@ pub struct ControlCall {
     pub params: Value,
 }
 
+/// What a conditional `send_keys` requires of its panel: checked when the
+/// text is written and again whenever caucus writes the rest of it later (a
+/// held-back Enter, input held for a booting agent), on the event loop that
+/// serializes all panel input, so nothing can change the panel between the
+/// check and the write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendCondition {
+    /// The panel's `list_panels` state must be one of these; `None` accepts
+    /// any. Never empty.
+    pub states: Option<Vec<String>>,
+    /// The panel's role must be this; `None` accepts any.
+    pub role: Option<String>,
+}
+
 /// Where `spawn_role` runs a new panel.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Placement {
@@ -85,11 +99,15 @@ pub struct Placement {
 /// [`crate::session::Multiplexer::execute_control`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlRequest {
-    /// Type `text` into a panel's PTY; append a newline when `enter`.
+    /// Type `text` into a panel's PTY; append a newline when `enter`. With a
+    /// `condition` (`if_state` / `if_role`) nothing is written while the panel
+    /// does not meet it, and the reply waits until the whole input, Enter
+    /// included, is written or refused.
     SendKeys {
         panel: PanelId,
         text: String,
         enter: bool,
+        condition: Option<SendCondition>,
     },
     /// Send a single raw key to a panel's PTY — the escape hatch for keys
     /// `SendKeys` text cannot express (`esc`, arrows, `ctrl-*`, `tab`, function
@@ -246,10 +264,38 @@ impl ControlRequest {
                     .ok_or_else(|| "missing string argument `text`".to_string())?
                     .to_string();
                 let enter = args.get("enter").and_then(Value::as_bool).unwrap_or(false);
+                let states = match args.get("if_state") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let states = v
+                            .as_array()
+                            .filter(|a| !a.is_empty())
+                            .and_then(|a| {
+                                a.iter()
+                                    .map(|s| s.as_str().map(str::to_owned))
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                            .ok_or_else(|| {
+                                "`if_state` must be a non-empty array of state names".to_string()
+                            })?;
+                        Some(states)
+                    }
+                };
+                let role = match args.get("if_role") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| "`if_role` must be a string".to_string())?
+                            .to_owned(),
+                    ),
+                };
+                let condition =
+                    (states.is_some() || role.is_some()).then_some(SendCondition { states, role });
                 Ok(Self::SendKeys {
                     panel: panel(args)?,
                     text,
                     enter,
+                    condition,
                 })
             }
             "send_key" => {
@@ -483,6 +529,15 @@ pub enum ControlResponse {
     /// [`ControlReply::response`] sends it as an error.
     #[serde(skip)]
     Error { message: String },
+    /// A conditional `send_keys` found its panel in `state` with `role`,
+    /// outside its condition, and did not write. Never a `result`: sent as an
+    /// [`ErrorCode::ConditionFailed`] error carrying both.
+    #[serde(skip)]
+    Refused {
+        state: String,
+        role: String,
+        message: String,
+    },
 }
 
 impl ControlResponse {
@@ -515,6 +570,18 @@ enum ReplyBody {
 pub struct ReplyError {
     pub code: ErrorCode,
     pub message: String,
+    /// For [`ErrorCode::ConditionFailed`]: the panel as it refused, as
+    /// `state` and `role` beside `code`. Boxed: it is rare, and every reply
+    /// carries the slot.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Box<Refusal>>,
+}
+
+/// The panel a conditional `send_keys` found outside its condition.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Refusal {
+    pub state: String,
+    pub role: String,
 }
 
 /// Why a call failed.
@@ -534,6 +601,11 @@ pub enum ErrorCode {
     /// ends; subscribe again for a fresh snapshot (lane events: backfill from
     /// the manifests by `index`).
     EventsLost,
+    /// A conditional `send_keys`'s panel was not in a required state or role
+    /// when caucus came to write; the error carries both. A refusal at the
+    /// held-back Enter leaves the text written but unsubmitted in the agent's
+    /// input.
+    ConditionFailed,
 }
 
 /// One streamed line: `{"id": ..., "event": ...}`, `id` being the
@@ -553,6 +625,16 @@ impl ControlReply {
             ControlResponse::Error { message } => ReplyBody::Error(ReplyError {
                 code: ErrorCode::Failed,
                 message,
+                refusal: None,
+            }),
+            ControlResponse::Refused {
+                state,
+                role,
+                message,
+            } => ReplyBody::Error(ReplyError {
+                code: ErrorCode::ConditionFailed,
+                message,
+                refusal: Some(Box::new(Refusal { state, role })),
             }),
             response => ReplyBody::Result(response),
         };
@@ -566,6 +648,7 @@ impl ControlReply {
             body: ReplyBody::Error(ReplyError {
                 code,
                 message: message.to_string(),
+                refusal: None,
             }),
         }
     }
@@ -597,6 +680,7 @@ mod tests {
                 panel: id,
                 text: "/clear".into(),
                 enter: true,
+                condition: None,
             }
         );
     }
@@ -1158,7 +1242,78 @@ mod tests {
             Err(ReplyError {
                 code: ErrorCode::Failed,
                 message: "no such panel".into(),
+                refusal: None,
             })
+        );
+    }
+
+    /// `if_state` / `if_role` make a send conditional; either alone does, and
+    /// an empty or non-string state list is refused before anything runs.
+    #[test]
+    fn send_keys_takes_an_optional_condition() {
+        let id = PanelId::new();
+        let call = |extra: Value| {
+            let mut args = json!({"panel": id.to_string(), "text": "hi", "enter": true});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            ControlRequest::from_call("send_keys", &args)
+        };
+        let condition = |req: ControlRequest| match req {
+            ControlRequest::SendKeys { condition, .. } => condition,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            condition(
+                call(json!({"if_state": ["idle", "working"], "if_role": "bl-main"})).unwrap()
+            ),
+            Some(SendCondition {
+                states: Some(vec!["idle".into(), "working".into()]),
+                role: Some("bl-main".into()),
+            })
+        );
+        assert_eq!(
+            condition(call(json!({"if_role": "bl-main"})).unwrap()),
+            Some(SendCondition {
+                states: None,
+                role: Some("bl-main".into()),
+            })
+        );
+        assert_eq!(condition(call(json!({})).unwrap()), None);
+        for bad in [
+            json!({"if_state": []}),
+            json!({"if_state": ["idle", 3]}),
+            json!({"if_role": 1}),
+        ] {
+            assert!(call(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// A refusal travels as a `condition_failed` error naming the state and
+    /// role the panel had.
+    #[test]
+    fn a_refusal_carries_the_panels_state_and_role() {
+        let reply = ControlReply::response(
+            Some("1".into()),
+            ControlResponse::Refused {
+                state: "awaiting_selection".into(),
+                role: "bl-main".into(),
+                message: "not idle".into(),
+            },
+        );
+        let line = serde_json::to_value(&reply).unwrap();
+        assert_eq!(
+            line,
+            json!({"id": "1", "error": {"code": "condition_failed", "message": "not idle",
+                   "state": "awaiting_selection", "role": "bl-main"}})
+        );
+        let back: ControlReply = serde_json::from_value(line).unwrap();
+        assert_eq!(
+            back.into_result().unwrap_err().refusal,
+            Some(Box::new(Refusal {
+                state: "awaiting_selection".into(),
+                role: "bl-main".into(),
+            }))
         );
     }
 

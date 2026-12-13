@@ -1582,7 +1582,26 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
   `subscribed`(`seq`, `panels`).
 - `error.code`: `invalid_request`(JSON 아님·한도 초과·`id` 없음·모르는 method·잘못된
   params — 아무것도 실행 안 됨), `failed`(실행했고 실패), `unavailable`(멀티플렉서
-  종료 중이라 답 없음), `events_lost`(아래 구독이 링보다 뒤처짐).
+  종료 중이라 답 없음), `events_lost`(아래 구독이 링보다 뒤처짐),
+  `condition_failed`(조건부 `send_keys`가 거부됨 — `state`·`role`을 함께 싣는다).
+
+**조건부 `send_keys`.** `if_state`(상태 이름 배열, 비면 안 됨)·`if_role`(문자열) 중
+하나라도 주면 그 패널이 `list_panels`의 `state`·`role`로 조건을 만족할 때만 쓴다.
+판정과 쓰기는 모든 패널 입력을 직렬화하는 이벤트 루프의 같은 실행 안에서 일어나
+사이에 패널이 바뀔 수 없다. 나중에 쓰는 몫 — bracketed paste에서 따로 보내는 제출
+`\r`, 부팅 중인 agent에 쌓아 둔 입력 — 도 쓰는 그 tick에 다시 판정한다. 그 사이
+선택 메뉴가 뜨면 `\r`이 옵션을 고르기 때문이다. 이 send가 연 턴이 패널을
+`working`으로 바꾸므로 나중 판정은 `working`도 통과시킨다. reply는 입력이 `\r`까지
+다 쓰였을 때 `ok`, 거부되면 그때의 상태로 `condition_failed`다. `\r`에서 거부되면
+텍스트는 이미 붙여져 제출되지 않은 채 남는다(메시지에 적힌다). 패널이 사라지거나
+caucus가 종료하면 `failed`로 답한다.
+
+```
+→ {"id":"g1","method":"send_keys","params":{"panel":"<id>","text":"[gate] …","enter":true,
+    "if_state":["idle","working"],"if_role":"bl-main"}}
+← {"id":"g1","error":{"code":"condition_failed","message":"…","state":"awaiting_selection",
+    "role":"bl-main"}}
+```
 
 `subscribe_events`(params 없음)만 연결을 유지한다. MCP 툴이 아니라 제어 소켓에서만
 부를 수 있다. reply의 `panels`는 `list_panels` 행, `seq`는 그 행이 반영한 마지막

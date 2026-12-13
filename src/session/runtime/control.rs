@@ -19,12 +19,22 @@ impl Multiplexer {
     /// [`ControlResponse::Error`] so the main worker sees the message in-band.
     pub fn execute_control(&mut self, request: ControlRequest) -> ControlResponse {
         match request {
-            ControlRequest::SendKeys { panel, text, enter } => {
-                match self.send_keys(panel, &text, enter) {
-                    Ok(()) => ControlResponse::Ok,
-                    Err(err) => ControlResponse::error(err),
-                }
-            }
+            ControlRequest::SendKeys {
+                panel,
+                text,
+                enter,
+                condition: None,
+            } => match self.send_keys(panel, &text, enter) {
+                Ok(()) => ControlResponse::Ok,
+                Err(err) => ControlResponse::error(err),
+            },
+            // Its reply may wait for a held-back Enter; `drain_control` parks
+            // it.
+            ControlRequest::SendKeys {
+                condition: Some(_), ..
+            } => ControlResponse::error(
+                "a conditional send_keys is answered only through the control socket",
+            ),
             ControlRequest::SendKey { panel, key } => match self.send_key(panel, &key) {
                 Ok(()) => ControlResponse::Ok,
                 Err(err) => ControlResponse::error(err),
@@ -139,14 +149,16 @@ impl Multiplexer {
     /// panels, on the same thread that pumps PTYs (Invariant I-5).
     ///
     /// Most requests are answered immediately via
-    /// [`Multiplexer::execute_control`]. Two are deferred.
+    /// [`Multiplexer::execute_control`]. Three are deferred.
     /// `spawn_role(worktree=true)`: its `git worktree add` (on a sub-host, the
     /// push and the daemon's checkout) is slow enough to freeze the
     /// single-threaded loop, so it is deferred off the loop
     /// (`Multiplexer::begin_spawn_role_worktree`) and its reply is sent later
     /// from `Multiplexer::poll_pending_spawns`. `wait` on a busy panel is
     /// parked (`Multiplexer::begin_wait`) and answered from
-    /// `Multiplexer::poll_waits`. `register_round` is
+    /// `Multiplexer::poll_waits`. A conditional `send_keys` whose Enter is
+    /// held back is answered when `Multiplexer::poll_pending_submits` writes
+    /// or refuses it (`Multiplexer::begin_send_keys_if`). `register_round` is
     /// non-blocking in a different way: it acks now and the round is delivered
     /// later by the caucus→main push in [`Multiplexer::poll_worker_watches`].
     pub fn drain_control(&mut self, server: &mut ControlServer) {
@@ -174,6 +186,12 @@ impl Multiplexer {
                     panel,
                     timeout_secs,
                 } => self.begin_wait(panel, timeout_secs, reply),
+                ControlRequest::SendKeys {
+                    panel,
+                    text,
+                    enter,
+                    condition: Some(condition),
+                } => self.begin_send_keys_if(panel, &text, enter, condition, reply),
                 other => {
                     let response = self.execute_control(other);
                     // A dropped reply channel means the control-socket
@@ -240,6 +258,7 @@ mod tests {
                 panel: ghost,
                 text: "hi".into(),
                 enter: true,
+                condition: None,
             },
             ControlRequest::SendKey {
                 panel: ghost,
@@ -292,6 +311,45 @@ mod tests {
         for answer in replies {
             assert!(matches!(answer.await, Ok(ControlResponse::Panels { .. })));
         }
+    }
+
+    /// `drain_control` hands a conditional `send_keys` its reply to answer
+    /// from the delivery; `execute_control`, which cannot hold one, refuses it.
+    #[tokio::test]
+    async fn a_conditional_send_keys_is_answered_from_drain_control() {
+        use crate::mcp::protocol::SendCondition;
+        let tmp = TempDir::new().unwrap();
+        let session = Session::new("test", tmp.path().to_path_buf());
+        let config = Config::load(tmp.path()).unwrap();
+        let (mut mux, _signal, mut control) =
+            Multiplexer::new(session, config, area(), 'a', LaunchMode::Fresh).unwrap();
+        let ghost = PanelId::new();
+        let request = ControlRequest::SendKeys {
+            panel: ghost,
+            text: "hi".into(),
+            enter: true,
+            condition: Some(SendCondition {
+                states: Some(vec!["idle".into()]),
+                role: None,
+            }),
+        };
+        assert!(matches!(
+            mux.execute_control(request.clone()),
+            ControlResponse::Error { .. }
+        ));
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        control
+            .queue_directly()
+            .send(ControlJob { request, reply })
+            .unwrap();
+        mux.drain_control(&mut control);
+        match answer.await.unwrap() {
+            ControlResponse::Error { message } => {
+                assert!(message.contains("no such panel"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        mux.shutdown();
     }
 
     #[tokio::test]

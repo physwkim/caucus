@@ -69,6 +69,7 @@ impl Multiplexer {
         // `persist_record` so the record reflects no half-spawned panels.
         self.abort_pending_spawns();
         self.abort_pending_waits();
+        self.abort_pending_sends();
 
         // Persist the final roster before tearing panels down — this is the
         // record `caucus resume` reads. Worktree directories are removed
