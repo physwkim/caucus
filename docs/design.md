@@ -1579,7 +1579,7 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
 - `id`는 필수 문자열이고 reply에 그대로 돌아온다. 콜로 읽히지 않는 줄이면 `id`를
   최대한 건져서, 못 건지면 `null`로 답한다.
 - `result.type`: `ok` / `panel`(`text`) / `spawned`(`panel`) / `panels`(`panels`) /
-  `subscribed`(`seq`, `panels`).
+  `subscribed`(`session_id`, `seq`, `panels`).
 - `error.code`: `invalid_request`(JSON 아님·한도 초과·`id` 없음·모르는 method·잘못된
   params — 아무것도 실행 안 됨), `failed`(실행했고 실패), `unavailable`(멀티플렉서
   종료 중이라 답 없음), `events_lost`(아래 구독이 링보다 뒤처짐),
@@ -1605,11 +1605,13 @@ caucus가 종료하면 `failed`로 답한다.
 
 `subscribe_events`(params 없음)만 연결을 유지한다. MCP 툴이 아니라 제어 소켓에서만
 부를 수 있다. reply의 `panels`는 `list_panels` 행, `seq`는 그 행이 반영한 마지막
-이벤트 번호이고, 이후 `seq`가 그보다 큰 이벤트가 한 줄씩 온다.
+이벤트 번호이고, 이후 `seq`가 그보다 큰 이벤트가 한 줄씩 온다. `session_id`는 이 세션의
+id로, lane event의 `session_id`·shim의 `CAUCUS_SESSION_ID`와 같다 — 행에는 없으므로
+행을 세션과 묶으려는 클라이언트는 여기서 읽는다.
 
 ```
 → {"id":"s1","method":"subscribe_events"}
-← {"id":"s1","result":{"type":"subscribed","seq":4,"panels":[...]}}
+← {"id":"s1","result":{"type":"subscribed","session_id":"…","seq":4,"panels":[...]}}
 ← {"id":"s1","event":{"type":"panel_updated","seq":5,"panel":{...}}}
 ← {"id":"s1","event":{"type":"panel_removed","seq":6,"panel_id":"<id>"}}
 ← {"id":"s1","error":{"code":"events_lost","message":"..."}}

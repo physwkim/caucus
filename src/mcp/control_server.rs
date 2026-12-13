@@ -544,7 +544,11 @@ mod tests {
         let (seq, panels) = feed.snapshot();
         assert_eq!(seq, 2);
         job.reply
-            .send(ControlResponse::Subscribed { seq, panels })
+            .send(ControlResponse::Subscribed {
+                session_id: SessionId::new(),
+                seq,
+                panels,
+            })
             .unwrap();
         feed.publish(vec![test_row(a, "idle")]);
         feed.publish(vec![]);
@@ -585,7 +589,11 @@ mod tests {
         let (mut lines, _write_half, job) = subscribe(&sock, &mut server).await;
         let (seq, panels) = feed.snapshot();
         job.reply
-            .send(ControlResponse::Subscribed { seq, panels })
+            .send(ControlResponse::Subscribed {
+                session_id: SessionId::new(),
+                seq,
+                panels,
+            })
             .unwrap();
         // No await: the connection task cannot drain while the ring overflows.
         for i in 0..=EVENT_RING {

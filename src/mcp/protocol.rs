@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::config::hosts::LOCAL_HOST;
 use crate::role::spec::AgentCli;
-use crate::session::id::PanelId;
+use crate::session::id::{PanelId, SessionId};
 
 use super::events::PanelEvent;
 use super::{HostSummary, PanelSummary, ReadPanelMode};
@@ -523,8 +523,13 @@ pub enum ControlResponse {
     /// `list_hosts` succeeded.
     Hosts { hosts: Vec<HostSummary> },
     /// `subscribe_events` succeeded: `panels` are the rows as of event `seq`;
-    /// the stream continues at `seq + 1`.
-    Subscribed { seq: u64, panels: Vec<PanelSummary> },
+    /// the stream continues at `seq + 1`. `session_id` is this session's, as
+    /// lane events and the shims' `CAUCUS_SESSION_ID` name it.
+    Subscribed {
+        session_id: SessionId,
+        seq: u64,
+        panels: Vec<PanelSummary>,
+    },
     /// The tool call failed; `message` is human-readable. Never a `result`:
     /// [`ControlReply::response`] sends it as an error.
     #[serde(skip)]
@@ -1221,6 +1226,7 @@ mod tests {
             },
             ControlResponse::Panels { panels: vec![] },
             ControlResponse::Subscribed {
+                session_id: SessionId::new(),
                 seq: 3,
                 panels: vec![crate::mcp::events::test_row(PanelId::new(), "idle")],
             },

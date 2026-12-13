@@ -119,7 +119,11 @@ impl Multiplexer {
                 // seq, and they go stale while no one is subscribed.
                 self.refresh_event_feed();
                 let (seq, panels) = self.events.snapshot();
-                ControlResponse::Subscribed { seq, panels }
+                ControlResponse::Subscribed {
+                    session_id: self.session.id,
+                    seq,
+                    panels,
+                }
             }
             // The control server streams from the lane bus; there is no
             // snapshot to answer with.
@@ -430,11 +434,15 @@ mod tests {
         assert_eq!(mux.events.snapshot().0, 0, "no subscriber, no publish");
 
         let mut rx = mux.events.subscriber().subscribe();
-        let ControlResponse::Subscribed { seq, panels } =
-            mux.execute_control(ControlRequest::SubscribeEvents)
+        let ControlResponse::Subscribed {
+            session_id,
+            seq,
+            panels,
+        } = mux.execute_control(ControlRequest::SubscribeEvents)
         else {
             panic!("expected Subscribed");
         };
+        assert_eq!(session_id, mux.session.id);
         assert_eq!(seq, 1);
         assert_eq!(panels, mux.list_panels());
         assert_eq!(rx.try_recv().unwrap().seq(), 1);
