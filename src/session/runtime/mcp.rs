@@ -855,7 +855,16 @@ impl Multiplexer {
                         }
                     }
                 }
-                SubmitStage::Enter { waiters, .. } => self.write_enter(panel, waiters),
+                SubmitStage::Enter { waiters, .. } if exited => {
+                    for waiter in waiters {
+                        waiter.answer(ControlResponse::error(format!(
+                            "send_keys: panel {panel} exited before its Enter was written"
+                        )));
+                    }
+                }
+                SubmitStage::Enter { due, waiters } => {
+                    still_pending.extend(self.write_enter(panel, due, waiters));
+                }
                 stage => still_pending.push(PendingSubmit { panel, stage }),
             }
         }
@@ -863,37 +872,46 @@ impl Multiplexer {
         self.pending_submits.extend(still_pending);
     }
 
-    /// Write a held-back Enter, unless a send it would submit no longer meets
-    /// its condition: then none of them is submitted, since the one `\r`
-    /// would answer whatever the panel now shows (a chooser takes it as a
-    /// pick).
-    fn write_enter(&mut self, panel: PanelId, waiters: Vec<SendWaiter>) {
-        const WRITTEN: &str = "the text was pasted but its Enter was withheld";
-        let refused = waiters
+    /// Write a held-back Enter once every send it would submit meets its
+    /// condition, and answer them. Until then it stays held, returned to be
+    /// tried again next tick: the one `\r` would answer whatever the panel
+    /// shows (a chooser takes it as a pick), and the pasted text is already
+    /// in the agent's input, so it is submitted once the panel is back in a
+    /// required state rather than left for the next send to submit with its
+    /// own.
+    fn write_enter(
+        &mut self,
+        panel: PanelId,
+        due: Instant,
+        waiters: Vec<SendWaiter>,
+    ) -> Option<PendingSubmit> {
+        if waiters
             .iter()
-            .find_map(|w| w.still_met(self, panel, WRITTEN).err());
-        let response = match refused {
-            Some(refused) => refused,
-            None => {
-                let written = match self.panels.iter_mut().find(|p| p.id == panel) {
-                    Some(p) => p.write_input(b"\r").map_err(|e| e.to_string()),
-                    None => Err(McpError::NoSuchPanel(panel).to_string()),
-                };
-                match written {
-                    Ok(()) => {
-                        self.note_submit_written(panel);
-                        ControlResponse::Ok
-                    }
-                    Err(e) => {
-                        warn!(panel = %panel, error = %e, "deferred submit write failed");
-                        ControlResponse::error(format!("send_keys: deferred submit: {e}"))
-                    }
-                }
+            .any(|w| w.still_met(self, panel, "").is_err())
+        {
+            return Some(PendingSubmit {
+                panel,
+                stage: SubmitStage::Enter { due, waiters },
+            });
+        }
+        let written = match self.panels.iter_mut().find(|p| p.id == panel) {
+            Some(p) => p.write_input(b"\r").map_err(|e| e.to_string()),
+            None => Err(McpError::NoSuchPanel(panel).to_string()),
+        };
+        let response = match written {
+            Ok(()) => {
+                self.note_submit_written(panel);
+                ControlResponse::Ok
+            }
+            Err(e) => {
+                warn!(panel = %panel, error = %e, "deferred submit write failed");
+                ControlResponse::error(format!("send_keys: deferred submit: {e}"))
             }
         };
         for waiter in waiters {
             waiter.answer(response.clone());
         }
+        None
     }
 
     /// Whether `panel` has a submitting `\r` still held back.
@@ -1566,10 +1584,11 @@ mod tests {
     }
 
     /// A chooser that opens between the paste and its Enter keeps the Enter
-    /// unwritten (it would pick an option), and the send is refused with the
-    /// state the panel had then.
+    /// unwritten (it would pick an option) until the panel is back in the
+    /// send's condition; then the pasted text is submitted and the send
+    /// answered.
     #[tokio::test]
-    async fn an_enter_is_withheld_when_the_panel_changed_under_its_paste() {
+    async fn an_enter_waits_while_the_panel_is_outside_its_condition() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = agent_panel(&mut mux);
@@ -1579,12 +1598,49 @@ mod tests {
         pump_for(&mut mux, Duration::from_millis(50));
         show_menu(&mut mux, id);
         enters_due(&mut mux);
-        mux.poll_pending_submits();
-
-        let (state, _, message) = refused(rx.try_recv().unwrap());
-        assert_eq!(state, "awaiting_selection");
-        assert!(message.contains("Enter was withheld"), "{message}");
+        for _ in 0..3 {
+            mux.poll_pending_submits();
+        }
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert_eq!(mux.prompt_effect_armed(id), Some(false), "no Enter written");
+        assert!(mux.submit_pending(id));
+
+        mux.screen_scan_cache.remove(&id);
+        mux.poll_pending_submits();
+        assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
+        assert_eq!(
+            mux.prompt_effect_armed(id),
+            Some(true),
+            "the Enter was written"
+        );
+        assert!(!mux.submit_pending(id));
+        mux.shutdown();
+    }
+
+    /// A panel that exits while its Enter waits has nothing to read it: the
+    /// send is told so.
+    #[tokio::test]
+    async fn a_waiting_enter_ends_when_its_panel_exits() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "pasted", true, when(&["idle", "working"], None), tx);
+        show_menu(&mut mux, id);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert!(mux.submit_pending(id));
+
+        let panel = mux.panels.iter_mut().find(|p| p.id == id).unwrap();
+        crate::panel::lifecycle::transition(panel, PanelState::Exited).unwrap();
+        mux.poll_pending_submits();
+        match rx.try_recv().unwrap() {
+            ControlResponse::Error { message } => {
+                assert!(message.contains("exited before its Enter"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
         assert!(!mux.submit_pending(id));
         mux.shutdown();
     }

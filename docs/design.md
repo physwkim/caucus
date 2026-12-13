@@ -1591,10 +1591,12 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
 사이에 패널이 바뀔 수 없다. 나중에 쓰는 몫 — bracketed paste에서 따로 보내는 제출
 `\r`, 부팅 중인 agent에 쌓아 둔 입력 — 도 쓰는 그 tick에 다시 판정한다. 그 사이
 선택 메뉴가 뜨면 `\r`이 옵션을 고르기 때문이다. 이 send가 연 턴이 패널을
-`working`으로 바꾸므로 나중 판정은 `working`도 통과시킨다. reply는 입력이 `\r`까지
-다 쓰였을 때 `ok`, 거부되면 그때의 상태로 `condition_failed`다. `\r`에서 거부되면
-텍스트는 이미 붙여져 제출되지 않은 채 남는다(메시지에 적힌다). 패널이 사라지거나
-caucus가 종료하면 `failed`로 답한다.
+`working`으로 바꾸므로 나중 판정은 `working`도 통과시킨다. 텍스트가 이미 붙여진
+뒤의 `\r`은 거부하지 않고, 패널이 다시 조건을 만족할 때까지 쥐고 있다가 그때 쓴다.
+붙여진 텍스트를 입력창에 남겨 다음 send가 함께 제출하게 두지 않기 위해서다. reply는
+입력이 `\r`까지 다 쓰였을 때 `ok`, 텍스트를 쓰기 전에 거부되면 그때의 상태로
+`condition_failed`(아무것도 쓰지 않음)다. 패널이 사라지거나 종료하거나 caucus가
+종료하면 `failed`로 답한다.
 
 ```
 → {"id":"g1","method":"send_keys","params":{"panel":"<id>","text":"[gate] …","enter":true,

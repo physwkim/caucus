@@ -75,7 +75,9 @@ pub struct ControlCall {
 /// text is written and again whenever caucus writes the rest of it later (a
 /// held-back Enter, input held for a booting agent), on the event loop that
 /// serializes all panel input, so nothing can change the panel between the
-/// check and the write.
+/// check and the write. A held-back Enter whose panel has left the condition
+/// waits, its text pasted, until the panel is back in it; the send is
+/// answered when it is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendCondition {
     /// The panel's `list_panels` state must be one of these; `None` accepts
@@ -607,9 +609,8 @@ pub enum ErrorCode {
     /// the manifests by `index`).
     EventsLost,
     /// A conditional `send_keys`'s panel was not in a required state or role
-    /// when caucus came to write; the error carries both. A refusal at the
-    /// held-back Enter leaves the text written but unsubmitted in the agent's
-    /// input.
+    /// when caucus came to write its text; the error carries both. Nothing
+    /// was written.
     ConditionFailed,
 }
 
