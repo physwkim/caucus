@@ -10,30 +10,33 @@ use tracing::warn;
 
 use super::spec::{AgentCli, RoleSpec};
 
-/// The role the main worker panel always runs (`tui::main_role`), so a closed
-/// set without it could not start a session.
-const MAIN_ROLE: &str = "main";
+/// The main worker panel's role when roles.toml names none.
+const DEFAULT_MAIN_ROLE: &str = "main";
 
 /// Read-only role lookup keyed by role name.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RoleRegistry {
     by_name: BTreeMap<String, RoleSpec>,
     /// Closed role set: `by_name` is the whole set and [`Self::admit`] refuses
     /// any label or override outside it.
     closed: bool,
+    /// The main worker panel's role, always one of `by_name`.
+    main: String,
 }
 
 #[derive(Debug, Error)]
 #[error("unknown role: {0}")]
 pub struct UnknownRole(pub String);
 
-/// A `closed` role list that cannot be built into a registry.
+/// A roles.toml `main` / `closed` pair that cannot be built into a registry.
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum ClosedSetError {
+pub enum RoleSetError {
     #[error("closed role set names `{0}`, which no roles.toml defines")]
     Undefined(String),
-    #[error("closed role set must include `main`, the main worker panel's role")]
-    MissingMain,
+    #[error("closed role set must include `{0}`, the main worker panel's role")]
+    MissingMain(String),
+    #[error("main worker panel role `{0}` is not defined in any roles.toml")]
+    UndefinedMain(String),
 }
 
 /// What a spawn asks on top of the role label.
@@ -87,33 +90,49 @@ impl RoleRegistry {
         Self {
             by_name,
             closed: false,
+            main: DEFAULT_MAIN_ROLE.to_string(),
         }
     }
 
-    /// A closed registry holding exactly the `names` roles out of `specs`.
-    /// Every name must be defined, and `main` must be among them.
-    pub fn closed<I: IntoIterator<Item = RoleSpec>>(
+    /// The registry a roles.toml describes. `main` names the main worker
+    /// panel's role (default `main`), which must be defined. `closed`, if set,
+    /// keeps exactly those roles: every name must be defined, `main` among them.
+    pub fn configured<I: IntoIterator<Item = RoleSpec>>(
         specs: I,
-        names: &[String],
-    ) -> Result<Self, ClosedSetError> {
-        let mut all = Self::from_specs(specs).by_name;
-        let mut by_name = BTreeMap::new();
-        for name in names {
-            if by_name.contains_key(name) {
-                continue;
+        main: Option<String>,
+        closed: Option<&[String]>,
+    ) -> Result<Self, RoleSetError> {
+        let mut registry = Self::from_specs(specs);
+        if let Some(main) = main {
+            registry.main = main;
+        }
+        if let Some(names) = closed {
+            let mut by_name = BTreeMap::new();
+            for name in names {
+                if by_name.contains_key(name) {
+                    continue;
+                }
+                let spec = registry
+                    .by_name
+                    .remove(name)
+                    .ok_or_else(|| RoleSetError::Undefined(name.clone()))?;
+                by_name.insert(name.clone(), spec);
             }
-            let spec = all
-                .remove(name)
-                .ok_or_else(|| ClosedSetError::Undefined(name.clone()))?;
-            by_name.insert(name.clone(), spec);
+            if !by_name.contains_key(&registry.main) {
+                return Err(RoleSetError::MissingMain(registry.main));
+            }
+            registry.by_name = by_name;
+            registry.closed = true;
         }
-        if !by_name.contains_key(MAIN_ROLE) {
-            return Err(ClosedSetError::MissingMain);
+        if !registry.by_name.contains_key(&registry.main) {
+            return Err(RoleSetError::UndefinedMain(registry.main));
         }
-        Ok(Self {
-            by_name,
-            closed: true,
-        })
+        Ok(registry)
+    }
+
+    /// The main worker panel's role.
+    pub fn main_role(&self) -> &str {
+        &self.main
     }
 
     /// Whether this registry is a closed role set.
@@ -237,9 +256,10 @@ mod tests {
     fn closed_registry() -> RoleRegistry {
         let mut daq = r("bl-daq", "Read");
         daq.model = Some("sonnet".into());
-        RoleRegistry::closed(
+        RoleRegistry::configured(
             vec![r("main", "Read"), daq, r("worker", "Bash")],
-            &names(&["main", "bl-daq"]),
+            None,
+            Some(&names(&["main", "bl-daq"])),
         )
         .unwrap()
     }
@@ -253,22 +273,73 @@ mod tests {
 
     #[test]
     fn closed_set_naming_an_undefined_role_is_an_error() {
-        let err =
-            RoleRegistry::closed(vec![r("main", "Read")], &names(&["main", "ghost"])).unwrap_err();
-        assert_eq!(err, ClosedSetError::Undefined("ghost".into()));
+        let err = RoleRegistry::configured(
+            vec![r("main", "Read")],
+            None,
+            Some(&names(&["main", "ghost"])),
+        )
+        .unwrap_err();
+        assert_eq!(err, RoleSetError::Undefined("ghost".into()));
     }
 
     #[test]
     fn closed_set_may_repeat_a_name() {
-        let registry =
-            RoleRegistry::closed(vec![r("main", "Read")], &names(&["main", "main"])).unwrap();
+        let registry = RoleRegistry::configured(
+            vec![r("main", "Read")],
+            None,
+            Some(&names(&["main", "main"])),
+        )
+        .unwrap();
         assert_eq!(registry.names().collect::<Vec<_>>(), vec!["main"]);
     }
 
     #[test]
     fn closed_set_without_main_is_an_error() {
-        let err = RoleRegistry::closed(vec![r("bl-daq", "Read")], &names(&["bl-daq"])).unwrap_err();
-        assert_eq!(err, ClosedSetError::MissingMain);
+        let err = RoleRegistry::configured(
+            vec![r("main", "Read"), r("bl-daq", "Read")],
+            None,
+            Some(&names(&["bl-daq"])),
+        )
+        .unwrap_err();
+        assert_eq!(err, RoleSetError::MissingMain("main".into()));
+    }
+
+    /// The beamline set: closed to three roles, the main panel on `bl-main`,
+    /// with no role named `main` left in it.
+    #[test]
+    fn a_named_main_role_runs_the_main_panel_of_a_closed_set() {
+        let registry = RoleRegistry::configured(
+            vec![
+                r("main", "Read"),
+                r("bl-main", "Read"),
+                r("bl-daq", "Read"),
+                r("bl-proc", "Read"),
+            ],
+            Some("bl-main".into()),
+            Some(&names(&["bl-main", "bl-daq", "bl-proc"])),
+        )
+        .unwrap();
+        assert_eq!(registry.main_role(), "bl-main");
+        assert_eq!(
+            registry.names().collect::<Vec<_>>(),
+            vec!["bl-daq", "bl-main", "bl-proc"]
+        );
+        let err = RoleRegistry::configured(
+            vec![r("bl-main", "Read"), r("bl-daq", "Read")],
+            Some("bl-main".into()),
+            Some(&names(&["bl-daq"])),
+        )
+        .unwrap_err();
+        assert_eq!(err, RoleSetError::MissingMain("bl-main".into()));
+    }
+
+    #[test]
+    fn main_role_defaults_to_main_and_must_be_defined() {
+        let open = RoleRegistry::configured(vec![r("main", "Read")], None, None).unwrap();
+        assert_eq!(open.main_role(), "main");
+        let err = RoleRegistry::configured(vec![r("main", "Read")], Some("bl-main".into()), None)
+            .unwrap_err();
+        assert_eq!(err, RoleSetError::UndefinedMain("bl-main".into()));
     }
 
     #[test]

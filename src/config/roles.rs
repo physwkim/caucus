@@ -10,9 +10,11 @@
 //! model = "opus"
 //! ```
 //!
-//! A top-level `closed = ["main", ...]` makes those roles the whole role set
-//! (`RoleRegistry::closed`): nothing else spawns, and a spawn may not change
-//! them. Absent, roles are open — any label spawns as an ad-hoc role.
+//! A top-level `main = "<role>"` names the main worker panel's role (default
+//! `main`). A top-level `closed = ["main", ...]` makes those roles the whole
+//! role set (`RoleRegistry::configured`): nothing else spawns, and a spawn may
+//! not change them. Absent, roles are open — any label spawns as an ad-hoc
+//! role.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,8 @@ use crate::role::spec::{AgentCli, RoleSpec};
 #[serde(default, deny_unknown_fields)]
 pub struct RolesConfig {
     pub roles: BTreeMap<String, RoleEntry>,
+    /// The main worker panel's role, if this layer names one.
+    pub main: Option<String>,
     /// The closed role set, if this layer declares one.
     pub closed: Option<Vec<String>>,
 }
@@ -146,11 +150,14 @@ impl RolesConfig {
     }
 
     /// Override `self` with entries from `other` — roles defined in `other`
-    /// fully replace the version in `self`, and a `closed` list in `other`
-    /// replaces `self`'s whole (project beats global).
+    /// fully replace the version in `self`, and a `main` or `closed` in
+    /// `other` replaces `self`'s (project beats global).
     pub fn override_with(mut self, other: Self) -> Self {
         for (name, entry) in other.roles {
             self.roles.insert(name, entry);
+        }
+        if other.main.is_some() {
+            self.main = other.main;
         }
         if other.closed.is_some() {
             self.closed = other.closed;
@@ -209,6 +216,7 @@ mod tests {
                     strict_mcp_config: false,
                 },
             )]),
+            main: None,
             closed: None,
         };
         let project = RolesConfig {
@@ -226,6 +234,7 @@ mod tests {
                     strict_mcp_config: false,
                 },
             )]),
+            main: None,
             closed: None,
         };
         let merged = global.override_with(project);
@@ -247,6 +256,25 @@ mod tests {
         assert_eq!(
             global.override_with(parse("closed = [\"main\"]")).closed,
             Some(vec!["main".to_string()])
+        );
+    }
+
+    /// A project `main` replaces the global one; a project layer without one
+    /// keeps the global one.
+    #[test]
+    fn project_main_role_replaces_the_global_one() {
+        let parse = |text: &str| -> RolesConfig { toml::from_str(text).unwrap() };
+        let global = parse("main = \"bl-main\"");
+        assert_eq!(
+            global.clone().override_with(parse("")).main.as_deref(),
+            Some("bl-main")
+        );
+        assert_eq!(
+            global
+                .override_with(parse("main = \"ops\""))
+                .main
+                .as_deref(),
+            Some("ops")
         );
     }
 

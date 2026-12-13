@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::role::registry::{ClosedSetError, RoleRegistry};
+use crate::role::registry::{RoleRegistry, RoleSetError};
 use crate::role::spec::{AgentCli, RoleSpec};
 
 use hosts::{HostConfig, HostsError};
@@ -36,7 +36,7 @@ pub enum ConfigError {
     #[error(transparent)]
     Hosts(#[from] HostsError),
     #[error(transparent)]
-    ClosedRoles(#[from] ClosedSetError),
+    RoleSet(#[from] RoleSetError),
     #[error("home directory not found")]
     NoHome,
 }
@@ -74,12 +74,9 @@ impl Config {
         let settings = settings::load(global_dir.as_deref(), &project_dir)?;
         let hosts = hosts::load(global_dir.as_deref(), repo)?;
 
+        let main = merged.main.take();
         let closed = merged.closed.take();
-        let specs = merged.into_specs();
-        let roles = match closed {
-            Some(names) => RoleRegistry::closed(specs, &names)?,
-            None => RoleRegistry::from_specs(specs),
-        };
+        let roles = RoleRegistry::configured(merged.into_specs(), main, closed.as_deref())?;
 
         Ok(Self {
             roles,
@@ -255,6 +252,7 @@ impl From<Vec<RoleSpec>> for RolesConfig {
         }
         Self {
             roles,
+            main: None,
             closed: None,
         }
     }
@@ -330,6 +328,31 @@ mod tests {
         assert_eq!(
             cfg.roles.names().collect::<Vec<_>>(),
             vec!["bl-daq", "main"]
+        );
+    }
+
+    /// The beamline roles.toml: a closed set of three with its own main role.
+    #[test]
+    fn a_named_main_role_loads_with_its_closed_set() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".caucus")).unwrap();
+        std::fs::write(
+            tmp.path().join(".caucus").join("roles.toml"),
+            "main = \"bl-main\"\n\
+             closed = [\"bl-main\", \"bl-daq\", \"bl-proc\"]\n\
+             [roles.bl-main]\n\
+             system_prompt_template = \"roles/main.md\"\n\
+             [roles.bl-daq]\n\
+             system_prompt_template = \"roles/worker.md\"\n\
+             [roles.bl-proc]\n\
+             system_prompt_template = \"roles/worker.md\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(tmp.path()).unwrap();
+        assert_eq!(cfg.roles.main_role(), "bl-main");
+        assert_eq!(
+            cfg.roles.names().collect::<Vec<_>>(),
+            vec!["bl-daq", "bl-main", "bl-proc"]
         );
     }
 

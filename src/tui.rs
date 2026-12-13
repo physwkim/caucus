@@ -437,17 +437,6 @@ fn setup(
     Ok((terminal, mux, signal_server, control_server))
 }
 
-/// The `main` role for the main worker panel, falling back to `reviewer` if a
-/// config override removed it (`docs/design.md` §10).
-fn main_role(mux: &Multiplexer) -> &'static str {
-    if mux.config.roles.contains("main") {
-        "main"
-    } else {
-        warn!("no `main` role configured — falling back to `reviewer` for the main worker panel");
-        "reviewer"
-    }
-}
-
 /// Absolute path of the running `caucus` binary — so the `mcp-serve` child is
 /// the exact same build.
 fn caucus_bin() -> std::path::PathBuf {
@@ -461,8 +450,9 @@ fn spawn_fresh_roster(
     roles: &[String],
     main_cli: Option<AgentCli>,
 ) -> Result<()> {
-    let role = main_role(mux);
-    if let Err(err) = mux.spawn_main_panel(role, &caucus_bin(), main_cli) {
+    // roles.toml `main`, checked at config load to name a defined role.
+    let role = mux.config.roles.main_role().to_string();
+    if let Err(err) = mux.spawn_main_panel(&role, &caucus_bin(), main_cli) {
         bail!("failed to spawn the main worker panel: {err:#}");
     }
     for role in roles {
