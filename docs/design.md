@@ -405,6 +405,16 @@ role의 system prompt가 되어 template을 대체한다(없으면 spec의 templ
 
 `<repo>/.caucus/roles.toml`로 프로젝트별 오버라이드 가능. 같은 role 이름이면 프로젝트가 우선.
 
+**닫힌 role 집합 (opt-in).** roles.toml 최상위에 `closed = ["main", "bl-daq", …]`를 두면
+레지스트리가 그 role만 담는다(`RoleRegistry::closed`) — 이름 없는 embedded preset도
+빠진다. 이때 모든 spawn은 `RoleRegistry::admit`에서 미등록 label, inline `prompt`,
+role과 다른 `model`·`agent_cli`를 거부한다(같은 값은 role을 바꾸지 않으므로 통과).
+판정 지점은 모든 spawn 경로가 지나는 `spawn_panel_inner` 하나이고, `spawn_role(worktree=true)`는
+거부될 role로 worktree를 만들지 않도록 worktree 생성 전에 같은 판정을 먼저 받는다. 목록의
+이름은 모두 정의돼 있어야 하고 main 패널 role인 `main`을 포함해야 한다(아니면 config 로드
+에러). `closed`는 레이어 단위로 통째 바뀐다 — 프로젝트 목록이 전역 목록을 대체한다. 없으면
+지금처럼 free-form이다.
+
 **튜너블 — `settings.toml`의 `[settings]` 테이블.** 스크롤백 깊이·감시 fallback
 기본값·캡처 한도 등 예전엔 하드코딩이던 값을 `~/.caucus/settings.toml`(전역) +
 `<repo>/.caucus/settings.toml`(프로젝트, 우선)로 노출한다. roles.toml과 동일한

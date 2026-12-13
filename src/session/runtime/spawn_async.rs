@@ -126,6 +126,10 @@ impl Multiplexer {
         prompt: Option<String>,
         reply: oneshot::Sender<ControlResponse>,
     ) {
+        if let Err(e) = self.admit_role(&role, agent_cli, model.as_deref(), prompt.is_some()) {
+            let _ = reply.send(ControlResponse::error(format!("spawn_role: {e}")));
+            return;
+        }
         let req = self.role_worktree_request(&role);
         let making = match host {
             None => {
@@ -364,6 +368,25 @@ mod tests {
             "the in-flight spawn must reserve -1 so the next is -2: {:?}",
             second.branch
         );
+    }
+
+    /// The live socket path refuses a role outside a closed set at once: no
+    /// pending spawn, so no `git worktree add`, and the reply is the refusal.
+    #[tokio::test]
+    async fn closed_role_set_refuses_a_deferred_spawn_before_its_worktree() {
+        let tmp = TempDir::new().unwrap();
+        write_closed_roles(tmp.path());
+        let mut mux = mux(&tmp);
+
+        let (tx, rx) = oneshot::channel();
+        mux.begin_spawn_role_worktree("worker".into(), None, None, None, None, tx);
+        assert!(mux.pending_spawns.is_empty(), "no worktree is started");
+        match rx.await.expect("a reply is delivered") {
+            ControlResponse::Error { message } => {
+                assert!(message.contains("not in the closed role set"), "{message}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     /// A deferred spawn whose `git worktree add` fails (outside a repo) drains

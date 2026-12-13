@@ -9,6 +9,10 @@
 //! agent_cli = "claude"
 //! model = "opus"
 //! ```
+//!
+//! A top-level `closed = ["main", ...]` makes those roles the whole role set
+//! (`RoleRegistry::closed`): nothing else spawns, and a spawn may not change
+//! them. Absent, roles are open — any label spawns as an ad-hoc role.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +32,8 @@ use crate::role::spec::{AgentCli, RoleSpec};
 #[serde(default, deny_unknown_fields)]
 pub struct RolesConfig {
     pub roles: BTreeMap<String, RoleEntry>,
+    /// The closed role set, if this layer declares one.
+    pub closed: Option<Vec<String>>,
 }
 
 /// One `[roles.<name>]` table.
@@ -130,10 +136,14 @@ impl RolesConfig {
     }
 
     /// Override `self` with entries from `other` — roles defined in `other`
-    /// fully replace the version in `self` (project beats global).
+    /// fully replace the version in `self`, and a `closed` list in `other`
+    /// replaces `self`'s whole (project beats global).
     pub fn override_with(mut self, other: Self) -> Self {
         for (name, entry) in other.roles {
             self.roles.insert(name, entry);
+        }
+        if other.closed.is_some() {
+            self.closed = other.closed;
         }
         self
     }
@@ -186,6 +196,7 @@ mod tests {
                     model: None,
                 },
             )]),
+            closed: None,
         };
         let project = RolesConfig {
             roles: BTreeMap::from([(
@@ -199,11 +210,28 @@ mod tests {
                     model: None,
                 },
             )]),
+            closed: None,
         };
         let merged = global.override_with(project);
         let specs = merged.into_specs();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].permission_mode, "acceptEdits");
+    }
+
+    /// A project `closed` list replaces the global one whole; a project layer
+    /// without one keeps the global list.
+    #[test]
+    fn project_closed_list_replaces_the_global_one() {
+        let parse = |text: &str| -> RolesConfig { toml::from_str(text).unwrap() };
+        let global = parse("closed = [\"main\", \"bl-daq\"]");
+        assert_eq!(
+            global.clone().override_with(parse("")).closed,
+            Some(vec!["main".to_string(), "bl-daq".to_string()])
+        );
+        assert_eq!(
+            global.override_with(parse("closed = [\"main\"]")).closed,
+            Some(vec!["main".to_string()])
+        );
     }
 
     #[test]

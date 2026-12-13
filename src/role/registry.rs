@@ -1,22 +1,67 @@
 //! In-memory lookup over the merged global+project role specs. Built once at
-//! startup and shared read-only.
+//! startup and shared read-only. Also the gate every spawn passes
+//! ([`RoleRegistry::admit`]): open by default, so any label spawns, or closed,
+//! so only the registered roles spawn and only as registered.
 
 use std::collections::BTreeMap;
 
 use thiserror::Error;
 use tracing::warn;
 
-use super::spec::RoleSpec;
+use super::spec::{AgentCli, RoleSpec};
+
+/// The role the main worker panel always runs (`tui::main_role`), so a closed
+/// set without it could not start a session.
+const MAIN_ROLE: &str = "main";
 
 /// Read-only role lookup keyed by role name.
 #[derive(Debug, Clone, Default)]
 pub struct RoleRegistry {
     by_name: BTreeMap<String, RoleSpec>,
+    /// Closed role set: `by_name` is the whole set and [`Self::admit`] refuses
+    /// any label or override outside it.
+    closed: bool,
 }
 
 #[derive(Debug, Error)]
 #[error("unknown role: {0}")]
 pub struct UnknownRole(pub String);
+
+/// A `closed` role list that cannot be built into a registry.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ClosedSetError {
+    #[error("closed role set names `{0}`, which no roles.toml defines")]
+    Undefined(String),
+    #[error("closed role set must include `main`, the main worker panel's role")]
+    MissingMain,
+}
+
+/// What a spawn asks on top of the role label.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpawnOverrides<'a> {
+    pub agent_cli: Option<AgentCli>,
+    pub model: Option<&'a str>,
+    /// Whether an inline prompt replaces the role's prompt template.
+    pub inline_prompt: bool,
+}
+
+/// How [`RoleRegistry::admit`] lets a spawn through.
+#[derive(Debug)]
+pub enum Admission<'a> {
+    Registered(&'a RoleSpec),
+    /// An unregistered label in an open registry: the caller builds an ad-hoc
+    /// spec for it.
+    AdHoc,
+}
+
+/// A spawn a closed registry refuses.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RoleRejected {
+    #[error("role `{role}` is not in the closed role set ({allowed})")]
+    Unregistered { role: String, allowed: String },
+    #[error("role `{role}` is closed: a spawn may not change its {what}")]
+    Override { role: String, what: &'static str },
+}
 
 impl RoleRegistry {
     /// Build from an arbitrary collection of role specs. Later entries with
@@ -39,7 +84,78 @@ impl RoleRegistry {
             }
             by_name.insert(spec.name.clone(), spec);
         }
-        Self { by_name }
+        Self {
+            by_name,
+            closed: false,
+        }
+    }
+
+    /// A closed registry holding exactly the `names` roles out of `specs`.
+    /// Every name must be defined, and `main` must be among them.
+    pub fn closed<I: IntoIterator<Item = RoleSpec>>(
+        specs: I,
+        names: &[String],
+    ) -> Result<Self, ClosedSetError> {
+        let mut all = Self::from_specs(specs).by_name;
+        let mut by_name = BTreeMap::new();
+        for name in names {
+            if by_name.contains_key(name) {
+                continue;
+            }
+            let spec = all
+                .remove(name)
+                .ok_or_else(|| ClosedSetError::Undefined(name.clone()))?;
+            by_name.insert(name.clone(), spec);
+        }
+        if !by_name.contains_key(MAIN_ROLE) {
+            return Err(ClosedSetError::MissingMain);
+        }
+        Ok(Self {
+            by_name,
+            closed: true,
+        })
+    }
+
+    /// Whether this registry is a closed role set.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Admit a spawn of `label` with `overrides`. An open registry admits
+    /// everything. A closed one admits only a registered label with no inline
+    /// prompt and no backend or model other than the role's own.
+    pub fn admit(
+        &self,
+        label: &str,
+        overrides: SpawnOverrides<'_>,
+    ) -> Result<Admission<'_>, RoleRejected> {
+        let Some(spec) = self.by_name.get(label) else {
+            if self.closed {
+                return Err(RoleRejected::Unregistered {
+                    role: label.to_string(),
+                    allowed: self.names().collect::<Vec<_>>().join(", "),
+                });
+            }
+            return Ok(Admission::AdHoc);
+        };
+        if self.closed {
+            let changed = if overrides.inline_prompt {
+                Some("prompt")
+            } else if overrides.agent_cli.is_some_and(|cli| cli != spec.agent_cli) {
+                Some("agent_cli")
+            } else if overrides.model.is_some() && overrides.model != spec.model.as_deref() {
+                Some("model")
+            } else {
+                None
+            };
+            if let Some(what) = changed {
+                return Err(RoleRejected::Override {
+                    role: label.to_string(),
+                    what,
+                });
+            }
+        }
+        Ok(Admission::Registered(spec))
     }
 
     pub fn get(&self, name: &str) -> Result<&RoleSpec, UnknownRole> {
@@ -72,7 +188,6 @@ impl RoleRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::role::spec::{AgentCli, RoleSpec};
 
     fn r(name: &str, tool: &str) -> RoleSpec {
         RoleSpec {
@@ -110,5 +225,120 @@ mod tests {
             "registry must strip `Task` (Invariant I-7)"
         );
         assert_eq!(got.allowed_tools, vec!["Read"]);
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    fn closed_registry() -> RoleRegistry {
+        let mut daq = r("bl-daq", "Read");
+        daq.model = Some("sonnet".into());
+        RoleRegistry::closed(
+            vec![r("main", "Read"), daq, r("worker", "Bash")],
+            &names(&["main", "bl-daq"]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn closed_registry_holds_only_the_named_roles() {
+        let registry = closed_registry();
+        assert!(registry.is_closed());
+        assert_eq!(registry.names().collect::<Vec<_>>(), vec!["bl-daq", "main"]);
+    }
+
+    #[test]
+    fn closed_set_naming_an_undefined_role_is_an_error() {
+        let err =
+            RoleRegistry::closed(vec![r("main", "Read")], &names(&["main", "ghost"])).unwrap_err();
+        assert_eq!(err, ClosedSetError::Undefined("ghost".into()));
+    }
+
+    #[test]
+    fn closed_set_may_repeat_a_name() {
+        let registry =
+            RoleRegistry::closed(vec![r("main", "Read")], &names(&["main", "main"])).unwrap();
+        assert_eq!(registry.names().collect::<Vec<_>>(), vec!["main"]);
+    }
+
+    #[test]
+    fn closed_set_without_main_is_an_error() {
+        let err = RoleRegistry::closed(vec![r("bl-daq", "Read")], &names(&["bl-daq"])).unwrap_err();
+        assert_eq!(err, ClosedSetError::MissingMain);
+    }
+
+    #[test]
+    fn open_registry_admits_unregistered_labels_and_overrides() {
+        let registry = RoleRegistry::from_specs(vec![r("worker", "Read")]);
+        assert!(matches!(
+            registry.admit("perf-profiler", SpawnOverrides::default()),
+            Ok(Admission::AdHoc)
+        ));
+        let overrides = SpawnOverrides {
+            agent_cli: Some(AgentCli::Codex),
+            model: Some("o3"),
+            inline_prompt: true,
+        };
+        assert!(matches!(
+            registry.admit("worker", overrides),
+            Ok(Admission::Registered(_))
+        ));
+    }
+
+    #[test]
+    fn closed_registry_refuses_an_unregistered_label() {
+        let err = closed_registry()
+            .admit("worker", SpawnOverrides::default())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RoleRejected::Unregistered {
+                role: "worker".into(),
+                allowed: "bl-daq, main".into(),
+            }
+        );
+    }
+
+    /// Each override that would change the registered role is refused; an
+    /// override equal to the role's own value changes nothing and passes.
+    #[test]
+    fn closed_registry_refuses_overrides_that_change_the_role() {
+        let registry = closed_registry();
+        let refused = |overrides| match registry.admit("bl-daq", overrides) {
+            Err(RoleRejected::Override { what, .. }) => what,
+            other => panic!("expected an override refusal, got {other:?}"),
+        };
+        assert_eq!(
+            refused(SpawnOverrides {
+                inline_prompt: true,
+                ..SpawnOverrides::default()
+            }),
+            "prompt"
+        );
+        assert_eq!(
+            refused(SpawnOverrides {
+                agent_cli: Some(AgentCli::Codex),
+                ..SpawnOverrides::default()
+            }),
+            "agent_cli"
+        );
+        assert_eq!(
+            refused(SpawnOverrides {
+                model: Some("opus"),
+                ..SpawnOverrides::default()
+            }),
+            "model"
+        );
+
+        let same = SpawnOverrides {
+            agent_cli: Some(AgentCli::Claude),
+            model: Some("sonnet"),
+            inline_prompt: false,
+        };
+        assert!(matches!(
+            registry.admit("bl-daq", same),
+            Ok(Admission::Registered(spec)) if spec.name == "bl-daq"
+        ));
     }
 }

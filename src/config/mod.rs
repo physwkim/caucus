@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::role::registry::RoleRegistry;
+use crate::role::registry::{ClosedSetError, RoleRegistry};
 use crate::role::spec::{AgentCli, RoleSpec};
 
 use hosts::{HostConfig, HostsError};
@@ -35,6 +35,8 @@ pub enum ConfigError {
     Settings(#[from] SettingsError),
     #[error(transparent)]
     Hosts(#[from] HostsError),
+    #[error(transparent)]
+    ClosedRoles(#[from] ClosedSetError),
     #[error("home directory not found")]
     NoHome,
 }
@@ -72,8 +74,15 @@ impl Config {
         let settings = settings::load(global_dir.as_deref(), &project_dir)?;
         let hosts = hosts::load(global_dir.as_deref(), repo)?;
 
+        let closed = merged.closed.take();
+        let specs = merged.into_specs();
+        let roles = match closed {
+            Some(names) => RoleRegistry::closed(specs, &names)?,
+            None => RoleRegistry::from_specs(specs),
+        };
+
         Ok(Self {
-            roles: RoleRegistry::from_specs(merged.into_specs()),
+            roles,
             settings,
             hosts,
             global_dir,
@@ -238,7 +247,10 @@ impl From<Vec<RoleSpec>> for RolesConfig {
                 },
             );
         }
-        Self { roles }
+        Self {
+            roles,
+            closed: None,
+        }
     }
 }
 
@@ -292,6 +304,27 @@ mod tests {
         let specs = embedded_defaults();
         let sr = specs.iter().find(|s| s.name == "serious-reviewer").unwrap();
         assert_eq!(sr.agent_cli, AgentCli::Codex);
+    }
+
+    /// A project `closed` list leaves only those roles registered — the
+    /// embedded defaults it does not name are gone, not merely unspawnable.
+    #[test]
+    fn closed_list_restricts_the_loaded_registry() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".caucus")).unwrap();
+        std::fs::write(
+            tmp.path().join(".caucus").join("roles.toml"),
+            "closed = [\"main\", \"bl-daq\"]\n\
+             [roles.bl-daq]\n\
+             system_prompt_template = \"roles/worker.md\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(tmp.path()).unwrap();
+        assert!(cfg.roles.is_closed());
+        assert_eq!(
+            cfg.roles.names().collect::<Vec<_>>(),
+            vec!["bl-daq", "main"]
+        );
     }
 
     #[test]

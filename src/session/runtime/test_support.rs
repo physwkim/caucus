@@ -42,6 +42,20 @@ pub(crate) fn cut_feed(mux: &mut Multiplexer, panel: PanelId, tmp: &TempDir) {
     p.pty = crate::pty::Pty::Remote(remote);
 }
 
+/// Write a project `roles.toml` declaring the closed role set `main` +
+/// `bl-daq` (`bl-daq` pinned to `sonnet`), before [`mux`] loads it.
+pub(crate) fn write_closed_roles(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join(".caucus")).unwrap();
+    std::fs::write(
+        dir.join(".caucus").join("roles.toml"),
+        "closed = [\"main\", \"bl-daq\"]\n\
+         [roles.bl-daq]\n\
+         system_prompt_template = \"roles/worker.md\"\n\
+         model = \"sonnet\"\n",
+    )
+    .unwrap();
+}
+
 /// Build a two-option menu with the given question, labels, and cursor.
 pub(crate) fn menu_of(question: &str, labels: [&str; 2], cursor: usize) -> crate::term::Menu {
     crate::term::Menu {

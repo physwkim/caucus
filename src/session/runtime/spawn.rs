@@ -5,6 +5,7 @@ use crate::agent::spawn::{CaucusMcp, SpawnRequest};
 use crate::mcp::McpError;
 use crate::panel::lifecycle;
 use crate::render::Layout;
+use crate::role::registry::{Admission, RoleRejected, SpawnOverrides};
 use crate::role::spec::{AgentCli, RoleSpec};
 use crate::session::id::{AgentId, PanelId};
 use crate::worktree::cleanup::{CleanupJob, WorktreeOwner};
@@ -252,11 +253,14 @@ impl Multiplexer {
         // reuses its spec (tool allowlist + permission mode), any other name is
         // an ad-hoc role built on the generic `worker` defaults under that
         // label. So the main worker is never limited to the fixed roster — it
-        // names a role on the fly and defines it with an inline prompt.
-        let spec = match self.config.roles.get(role) {
-            Ok(s) => s.clone(),
-            Err(_) => self.generic_role_spec(role),
-        };
+        // names a role on the fly and defines it with an inline prompt. A
+        // closed role set refuses both, and any override of a registered role;
+        // every spawn path passes here, so none can bypass it.
+        let spec =
+            match self.admit_role(role, agent_cli, model.as_deref(), inline_prompt.is_some())? {
+                Admission::Registered(s) => s.clone(),
+                Admission::AdHoc => self.generic_role_spec(role),
+            };
 
         // The role's system prompt. An inline prompt (a free-form role's
         // instructions) wins outright and replaces the template; otherwise the
@@ -681,6 +685,26 @@ impl Multiplexer {
         self.focus.set_confirm_open(false);
     }
 
+    /// [`crate::role::registry::RoleRegistry::admit`] for a spawn of `role`.
+    /// Called by `spawn_panel_inner` for every spawn, and earlier by the
+    /// `spawn_role(worktree=true)` paths so a refused role creates no worktree.
+    pub(crate) fn admit_role(
+        &self,
+        role: &str,
+        agent_cli: Option<AgentCli>,
+        model: Option<&str>,
+        inline_prompt: bool,
+    ) -> Result<Admission<'_>, RoleRejected> {
+        self.config.roles.admit(
+            role,
+            SpawnOverrides {
+                agent_cli,
+                model,
+                inline_prompt,
+            },
+        )
+    }
+
     /// Spec for a free-form (non-preset) role label: the generic `worker`
     /// defaults — tool allowlist, permission mode, default backend — under the
     /// caller's `role` name (`docs/design.md` §6). The main worker pairs this
@@ -866,6 +890,59 @@ mod tests {
         assert!(cleaned, "orphan worktree must be enqueued for cleanup");
 
         mux.shutdown();
+    }
+
+    /// A closed role set refuses, through the MCP `spawn_role` path, an
+    /// unregistered label (even a built-in preset), an inline prompt on a
+    /// registered role, and a model other than the role's; none spawns a
+    /// panel. With `worktree=true` the refusal comes before any worktree is
+    /// attempted — this temp dir is no git repo, so a worktree attempt would
+    /// have failed with a git error instead.
+    #[tokio::test]
+    async fn closed_role_set_refuses_spawn_role_outside_the_set() {
+        let tmp = TempDir::new().unwrap();
+        write_closed_roles(tmp.path());
+        let mut mux = mux(&tmp);
+
+        let spawn = |role: &str, worktree, model: Option<&str>, prompt: Option<&str>| {
+            ControlRequest::SpawnRole {
+                role: role.into(),
+                placement: crate::mcp::protocol::Placement {
+                    host: None,
+                    worktree,
+                },
+                model: model.map(str::to_string),
+                agent_cli: None,
+                prompt: prompt.map(str::to_string),
+            }
+        };
+        for (req, expected) in [
+            (
+                spawn("worker", false, None, None),
+                "not in the closed role set",
+            ),
+            (
+                spawn("worker", true, None, None),
+                "not in the closed role set",
+            ),
+            (
+                spawn("bl-daq", false, None, Some("be someone else")),
+                "change its prompt",
+            ),
+            (
+                spawn("bl-daq", true, Some("opus"), None),
+                "change its model",
+            ),
+        ] {
+            match mux.execute_control(req) {
+                ControlResponse::Error { message } => assert!(
+                    message.contains(expected),
+                    "expected {expected:?} in {message:?}"
+                ),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(mux.panels().is_empty(), "a refused spawn launches no panel");
     }
 
     /// A free-form (non-preset) role label resolves to the generic `worker`
