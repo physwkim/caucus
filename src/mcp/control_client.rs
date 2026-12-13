@@ -134,6 +134,7 @@ mod tests {
         let mut server = crate::mcp::control_server::ControlServer::bind(
             &sock,
             crate::mcp::events::EventFeed::new().subscriber(),
+            crate::session::id::SessionId::new(),
         )
         .unwrap();
         let client = ControlClient::new(&sock);

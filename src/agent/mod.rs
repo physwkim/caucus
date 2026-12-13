@@ -5,6 +5,7 @@
 pub(crate) mod codex_home;
 pub mod codex_trust;
 pub mod derive_state;
+pub mod lane_bus;
 pub mod lane_event;
 pub mod manifest;
 pub mod provenance;

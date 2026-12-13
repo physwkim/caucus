@@ -15,10 +15,12 @@
 //! - reply ([`ControlReply`]): `{"id": ..., "result": {"type": ..., ...}}` or
 //!   `{"id": ..., "error": {"code": ..., "message": ...}}`.
 //!
-//! `subscribe_events` is the one method that keeps the connection open: its
-//! `subscribed` result is followed by one [`ControlEvent`] line per panel
-//! event ([`super::events`]) until the client closes the connection or falls
-//! behind, which ends the stream with an [`ErrorCode::EventsLost`] error.
+//! `subscribe_events` and `subscribe_lane_events` keep the connection open:
+//! the result is followed by one [`ControlEvent`] line per panel event
+//! ([`super::events`]) or per persisted lane event
+//! ([`crate::agent::lane_bus`]) until the client closes the connection or
+//! falls behind, which ends the stream with an [`ErrorCode::EventsLost`]
+//! error.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -210,6 +212,11 @@ pub enum ControlRequest {
     /// [`ControlResponse::Subscribed`], the snapshot the events that follow
     /// apply to. Not an MCP tool: only the control socket can stream.
     SubscribeEvents,
+    /// Open a lane-event subscription: answered with [`ControlResponse::Ok`],
+    /// then one [`crate::agent::lane_bus::LaneEventRecord`] per lane event
+    /// the session persists from then on. Nothing earlier is replayed; the
+    /// manifests hold it. Not an MCP tool.
+    SubscribeLaneEvents,
 }
 
 impl ControlRequest {
@@ -439,6 +446,7 @@ impl ControlRequest {
                 })
             }
             "subscribe_events" => Ok(Self::SubscribeEvents),
+            "subscribe_lane_events" => Ok(Self::SubscribeLaneEvents),
             other => Err(format!("unknown method `{other}`")),
         }
     }
@@ -521,17 +529,20 @@ pub enum ErrorCode {
     /// The multiplexer is shutting down and did not answer.
     Unavailable,
     /// A `subscribe_events` subscriber fell more than
-    /// [`super::events::EVENT_RING`] events behind. The stream ends; subscribe
-    /// again for a fresh snapshot.
+    /// [`super::events::EVENT_RING`] events behind (a `subscribe_lane_events`
+    /// one, more than [`crate::agent::lane_bus::BUS_CAPACITY`]). The stream
+    /// ends; subscribe again for a fresh snapshot (lane events: backfill from
+    /// the manifests by `index`).
     EventsLost,
 }
 
-/// One streamed `subscribe_events` line: `{"id": ..., "event": {"type": ...,
-/// "seq": ..., ...}}`, `id` being the subscribing call's.
+/// One streamed line: `{"id": ..., "event": ...}`, `id` being the
+/// subscribing call's and `event` a [`PanelEvent`] (`subscribe_events`) or a
+/// [`crate::agent::lane_bus::LaneEventRecord`] (`subscribe_lane_events`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ControlEvent {
+pub struct ControlEvent<E = PanelEvent> {
     pub id: String,
-    pub event: PanelEvent,
+    pub event: E,
 }
 
 impl ControlReply {
@@ -798,6 +809,8 @@ mod tests {
             let req = ControlRequest::from_call("subscribe_events", &params).unwrap();
             assert_eq!(req, ControlRequest::SubscribeEvents);
         }
+        let req = ControlRequest::from_call("subscribe_lane_events", &Value::Null).unwrap();
+        assert_eq!(req, ControlRequest::SubscribeLaneEvents);
     }
 
     #[test]

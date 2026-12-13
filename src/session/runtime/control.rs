@@ -111,6 +111,9 @@ impl Multiplexer {
                 let (seq, panels) = self.events.snapshot();
                 ControlResponse::Subscribed { seq, panels }
             }
+            // The control server streams from the lane bus; there is no
+            // snapshot to answer with.
+            ControlRequest::SubscribeLaneEvents => ControlResponse::Ok,
         }
     }
 

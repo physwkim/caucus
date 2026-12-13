@@ -97,6 +97,13 @@ pub struct AgentManifest {
     /// `last_note`: full history in the lane events, scalar for `list_panels`.
     #[serde(default)]
     pub(crate) last_notification: Option<String>,
+    /// How many of `lane_events` have been published to `lane_bus`. Only
+    /// `to_disk` advances it, after a successful write, so what lies past it
+    /// is exactly what this process persisted but has not yet published. Not
+    /// serialised: `read` sets it to the loaded length, since history on disk
+    /// was published (or not) by whoever wrote it.
+    #[serde(skip)]
+    published: usize,
 }
 
 impl AgentManifest {
@@ -134,6 +141,7 @@ impl AgentManifest {
             transcript_path: None,
             last_note: None,
             last_notification: None,
+            published: 0,
         }
     }
 
@@ -568,9 +576,33 @@ pub(crate) fn record_exited(
     to_disk(manifest, session_root)
 }
 
-/// Atomic on-disk write of the JSON + Markdown pair. Module-private — callers
-/// go through `write()`.
-fn to_disk(manifest: &AgentManifest, session_root: &Path) -> Result<(), ManifestError> {
+/// Atomic on-disk write of the JSON + Markdown pair, then publication of the
+/// events it persisted (`lane_bus`). Module-private — callers go through
+/// `write()` or a `record_*` owner.
+fn to_disk(manifest: &mut AgentManifest, session_root: &Path) -> Result<(), ManifestError> {
+    persist(manifest, session_root)?;
+    for (index, event) in manifest
+        .lane_events
+        .iter()
+        .enumerate()
+        .skip(manifest.published)
+    {
+        super::lane_bus::publish(super::lane_bus::LaneEventRecord {
+            session_id: manifest.session_id,
+            panel_id: manifest.panel_id,
+            agent_id: manifest.agent_id,
+            agent_name: manifest.agent_name.clone(),
+            role: manifest.role.clone(),
+            index,
+            lane_event: event.clone(),
+            transcript_path: manifest.transcript_path.clone(),
+        });
+    }
+    manifest.published = manifest.lane_events.len();
+    Ok(())
+}
+
+fn persist(manifest: &AgentManifest, session_root: &Path) -> Result<(), ManifestError> {
     let path = AgentManifest::json_path(session_root, manifest.agent_id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -589,7 +621,9 @@ fn to_disk(manifest: &AgentManifest, session_root: &Path) -> Result<(), Manifest
 /// Read a manifest by id under a session root.
 pub fn read(session_root: &Path, agent_id: AgentId) -> Result<AgentManifest, ManifestError> {
     let bytes = std::fs::read(AgentManifest::json_path(session_root, agent_id))?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let mut manifest: AgentManifest = serde_json::from_slice(&bytes)?;
+    manifest.published = manifest.lane_events.len();
+    Ok(manifest)
 }
 
 fn render_md(m: &AgentManifest) -> String {
@@ -1353,5 +1387,118 @@ mod tests {
         assert_eq!(manifest.lane_events().len(), 2);
         let back = read(tmp.path(), manifest.agent_id).unwrap();
         assert_eq!(back.lane_events().len(), 2);
+    }
+
+    /// Drain the lane bus records `rx` holds for `session`.
+    fn published_for(
+        rx: &mut tokio::sync::broadcast::Receiver<super::super::lane_bus::LaneEventRecord>,
+        session: SessionId,
+    ) -> Vec<super::super::lane_bus::LaneEventRecord> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|r| r.session_id == session)
+            .collect()
+    }
+
+    fn fresh_manifest() -> AgentManifest {
+        AgentManifest::new(
+            SessionId::new(),
+            PanelId::new(),
+            "reviewer",
+            "reviewer-1",
+            AgentCli::Claude,
+            None,
+        )
+    }
+
+    /// Each persisted event is published once, in timeline order, and a
+    /// `TurnCompleted` carries the transcript path its signal taught the
+    /// manifest. A write that appends nothing publishes nothing.
+    #[test]
+    fn persisted_events_are_published_once_in_order() {
+        use crate::signal::{TurnKind, TurnSignal};
+        let mut rx = super::super::lane_bus::subscribe();
+        let tmp = TempDir::new().unwrap();
+        let mut manifest = fresh_manifest();
+        let session = manifest.session_id;
+
+        write(&mut manifest, tmp.path(), None).unwrap();
+        let signal = TurnSignal::now(
+            session,
+            manifest.panel_id,
+            TurnKind::Stop,
+            None,
+            serde_json::json!({ "transcript_path": "/tmp/t.jsonl" }),
+        );
+        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        write(&mut manifest, tmp.path(), None).unwrap();
+
+        let got = published_for(&mut rx, session);
+        let kinds: Vec<_> = got.iter().map(|r| r.lane_event.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![LaneEventKind::Started, LaneEventKind::TurnCompleted]
+        );
+        assert_eq!(got[0].transcript_path, None);
+        assert_eq!(
+            got[1].transcript_path.as_deref(),
+            Some(Path::new("/tmp/t.jsonl"))
+        );
+        assert_eq!((got[0].index, got[1].index), (0, 1));
+        assert_eq!(got[1].agent_id, manifest.agent_id);
+        assert_eq!(got[1].role, "reviewer");
+    }
+
+    /// An event whose write failed is not published; the next successful
+    /// write persists and publishes it.
+    #[test]
+    fn failed_write_publishes_nothing_until_a_later_write_persists_it() {
+        let mut rx = super::super::lane_bus::subscribe();
+        let tmp = TempDir::new().unwrap();
+        // A regular file where the session root should be: `agents/` cannot
+        // be created under it.
+        let not_a_dir = tmp.path().join("file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        let mut manifest = fresh_manifest();
+        let session = manifest.session_id;
+
+        assert!(write(&mut manifest, &not_a_dir, None).is_err());
+        assert!(published_for(&mut rx, session).is_empty());
+
+        write(&mut manifest, tmp.path(), None).unwrap();
+        let kinds: Vec<_> = published_for(&mut rx, session)
+            .into_iter()
+            .map(|r| r.lane_event.kind)
+            .collect();
+        assert_eq!(kinds, vec![LaneEventKind::Started]);
+    }
+
+    /// History loaded from disk is not republished: only what is appended
+    /// after `read` is.
+    #[test]
+    fn read_manifest_publishes_only_new_events() {
+        let tmp = TempDir::new().unwrap();
+        let mut manifest = fresh_manifest();
+        let session = manifest.session_id;
+        write(&mut manifest, tmp.path(), None).unwrap();
+
+        let mut rx = super::super::lane_bus::subscribe();
+        let mut loaded = read(tmp.path(), manifest.agent_id).unwrap();
+        write(&mut loaded, tmp.path(), None).unwrap();
+        assert!(published_for(&mut rx, session).is_empty());
+
+        let removed = LaneEventKind::WorktreeRemoved {
+            path: PathBuf::from("/tmp/wt"),
+        };
+        write(
+            &mut loaded,
+            tmp.path(),
+            Some(LaneEvent::now(removed.clone())),
+        )
+        .unwrap();
+        let got: Vec<_> = published_for(&mut rx, session)
+            .into_iter()
+            .map(|r| (r.index, r.lane_event.kind))
+            .collect();
+        assert_eq!(got, vec![(1, removed)]);
     }
 }

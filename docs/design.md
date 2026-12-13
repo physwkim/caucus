@@ -1137,6 +1137,12 @@ detach돼 manifest가 live 맵에서 사라졌고, 제거는 거부될 수도 �
 manifest에 append한다 — 의도가 아니라 결과를 적는다. 그 시점에 워커가 그 manifest의
 유일한 소유자라 경합이 없다.
 
+**발행.** persist된 lane event는 프로세스 broadcast(`agent::lane_bus`)로 나가고
+`subscribe_lane_events`(§10.3)가 그것을 흘린다. 유일한 publisher는 `manifest::to_disk`다:
+쓰기가 성공한 뒤 아직 발행하지 않은 event를 순서대로 내보내므로, stream은 어느 mutator가
+append했든(cleanup 워커 포함) 디스크의 timeline과 같고, 쓰기가 실패한 event는 다음 성공한
+쓰기 때 나간다. `manifest::read`로 읽은 기존 timeline은 다시 발행하지 않는다.
+
 ### 8.3 derived_state
 
 ```
@@ -1288,6 +1294,7 @@ caucus/
     │   ├── spawn.rs         (RoleSpec → 새 패널 + 새 AgentManifest)
     │   ├── manifest.rs      (AgentManifest 영속화: .json + .md 페어)
     │   ├── lane_event.rs    (LaneEvent enum + append)
+    │   ├── lane_bus.rs      (persist된 lane event의 프로세스 broadcast — `subscribe_lane_events`의 소스, §8.2)
     │   ├── derive_state.rs  (status + turn signal + blocker → DerivedState)
     │   └── provenance.rs    (extract_commit_sha + git rev-parse → LaneCommitProvenance)
     ├── worktree/
@@ -1308,6 +1315,7 @@ lifecycle이 아니라 main worker가 MCP 툴로 라이브 수행). worktree 생
 | Session state 전이 | `session::state::transition()` | 다른 모듈은 event만 emit |
 | Panel lifecycle 전이 | `panel::lifecycle::transition()` | 직접 status 변경 금지 |
 | AgentManifest 작성 | `agent::manifest::write()` | 외부 직접 write 금지 |
+| lane event publish | `agent::manifest::to_disk()` | 쓰기 성공 후 미발행분만. 다른 곳에서 `lane_bus::publish` 금지 |
 | PTY 생성 / 종료 | `pty::Pty::spawn()` / `kill()` | 직접 `openpty`/`fork` 금지 |
 | Panel 생성 / 종료 | `panel::lifecycle::spawn()` / `kill()` | 직접 PTY·패널 벡터 조작 금지 |
 | Grid 변경 | `term::Grid` (`vte::Perform`) | PTY 바이트만 입력, 외부 직접 셀 변경 금지 |
@@ -1513,6 +1521,28 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
   없으므로 `events_lost` 에러 한 줄을 받고 연결이 닫힌다. 클라이언트는 다시 구독해
   새 snapshot에서 시작한다.
 - 클라이언트가 연결을 닫거나 write 쪽을 닫으면(half-close 포함) 구독이 끝난다.
+
+`subscribe_lane_events`(params 없음)도 연결을 유지하고 MCP 툴이 아니다. 행 최신값이
+아니라 이 세션이 persist하는 lane event(§8.2)를 하나씩 흘린다 — 감사 로그처럼 timeline
+전체가 필요한 클라이언트용이다.
+
+```
+→ {"id":"l1","method":"subscribe_lane_events"}
+← {"id":"l1","result":{"type":"ok"}}
+← {"id":"l1","event":{"session_id":"…","panel_id":"…","agent_id":"…","agent_name":"worker-1",
+    "role":"worker","index":3,"lane_event":{"kind":{"kind":"turn_completed"},"ts":"…"},
+    "transcript_path":"/…/conv.jsonl"}}
+← {"id":"l1","error":{"code":"events_lost","message":"..."}}
+```
+
+- `index`는 그 agent timeline에서의 위치(`Started`가 0)로 agent마다 빈틈이 없다.
+  `lane_event`는 manifest JSON의 `lane_events` 항목과 같은 모양이다.
+- `transcript_path`는 그 event가 persist될 때 manifest가 알던 트랜스크립트 경로다.
+  `turn_completed`에서는 방금 끝난 턴의 트랜스크립트라, 클라이언트는 그때 스냅샷을 뜬다.
+- 구독 콜은 큐에 넣기 전에 lane bus를 구독하고 멀티플렉서는 `ok`로만 답한다(snapshot
+  없음). 구독 이전 event는 재생하지 않는다 — manifest JSON에 있다.
+- bus는 4096개(`BUS_CAPACITY`)다. 뒤처지면 `events_lost` 한 줄 뒤 연결이 닫히고,
+  클라이언트는 다시 구독한 뒤 agent별 다음 `index`부터 manifest JSON으로 메운다.
 
 ---
 

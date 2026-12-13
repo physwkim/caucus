@@ -406,8 +406,9 @@ impl Multiplexer {
 
         let events = EventFeed::new();
         let control_sock_path = control_socket_path(session.id);
-        let control_server = ControlServer::bind(&control_sock_path, events.subscriber())
-            .with_context(|| format!("bind control socket {}", control_sock_path.display()))?;
+        let control_server =
+            ControlServer::bind(&control_sock_path, events.subscriber(), session.id)
+                .with_context(|| format!("bind control socket {}", control_sock_path.display()))?;
 
         let (cleanup, _consumer) = CleanupQueue::spawn();
 
