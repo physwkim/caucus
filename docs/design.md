@@ -573,8 +573,8 @@ caucus가 tmux 안에서 돌든 밖에서 돌든 구성상 동일하고, 패널 
 설치한다 — Claude `~/.claude/settings.json`에 merge하고 `.bak` 백업을 남긴다.
 ssh 서브호스트에서는 `caucus host bridge`가 연결될 때마다 같은 설치를 돌린다 —
 hook이 이미 최신이면 settings.json은 건드리지 않는다.
-같은 설치가 `PostCompact` / `SessionStart` hook도 함께 wire한다 — 스크립트는
-하나이고, 이벤트별 인자만 다르다 (§7.9). 설치는 `HOOK_EVENTS`가 나열한
+같은 설치가 `PostCompact` / `SessionStart` / `SessionEnd` hook도 함께 wire한다 —
+스크립트는 하나이고, 이벤트별 인자만 다르다 (§7.9, §7.10). 설치는 `HOOK_EVENTS`가 나열한
 이벤트만 남기고, settings.json에 있는 **다른 모든** 이벤트의 caucus hook은
 제거한다 — caucus가 은퇴시킨 이벤트(예: 미출시 빌드가 설치한 `PreCompact`)가
 이제는 받지 않는 인자로 스크립트를 계속 호출하는 것을 막는다.
@@ -599,7 +599,8 @@ hook을 실행하게 되어 어떤 패널도 신호를 보내지 못하고 어�
 #!/bin/sh
 # CAUCUS_* env는 caucus가 패널 spawn 시 주입. Claude hook payload는 stdin JSON.
 # $1은 hook 이벤트 인자: Stop 항목은 인자 없이(기본 stop), PostCompact/
-# SessionStart 항목은 post-compact / session-start를 넘긴다 (§7.9).
+# SessionStart/SessionEnd 항목은 post-compact / session-start / session-end를
+# 넘긴다 (§7.9, §7.10).
 kind="${1:-stop}"
 # PATH에 caucus가 없으면 main이 이 호스트에 둔 사본을 쓴다.
 command -v caucus >/dev/null 2>&1 || PATH="$HOME/.caucus/bin:$PATH"
@@ -1040,6 +1041,64 @@ quiescence 창으로 게이트되어 있어 제2의 자유 settle 경로가 아�
 - `PostCompact` hook을 방출하지 않는 구버전 Claude Code에서는 1번 층이 통째로
   발화하지 않는다. `caucus doctor`가 hook 설치 여부는 보지만 Claude Code 버전은
   검증하지 않는다.
+
+### 7.10 대화 바인딩 — 신호는 패널 자신의 대화일 때만 센다
+
+**문제**: env 경로(§7.3)의 신호는 `CAUCUS_*` env로 패널을 지목한다. 그런데 env는
+agent가 띄우는 모든 프로세스에 상속된다 — 패널의 agent가 Bash로 `claude -p`를
+돌리면 그 중첩 claude의 Stop hook도 같은 패널 id로 신호를 보낸다. 이전에는 그
+신호가 패널의 턴 종료로 처리되어 round가 중첩 실행의 답을 last message로 실은 채
+조기 배달됐고(실측), `record_turn_completed`가 패널의 `claude_session_id`를 중첩
+대화 id로 덮어썼다 — `TurnCompleted` lane event의 transcript도 남의 것이 된다.
+main 패널이면 `CAUCUS_HOOK_REPLY=1`까지 상속돼 round가 중첩 claude의 hook 응답으로
+빠져나갈 수 있었다.
+
+**규칙**: hook payload의 `session_id`(Claude 대화 id)가 신호의 정체다. env의 패널
+id는 라우팅 힌트일 뿐이다.
+
+- **바인딩은 spawn에서 정해진다.** claude 패널은 새 대화면 caucus가 만든 UUID로
+  `claude --session-id <uuid>`, 재개면 `--resume <id>`로 뜨고, manifest의
+  `claude_session_id`는 첫 신호 전부터 그 id다(`agent::spawn::ClaudeSession`).
+  첫 신호로 바인딩을 배우는 방식은 첫 턴 안의 중첩 실행이 먼저 도착하면 그대로
+  뚫리므로 쓰지 않는다. codex 패널은 Claude 대화가 없다(`None`). 바인딩된 대화와
+  `--resume`할 수 있는 대화는 다르다 — 턴이 한 번도 없으면 디스크에 대화가 없다.
+  그래서 restart·session record·`caucus resume`은 `resumable_session_id()`(그
+  대화의 턴이 caucus에 도착한 뒤에만 `Some`)를 쓰고, 없으면 새 대화로 뜬다.
+- **판정은 단일 진입점** `Multiplexer::ingest_signal`(로컬 소켓·sub-host 공통)에서:
+  turn/lifecycle 신호의 payload가 대화를 지목하지 않거나(codex notify — notify는
+  패널별 `-c` 인자라 아무도 상속하지 않는다) 패널의 대화를 지목하면 그 패널의
+  신호다. 다른 대화를 지목한 turn 신호는 env 없는 신호와 똑같이 §7.8 해석기로
+  증명을 요구받는다(exact id / transcript lineage). 증명 못 하면 reply sender를
+  drop(allow)하고 아무것도 바꾸지 않는다 — manifest·lane event 스트림·round
+  어디에도 닿지 않는다.
+- **lineage는 이어짐만 센다.** 중첩 `claude -p`의 transcript도 `derived-from`
+  레코드로 부모(패널의) 대화를 명시하지만 `via: "subprocess"`다. 이어짐은
+  `via: "clear" | "compact"`뿐이며, 알 수 없는 `via`도 세지 않는다.
+- **`/clear`는 새 대화를 시작한다**(새 `session_id`; compaction은 id를 유지 —
+  실측). `SessionStart(clear)` 시점에는 새 transcript가 아직 디스크에 없어
+  lineage로 증명할 수 없고, `claude -p /clear`도 `SessionStart(clear)`를
+  발화한다(실측). 그래서 증명은 직전의 `SessionEnd(reason=clear)`가 진다 — 그
+  payload는 끝나는 대화, 즉 패널 자신의 id를 싣는다. 패널 자신의 `SessionEnd(clear)`
+  뒤의 `SessionStart(clear)`만 패널을 새 대화로 옮기고(`manifest::record_conversation`
+  + session record 재기록) `/clear` phase를 닫는다. 중첩 `/clear`의 `SessionEnd`는
+  남의 대화라 무시된다. 대기 표시(`clearing`)는 패널 자신의 다른 신호가 오면
+  풀린다.
+- `SessionEnd` hook은 `HOOK_EVENTS`에 추가돼 `caucus init --install-hook`이
+  설치한다(doctor가 누락을 경고).
+
+**알려진 한계**
+
+- `SessionEnd` hook이 없는 설치(재설치 전)에서는 `/clear`의 hook close가 발화하지
+  않고 §7.9 3번 층(재조정)이 늦게 닫는다. 바인딩은 다음 Stop에서 새 transcript의
+  `derived-from(via=clear)`로 증명되어 옮겨진다.
+- sub-host 패널은 transcript를 main이 읽을 수 없어(§7.8) lineage fallback이 없다 —
+  `SessionEnd`가 없으면 그 패널은 `/clear` 뒤 신호를 증명하지 못한다.
+- `SessionEnd(clear)`와 `SessionStart(clear)` 사이에, 그리고 둘의 소켓 도착 순서가
+  뒤집힌 경우 다음 자기 신호 전까지, 백그라운드로 이미 돌던 중첩 프로세스가
+  `/clear`를 실행하면 그 대화로 옮겨질 수 있다.
+- 패널의 대화 id 자체로 `claude --resume <id>`를 돌리는 중첩 실행은 같은 대화라
+  구분하지 않는다. `caucus signal note`는 agent의 셸에서 쓰라고 만든 채널이라
+  상속 env를 그대로 신뢰한다(턴을 끝내지 않는다).
 
 ---
 

@@ -200,8 +200,9 @@ pub enum CompactTrigger {
 }
 
 /// What kind of lifecycle event a [`LifecycleSignal`] carries. Serialised
-/// internally tagged on `kind` (`post_compact` / `session_start`) so the wire
-/// vocabulary stays disjoint from turn signals and notes.
+/// internally tagged on `kind` (`post_compact` / `session_start` /
+/// `session_end`) so the wire vocabulary stays disjoint from turn signals and
+/// notes.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LifecycleKind {
@@ -214,6 +215,11 @@ pub enum LifecycleKind {
     /// string so a source this binary does not know is ignored, not a parse
     /// failure that drops the line.
     SessionStart { source: String },
+    /// A session ended (`SessionEnd` hook), with Claude Code's `reason`. Its
+    /// payload names the conversation that ended, so `reason = clear` from the
+    /// panel's own conversation is what lets the `SessionStart(clear)` after
+    /// it move the panel to the new conversation (`docs/design.md` §7.10).
+    SessionEnd { reason: String },
 }
 
 /// One session-lifecycle signal, posted by the `PostCompact` / `SessionStart`

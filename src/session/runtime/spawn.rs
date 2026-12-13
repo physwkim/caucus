@@ -1,7 +1,7 @@
 use super::*;
 use crate::agent::lane_event::{LaneEvent, LaneEventKind};
 use crate::agent::manifest::{self};
-use crate::agent::spawn::{CaucusMcp, SpawnRequest};
+use crate::agent::spawn::{CaucusMcp, ClaudeSession, SpawnRequest};
 use crate::mcp::McpError;
 use crate::panel::lifecycle;
 use crate::render::Layout;
@@ -329,7 +329,10 @@ impl Multiplexer {
             // role's tool restriction is the boundary (`SpawnRequest` doc).
             skip_permissions: true,
             mcp_config_path,
-            resume_session_id,
+            claude_session: match resume_session_id {
+                Some(id) => ClaudeSession::Resume(id),
+                None => ClaudeSession::new_conversation(),
+            },
             system_prompt,
             caucus_mcp,
             caucus_bin,
@@ -551,7 +554,7 @@ impl Multiplexer {
         let role = manifest.role.clone();
         let agent_cli = Some(manifest.agent_cli);
         let model = manifest.model.clone();
-        let resume_session_id = manifest.claude_session_id().map(str::to_string);
+        let resume_session_id = manifest.resumable_session_id().map(str::to_string);
         // A restarted panel stays on its host. A host that cannot take the
         // replacement now refuses the restart before the old panel is torn
         // down.

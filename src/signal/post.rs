@@ -187,6 +187,7 @@ fn discover_socks(dir: &Path) -> Vec<std::path::PathBuf> {
 pub(crate) enum LifecycleHook {
     PostCompact,
     SessionStart,
+    SessionEnd,
 }
 
 /// Run `caucus signal post --kind post-compact|session-start` — post one
@@ -194,7 +195,8 @@ pub(crate) enum LifecycleHook {
 ///
 /// Reads the hook payload from stdin like [`run`] and lifts the discriminating
 /// field out of it: `trigger` (`manual` / `auto`) for `PostCompact`, `source`
-/// (`startup` / `resume` / `clear` / `compact`) for `SessionStart`. A payload
+/// (`startup` / `resume` / `clear` / `compact`) for `SessionStart`, `reason`
+/// (`clear` / `logout` / `other` / …) for `SessionEnd`. A payload
 /// whose field is absent or (for `trigger`) unknown posts nothing — it does not
 /// even open the socket: with no readable discriminant the runtime could take
 /// no decision from the line, and a hook process must never fail the panel it
@@ -232,6 +234,10 @@ pub(crate) fn run_lifecycle(
         },
         LifecycleHook::SessionStart => match field("source") {
             Some(source) => LifecycleKind::SessionStart { source },
+            None => return Ok(()),
+        },
+        LifecycleHook::SessionEnd => match field("reason") {
+            Some(reason) => LifecycleKind::SessionEnd { reason },
             None => return Ok(()),
         },
     };

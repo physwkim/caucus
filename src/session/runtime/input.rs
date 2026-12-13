@@ -402,6 +402,9 @@ impl Multiplexer {
     ) {
         use crate::signal::StopDirective;
 
+        // A turn of the panel's conversation: no `/clear` is under way.
+        self.clearing.remove(&signal.panel_id);
+
         // A Stop fired while the session still has backgrounded work in flight
         // is a *pause*, not a completion — Claude Code says so on the payload
         // (`TurnSignal::background_tasks_in_flight`), and the round-settle gate
@@ -496,13 +499,13 @@ impl Multiplexer {
         // re-persist the session record so a relaunch can `--resume` it.
         let mut session_id_changed = false;
         if let Some(manifest) = self.manifests.get_mut(&signal.panel_id) {
-            let before = manifest.claude_session_id().map(str::to_string);
+            let before = manifest.resumable_session_id().map(str::to_string);
             if let Err(err) =
                 manifest::record_turn_completed(manifest, &self.session.root_dir, &signal)
             {
                 warn!(panel = %signal.panel_id, error = %err, "manifest turn-signal write failed");
             }
-            session_id_changed = manifest.claude_session_id().map(str::to_string) != before;
+            session_id_changed = manifest.resumable_session_id().map(str::to_string) != before;
         }
         if session_id_changed {
             self.persist_record();
@@ -593,6 +596,8 @@ impl Multiplexer {
                     self.close_local_command(sig.panel_id, "/clear");
                 }
             }
+            // Read by the conversation gate alone (`handle_bound_lifecycle`).
+            LifecycleKind::SessionEnd { .. } => {}
         }
     }
 

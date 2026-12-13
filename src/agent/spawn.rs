@@ -94,12 +94,10 @@ pub struct SpawnRequest {
     /// instance loads the caucus MCP server; `None` for every other panel.
     /// Honoured only by the `claude` backend (`--mcp-config`).
     pub mcp_config_path: Option<PathBuf>,
-    /// Claude Code conversation id to resume (`claude --resume <id>`). Set on
-    /// the resume launch path so a relaunched agent continues its prior
-    /// conversation. Honoured only by the `claude` backend — codex has no
-    /// standard resume flag, so for it the id is ignored and the agent spawns
-    /// fresh.
-    pub resume_session_id: Option<String>,
+    /// The Claude Code conversation the agent runs, fixed before launch.
+    /// Honoured only by the `claude` backend — codex has no standard resume
+    /// flag, so for it the session is ignored and the agent spawns fresh.
+    pub claude_session: ClaudeSession,
     /// The role's system-prompt text — either an inline prompt from a free-form
     /// `spawn_role` call or the text resolved from `role.system_prompt_template`
     /// (`crate::role::prompt::resolve`). `None` when the role configures no
@@ -145,10 +143,36 @@ impl Default for SpawnRequest {
             sock_path: None,
             skip_permissions: false,
             mcp_config_path: None,
-            resume_session_id: None,
+            claude_session: ClaudeSession::new_conversation(),
             system_prompt: None,
             caucus_mcp: None,
             caucus_bin: None,
+        }
+    }
+}
+
+/// The Claude Code conversation a claude panel runs. caucus names it before
+/// launch, so a turn signal can be matched against the panel's own
+/// conversation from the very first one (`docs/design.md` §7.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeSession {
+    /// A new conversation under this id (`claude --session-id <uuid>`).
+    New(String),
+    /// Continue this conversation (`claude --resume <id>`), on the resume
+    /// launch path.
+    Resume(String),
+}
+
+impl ClaudeSession {
+    /// A new conversation under a fresh UUID.
+    pub fn new_conversation() -> Self {
+        Self::New(uuid::Uuid::new_v4().to_string())
+    }
+
+    /// The conversation id.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::New(id) | Self::Resume(id) => id,
         }
     }
 }
@@ -257,11 +281,11 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
             model.as_deref(),
             request.skip_permissions,
             request.mcp_config_path.as_deref(),
-            request.resume_session_id.as_deref(),
+            &request.claude_session,
             system_prompt.as_deref(),
             request.is_main(),
         ),
-        // codex has no standard resume flag — `resume_session_id` is
+        // codex has no standard resume flag — `claude_session` is
         // intentionally ignored and the agent spawns fresh. It also has no
         // system-prompt *flag*, but its `-c instructions=<text>` config override
         // sets the agent's base instructions, so the role prompt is injected
@@ -349,14 +373,20 @@ fn claude_args(
     model: Option<&str>,
     skip_permissions: bool,
     mcp_config: Option<&std::path::Path>,
-    resume_session_id: Option<&str>,
+    session: &ClaudeSession,
     system_prompt: Option<&str>,
     is_main: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
-    if let Some(id) = resume_session_id {
-        args.push("--resume".into());
-        args.push(id.into());
+    match session {
+        ClaudeSession::Resume(id) => {
+            args.push("--resume".into());
+            args.push(id.into());
+        }
+        ClaudeSession::New(id) => {
+            args.push("--session-id".into());
+            args.push(id.into());
+        }
     }
     if let Some(m) = model {
         args.push("--model".into());
@@ -552,9 +582,11 @@ pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> 
         cli,
         request.effective_model(),
     );
-    // Until its first turn reports one, the conversation is the one resumed.
+    // The panel's own conversation, which a turn signal must name to count
+    // for it (`docs/design.md` §7.10).
     if cli == AgentCli::Claude {
-        manifest.claude_session_id = request.resume_session_id.clone();
+        manifest.claude_session_id = Some(request.claude_session.id().to_string());
+        manifest.conversation_started = matches!(request.claude_session, ClaudeSession::Resume(_));
     }
     Ok(SpawnOutcome {
         panel_id,
@@ -1328,7 +1360,7 @@ mod tests {
         let req = SpawnRequest {
             role: role(),
             agent_name: "reviewer-r1".into(),
-            resume_session_id: Some("conv-9f3a".into()),
+            claude_session: ClaudeSession::Resume("conv-9f3a".into()),
             ..SpawnRequest::default()
         };
         let cmd = build_command(&req, PanelId::new());
@@ -1339,52 +1371,70 @@ mod tests {
         );
     }
 
+    /// A new conversation is named on the argv instead of resumed.
     #[test]
-    fn claude_argv_omits_resume_by_default() {
+    fn claude_argv_names_a_new_conversation() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "reviewer-r1".into(),
             ..SpawnRequest::default()
         };
-        let cmd = build_command(&req, PanelId::new());
-        assert!(!args_of(&cmd).contains(&"--resume".to_string()));
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert!(!args.contains(&"--resume".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--session-id", req.claude_session.id()]),
+            "{args:?}"
+        );
     }
 
-    /// codex has no standard resume flag — a set `resume_session_id` must be
+    /// codex has no standard resume flag — a set `claude_session` must be
     /// ignored, not leaked onto its argv.
     #[test]
-    fn codex_ignores_resume_session_id() {
+    fn codex_ignores_the_claude_session() {
         let mut r = role();
         r.agent_cli = AgentCli::Codex;
         r.model = None;
         let req = SpawnRequest {
             role: r,
             agent_name: "x".into(),
-            resume_session_id: Some("conv-xyz".into()),
+            claude_session: ClaudeSession::Resume("conv-xyz".into()),
             ..SpawnRequest::default()
         };
         let cmd = build_command(&req, PanelId::new());
         let args = args_of(&cmd);
         assert!(
             !args.contains(&"--resume".to_string()),
-            "codex must ignore resume_session_id: {args:?}"
+            "codex must ignore claude_session: {args:?}"
         );
         assert!(!args.contains(&"conv-xyz".to_string()));
     }
 
-    /// A resumed claude agent's manifest holds the conversation it resumes
-    /// before its first turn ends, so a record written meanwhile still names
-    /// it; codex resumes nothing, so its manifest names none.
+    /// A claude agent's manifest holds its conversation — resumed or new —
+    /// before its first turn ends; codex runs none, so its manifest names none.
     #[test]
-    fn a_resumed_claude_manifest_names_its_conversation_from_the_start() {
+    fn a_claude_manifest_names_its_conversation_from_the_start() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "reviewer-r1".into(),
-            resume_session_id: Some("conv-9f3a".into()),
+            claude_session: ClaudeSession::Resume("conv-9f3a".into()),
             ..SpawnRequest::default()
         };
         let outcome = spawn(&req).unwrap();
         assert_eq!(outcome.manifest.claude_session_id(), Some("conv-9f3a"));
+        assert_eq!(outcome.manifest.resumable_session_id(), Some("conv-9f3a"));
+
+        let fresh = SpawnRequest {
+            claude_session: ClaudeSession::new_conversation(),
+            ..req.clone()
+        };
+        let outcome = spawn(&fresh).unwrap();
+        assert_eq!(
+            outcome.manifest.claude_session_id(),
+            Some(fresh.claude_session.id())
+        );
+        // No turn yet: nothing on disk for `--resume` to continue.
+        assert_eq!(outcome.manifest.resumable_session_id(), None);
 
         let codex = SpawnRequest {
             agent_cli_override: Some(AgentCli::Codex),

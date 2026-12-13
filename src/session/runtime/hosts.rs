@@ -542,10 +542,10 @@ impl Multiplexer {
             return;
         }
         match event {
-            SignalEvent::Turn(signal) => self.handle_signal_with_reply(signal, reply),
+            SignalEvent::Turn(signal) => self.handle_bound_signal(signal, reply, source),
             SignalEvent::Unbound(sig) => self.handle_unbound_signal(sig, reply, source),
             SignalEvent::Note(note) => self.handle_note(note),
-            SignalEvent::Lifecycle(sig) => self.handle_lifecycle(sig),
+            SignalEvent::Lifecycle(sig) => self.handle_bound_lifecycle(sig),
         }
     }
 
@@ -668,6 +668,8 @@ mod tests {
             None,
         );
         manifest.worktree_path = worktree.as_ref().map(|(path, _)| path.clone());
+        // The conversation a spawn names, and `stop` reports.
+        manifest.claude_session_id = Some("conv-1".into());
         manifest::write(&mut manifest, &mux.session.root_dir, None).unwrap();
         mux.panels.push(Panel {
             id,

@@ -75,12 +75,17 @@ pub struct AgentManifest {
     /// (`docs/design.md` §7.4, §8.5). Backs `read_panel(mode=last_message)`.
     #[serde(default)]
     pub(crate) last_message: Option<String>,
-    /// Claude Code's own conversation id, lifted from the Stop hook payload's
-    /// `session_id` field. `claude --resume <id>` needs this to continue the
-    /// agent's conversation after a caucus relaunch. `None` until the first
-    /// turn signal carries one (or for non-claude backends).
+    /// The Claude Code conversation the agent runs: named at spawn
+    /// (`agent::spawn::ClaudeSession`), moved only by a proven successor
+    /// (`docs/design.md` §7.10). A turn signal counts for the panel only when
+    /// its payload names it. `None` for non-claude backends.
     #[serde(default)]
     pub(crate) claude_session_id: Option<String>,
+    /// Whether a turn of `claude_session_id` has reached caucus, so the
+    /// conversation exists on disk and `claude --resume` can continue it. A
+    /// conversation named at spawn, or begun by `/clear`, has none yet.
+    #[serde(default)]
+    pub(crate) conversation_started: bool,
     /// Path of the agent's conversation transcript (JSONL), lifted from its
     /// turn signals (`TurnSignal::transcript_path`). Lets the main worker read
     /// the whole conversation from disk instead of scraping the terminal.
@@ -138,6 +143,7 @@ impl AgentManifest {
             error: None,
             last_message: None,
             claude_session_id: None,
+            conversation_started: false,
             transcript_path: None,
             last_note: None,
             last_notification: None,
@@ -151,10 +157,17 @@ impl AgentManifest {
         self.last_message.as_deref()
     }
 
-    /// Claude Code's conversation id for this agent, if a turn signal has
-    /// carried one — what `claude --resume` needs to continue the session.
+    /// The Claude Code conversation this agent runs (see the field).
     pub fn claude_session_id(&self) -> Option<&str> {
         self.claude_session_id.as_deref()
+    }
+
+    /// The conversation `claude --resume` can continue: the agent's own, once
+    /// a turn of it has reached caucus.
+    pub fn resumable_session_id(&self) -> Option<&str> {
+        self.claude_session_id
+            .as_deref()
+            .filter(|_| self.conversation_started)
     }
 
     /// Path of the agent's conversation transcript (JSONL), if a turn signal
@@ -343,16 +356,18 @@ pub(crate) fn record_turn_completed(
         .push(LaneEvent::now(LaneEventKind::TurnCompleted));
     manifest.last_message = signal.last_message.clone();
 
-    // Lift Claude Code's own conversation id from the Stop hook payload — it
-    // is what `claude --resume <id>` needs to continue this agent after a
-    // caucus relaunch. Absent for non-claude backends; keep any prior value
-    // if a later signal omits it.
+    // A signal reaching here is the agent's own (`docs/design.md` §7.10): its
+    // conversation is the agent's, or the successor a lineage claim proved,
+    // and a turn of it means `claude --resume <id>` can continue it. Absent
+    // for non-claude backends; keep any prior value if a later signal omits
+    // it.
     if let Some(sid) = signal
         .raw_hook_payload
         .get("session_id")
         .and_then(serde_json::Value::as_str)
     {
         manifest.claude_session_id = Some(sid.to_string());
+        manifest.conversation_started = true;
     }
 
     // Same keep-if-absent rule as the conversation id: the transcript path is
@@ -393,6 +408,18 @@ pub(crate) fn record_turn_completed(
         manifest.error.as_deref(),
         manifest.current_blocker.as_ref(),
     );
+    to_disk(manifest, session_root)
+}
+
+/// Move the agent to the conversation `/clear` started (`docs/design.md`
+/// §7.10), so its later turn signals count for it and a relaunch resumes it.
+pub(crate) fn record_conversation(
+    manifest: &mut AgentManifest,
+    session_root: &Path,
+    claude_session_id: &str,
+) -> Result<(), ManifestError> {
+    manifest.claude_session_id = Some(claude_session_id.to_string());
+    manifest.conversation_started = false;
     to_disk(manifest, session_root)
 }
 
@@ -962,6 +989,12 @@ mod tests {
         // Persisted: a fresh read sees the same id.
         let back = read(tmp.path(), manifest.agent_id).unwrap();
         assert_eq!(back.claude_session_id(), Some("claude-conv-7b2"));
+        assert_eq!(back.resumable_session_id(), Some("claude-conv-7b2"));
+
+        // `/clear` moves the agent to a conversation with no turn yet.
+        record_conversation(&mut manifest, tmp.path(), "claude-conv-8c3").unwrap();
+        assert_eq!(manifest.claude_session_id(), Some("claude-conv-8c3"));
+        assert_eq!(manifest.resumable_session_id(), None);
     }
 
     /// A turn signal without a `session_id` in its payload leaves the

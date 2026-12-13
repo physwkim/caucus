@@ -28,6 +28,11 @@
 //! host's panels by rule 1 alone: its transcript and cwd name that host's
 //! filesystem, which main cannot read.
 //!
+//! The same resolution proves a signal posted *with* env whose conversation is
+//! not the named panel's (`handle_bound_signal`): the env is inherited, so a
+//! nested `claude` an agent runs posts under its panel's identity — its
+//! conversation id is what gives it away (`docs/design.md` §7.10).
+//!
 //! A conversation judged not-ours after a complete lineage read is cached
 //! (`Multiplexer::unbound_unclaimed`) so ordinary env-less Claude sessions on
 //! the machine do not cost a transcript read per turn. A panel spawned later
@@ -37,10 +42,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::*;
-use crate::signal::{StopDirective, TurnSignal, UnboundSignal};
+use crate::signal::{LifecycleKind, LifecycleSignal, StopDirective, TurnSignal, UnboundSignal};
 
 /// How much of a transcript's head a lineage scan reads. A fork's transcript
 /// begins with bookkeeping records (file-history snapshots can run to hundreds
@@ -66,7 +71,110 @@ pub(super) enum UnboundMatch {
     Lineage,
 }
 
+/// The conversation a Claude hook payload names (`session_id`). `None` for a
+/// payload naming none — codex's notify JSON.
+fn payload_conversation(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+}
+
 impl Multiplexer {
+    /// Whether a signal carrying `payload` is `panel`'s own: it names the
+    /// conversation the panel runs, or no conversation at all (codex notify,
+    /// whose command line names the panel and is inherited by nothing).
+    fn is_panels_own(&self, panel: PanelId, payload: &serde_json::Value) -> bool {
+        match payload_conversation(payload) {
+            None => true,
+            Some(sid) => {
+                self.manifests
+                    .get(&panel)
+                    .and_then(|m| m.claude_session_id())
+                    == Some(sid)
+            }
+        }
+    }
+
+    /// Ingest a turn signal posted with the `CAUCUS_*` env. The env names a
+    /// panel, but every process the agent starts inherits it — a nested
+    /// `claude` posts under the panel's identity too — so the signal counts
+    /// for that panel only when it names the panel's conversation. Any other
+    /// conversation must be proven like an env-less signal.
+    pub(super) fn handle_bound_signal(
+        &mut self,
+        sig: TurnSignal,
+        reply: Option<tokio::sync::oneshot::Sender<StopDirective>>,
+        source: Option<&str>,
+    ) {
+        if self.is_panels_own(sig.panel_id, &sig.raw_hook_payload) {
+            return self.handle_signal_with_reply(sig, reply);
+        }
+        debug!(
+            panel = %sig.panel_id,
+            claude_session_id = ?payload_conversation(&sig.raw_hook_payload),
+            "turn signal names another conversation than its panel's; resolving it"
+        );
+        let unbound = UnboundSignal {
+            unbound: true,
+            ts: sig.ts,
+            kind: sig.kind,
+            claude_session_id: payload_conversation(&sig.raw_hook_payload).map(str::to_string),
+            transcript_path: sig.transcript_path,
+            cwd: sig
+                .raw_hook_payload
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .map(std::path::PathBuf::from),
+            last_message: sig.last_message,
+            raw_hook_payload: sig.raw_hook_payload,
+        };
+        self.handle_unbound_signal(unbound, reply, source);
+    }
+
+    /// Ingest a lifecycle signal, under the same rule as
+    /// [`Self::handle_bound_signal`]: only the panel's own conversation acts
+    /// on it. The one exception is the conversation `/clear` starts, which the
+    /// panel adopts only right after its own conversation reported ending by
+    /// `/clear` — a nested `claude -p /clear` ends a conversation that is not
+    /// the panel's, so it moves nothing.
+    pub(super) fn handle_bound_lifecycle(&mut self, sig: LifecycleSignal) {
+        let panel = sig.panel_id;
+        let own = self.is_panels_own(panel, &sig.raw_hook_payload);
+        match &sig.kind {
+            LifecycleKind::SessionEnd { reason } if own => {
+                if reason == "clear" {
+                    self.clearing.insert(panel);
+                }
+            }
+            LifecycleKind::SessionStart { source }
+                if !own && source == "clear" && self.clearing.remove(&panel) =>
+            {
+                if let Some(sid) = payload_conversation(&sig.raw_hook_payload)
+                    && let Some(manifest) = self.manifests.get_mut(&panel)
+                {
+                    if let Err(err) = crate::agent::manifest::record_conversation(
+                        manifest,
+                        &self.session.root_dir,
+                        sid,
+                    ) {
+                        warn!(%panel, error = %err, "manifest conversation write failed");
+                    }
+                    self.persist_record();
+                }
+                self.handle_lifecycle(sig);
+            }
+            _ if own => {
+                self.clearing.remove(&panel);
+                self.handle_lifecycle(sig);
+            }
+            _ => debug!(
+                %panel,
+                claude_session_id = ?payload_conversation(&sig.raw_hook_payload),
+                "lifecycle signal names another conversation than its panel's; dropped"
+            ),
+        }
+    }
+
     /// Ingest an [`UnboundSignal`]: resolve which panel (if any) it belongs to
     /// and hand the bound signal to the ordinary turn-completion owner. A
     /// signal that resolves to no panel drops `reply`, which the server
@@ -244,7 +352,9 @@ impl Multiplexer {
 /// A fork's transcript carries the records copied from its parent
 /// conversation, and each record names its own conversation id as a top-level
 /// field — `sessionId` on Claude Code's newer record shapes, `session_id` on
-/// older ones, so both spellings are collected. Only top-level fields count:
+/// older ones, so both spellings are collected. A conversation `/clear` started
+/// copies nothing; its `derived-from` record names the one it continues
+/// ([`continued_conversations`]). Otherwise only top-level fields count:
 /// a conversation id merely *mentioned* in message text sits nested under the
 /// record's message content and must not create lineage (the main worker's
 /// conversation routinely quotes its sub-agents' ids).
@@ -286,8 +396,34 @@ fn transcript_head_session_ids(path: &Path) -> Option<(HashSet<String>, bool)> {
                 ids.insert(sid.to_string());
             }
         }
+        ids.extend(continued_conversations(&record));
     }
     Some((ids, complete))
+}
+
+/// The conversations a transcript's `derived-from` record says this one
+/// continues. `clear` and `compact` carry the same agent on; `subprocess` is a
+/// nested `claude` the agent ran — another agent, whose record names the
+/// panel's conversation all the same — so it, and any `via` not known to be a
+/// continuation, does not count.
+fn continued_conversations(record: &serde_json::Value) -> Vec<String> {
+    if record.get("type").and_then(serde_json::Value::as_str) != Some("derived-from") {
+        return Vec::new();
+    }
+    record
+        .get("sessions")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            matches!(
+                s.get("via").and_then(serde_json::Value::as_str),
+                Some("clear" | "compact")
+            )
+        })
+        .filter_map(|s| s.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -299,7 +435,7 @@ mod tests {
     use crate::role::spec::AgentCli;
     use crate::session::id::AgentId;
     use crate::session::runtime::test_support::*;
-    use crate::signal::TurnKind;
+    use crate::signal::{SignalEvent, TurnKind};
     use tempfile::TempDir;
 
     /// Insert a hermetic `/bin/cat` panel (no real agent CLI needed).
@@ -659,5 +795,212 @@ mod tests {
     #[test]
     fn transcript_head_scan_of_a_missing_file_is_none() {
         assert!(transcript_head_session_ids(Path::new("/nonexistent/t.jsonl")).is_none());
+    }
+
+    /// A `derived-from` record contributes the conversations it continues
+    /// (`clear`, `compact`), never the parent of a nested run (`subprocess`).
+    #[test]
+    fn transcript_head_scan_follows_continuations_only() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"derived-from\",\"sessionId\":\"conv-new\",\"sessions\":[",
+                "{\"id\":\"conv-cleared\",\"via\":\"clear\"},",
+                "{\"id\":\"conv-compacted\",\"via\":\"compact\"},",
+                "{\"id\":\"conv-parent\",\"via\":\"subprocess\"}]}\n",
+            ),
+        )
+        .unwrap();
+        let (ids, _) = transcript_head_session_ids(&path).unwrap();
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort();
+        assert_eq!(ids, vec!["conv-cleared", "conv-compacted", "conv-new"]);
+    }
+
+    /// A Stop as a hook posts it with the panel's inherited env.
+    fn env_stop(mux: &Multiplexer, panel: PanelId, payload: serde_json::Value) -> SignalEvent {
+        SignalEvent::Turn(TurnSignal::now(
+            mux.session.id,
+            panel,
+            TurnKind::Stop,
+            Some("mcp__alpha__alpha_ping".into()),
+            payload,
+        ))
+    }
+
+    fn env_lifecycle(
+        mux: &Multiplexer,
+        panel: PanelId,
+        kind: LifecycleKind,
+        sid: &str,
+    ) -> SignalEvent {
+        SignalEvent::Lifecycle(LifecycleSignal::now(
+            mux.session.id,
+            panel,
+            kind,
+            serde_json::json!({ "session_id": sid }),
+        ))
+    }
+
+    fn state_of(mux: &Multiplexer, panel: PanelId) -> PanelState {
+        mux.panels.iter().find(|p| p.id == panel).unwrap().state()
+    }
+
+    /// A `claude -p` the main worker runs inherits its panel's env, so its
+    /// Stop arrives naming the main panel. Its conversation is not the
+    /// panel's and its transcript links to the panel only as `subprocess`:
+    /// the panel stays working, the hook reply carries no round, nothing
+    /// reaches the manifest or the lane-event stream, and the panel keeps its
+    /// conversation. The panel's own Stop then settles it.
+    #[tokio::test]
+    async fn a_nested_claude_signal_does_not_count_for_its_panel() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = panel_with_known_id(&mut mux, "conv-main");
+        mux.main_panel_id = Some(main);
+        mux.enqueue_question_notice(PanelId::new(), "reviewer".into(), "which API?".into());
+        let transcript = tmp.path().join("nested.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"derived-from\",\"sessionId\":\"conv-nested\",\"sessions\":",
+                "[{\"id\":\"conv-main\",\"via\":\"subprocess\"}]}\n",
+                "{\"type\":\"user\",\"sessionId\":\"conv-nested\"}\n",
+            ),
+        )
+        .unwrap();
+        let mut lanes = crate::agent::lane_bus::subscribe();
+
+        let nested = env_stop(
+            &mux,
+            main,
+            serde_json::json!({
+                "session_id": "conv-nested",
+                "cwd": mux.session.repo_path.display().to_string(),
+                "transcript_path": transcript.display().to_string(),
+            }),
+        );
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        mux.ingest_signal(nested, Some(tx), None);
+
+        assert_eq!(state_of(&mux, main), PanelState::Working);
+        assert!(rx.try_recv().is_err(), "no round rides a nested hook");
+        let manifest = &mux.manifests[&main];
+        assert!(
+            !manifest
+                .lane_events
+                .iter()
+                .any(|e| e.kind == crate::agent::lane_event::LaneEventKind::TurnCompleted),
+            "{:?}",
+            manifest.lane_events
+        );
+        assert_eq!(manifest.claude_session_id(), Some("conv-main"));
+        assert_eq!(manifest.last_message, None);
+        while let Ok(record) = lanes.try_recv() {
+            assert_ne!(record.panel_id, main, "nothing published for the panel");
+        }
+
+        mux.ingest_signal(
+            env_stop(&mux, main, serde_json::json!({ "session_id": "conv-main" })),
+            None,
+            None,
+        );
+        assert_eq!(state_of(&mux, main), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// `claude -p /clear` run inside a panel ends and starts conversations
+    /// that are not the panel's, so it moves nothing; the panel's own
+    /// `/clear` — its conversation's `SessionEnd(clear)`, then
+    /// `SessionStart(clear)` — moves it to the new one and closes the command.
+    #[tokio::test]
+    async fn only_the_panels_own_clear_moves_its_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = panel_with_known_id(&mut mux, "conv-a");
+        let end = || LifecycleKind::SessionEnd {
+            reason: "clear".into(),
+        };
+        let start = || LifecycleKind::SessionStart {
+            source: "clear".into(),
+        };
+
+        mux.ingest_signal(env_lifecycle(&mux, id, end(), "conv-n1"), None, None);
+        mux.ingest_signal(env_lifecycle(&mux, id, start(), "conv-n2"), None, None);
+        assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-a"));
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+
+        mux.ingest_signal(env_lifecycle(&mux, id, end(), "conv-a"), None, None);
+        mux.ingest_signal(env_lifecycle(&mux, id, start(), "conv-b"), None, None);
+        assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A `/clear` whose `SessionEnd` never reached caucus (an install without
+    /// that hook): the new conversation's first Stop is claimed through its
+    /// transcript's `derived-from` record, which moves the panel to it.
+    #[tokio::test]
+    async fn a_cleared_conversation_is_claimed_through_its_derived_from_record() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = panel_with_known_id(&mut mux, "conv-a");
+        let transcript = tmp.path().join("cleared.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"derived-from\",\"sessionId\":\"conv-b\",\"sessions\":",
+                "[{\"id\":\"conv-a\",\"via\":\"clear\"}]}\n",
+                "{\"type\":\"user\",\"sessionId\":\"conv-b\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let stop = env_stop(
+            &mux,
+            id,
+            serde_json::json!({
+                "session_id": "conv-b",
+                "cwd": mux.session.repo_path.display().to_string(),
+                "transcript_path": transcript.display().to_string(),
+            }),
+        );
+        mux.ingest_signal(stop, None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
+        mux.shutdown();
+    }
+
+    /// A codex panel runs no Claude conversation: a Claude hook's Stop under
+    /// its env is a nested `claude`, while codex's own notify (which names no
+    /// conversation) settles it.
+    #[tokio::test]
+    async fn a_claude_hook_does_not_count_for_a_codex_panel() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = push_cat_panel(&mut mux, "worker", PanelState::Working);
+        let mf = AgentManifest::new(
+            mux.session.id,
+            id,
+            "worker",
+            "worker-1",
+            AgentCli::Codex,
+            None,
+        );
+        mux.manifests.insert(id, mf);
+
+        mux.ingest_signal(
+            env_stop(&mux, id, serde_json::json!({ "session_id": "conv-nested" })),
+            None,
+            None,
+        );
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+
+        let notify = serde_json::json!({ "type": "agent-turn-complete", "thread-id": "t-1" });
+        mux.ingest_signal(env_stop(&mux, id, notify), None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
     }
 }

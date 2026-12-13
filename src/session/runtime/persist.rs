@@ -22,7 +22,7 @@ impl Multiplexer {
                     is_main: self.main_panel_id == Some(panel.id),
                     worktree_branch: self.worktree_branches.get(&panel.id).cloned(),
                     claude_session_id: manifest
-                        .and_then(|m| m.claude_session_id().map(str::to_string)),
+                        .and_then(|m| m.resumable_session_id().map(str::to_string)),
                     host: panel.pty.host().map(str::to_string),
                     agent_id: Some(panel.agent_id),
                 }

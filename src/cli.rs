@@ -266,6 +266,7 @@ pub enum SignalKindArg {
     Error,
     PostCompact,
     SessionStart,
+    SessionEnd,
 }
 
 impl SignalKindArg {
@@ -276,7 +277,9 @@ impl SignalKindArg {
             SignalKindArg::Stop => Some(TurnKind::Stop),
             SignalKindArg::ToolBlocked => Some(TurnKind::ToolBlocked),
             SignalKindArg::Error => Some(TurnKind::Error),
-            SignalKindArg::PostCompact | SignalKindArg::SessionStart => None,
+            SignalKindArg::PostCompact
+            | SignalKindArg::SessionStart
+            | SignalKindArg::SessionEnd => None,
         }
     }
 
@@ -286,6 +289,7 @@ impl SignalKindArg {
         match self {
             SignalKindArg::PostCompact => Some(LifecycleHook::PostCompact),
             SignalKindArg::SessionStart => Some(LifecycleHook::SessionStart),
+            SignalKindArg::SessionEnd => Some(LifecycleHook::SessionEnd),
             SignalKindArg::Stop | SignalKindArg::ToolBlocked | SignalKindArg::Error => None,
         }
     }
@@ -971,6 +975,7 @@ mod tests {
             (SignalKindArg::Error, "error"),
             (SignalKindArg::PostCompact, "post-compact"),
             (SignalKindArg::SessionStart, "session-start"),
+            (SignalKindArg::SessionEnd, "session-end"),
         ] {
             let cli = Cli::try_parse_from([
                 "caucus",
@@ -1002,6 +1007,10 @@ mod tests {
         assert_eq!(
             SignalKindArg::SessionStart.lifecycle_hook(),
             Some(LifecycleHook::SessionStart)
+        );
+        assert_eq!(
+            SignalKindArg::SessionEnd.lifecycle_hook(),
+            Some(LifecycleHook::SessionEnd)
         );
     }
 
