@@ -43,6 +43,7 @@ mod spawn;
 mod spawn_async;
 mod tasks;
 mod unbound;
+mod visible;
 mod wait;
 
 use self::mcp::PendingSubmit;

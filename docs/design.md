@@ -2120,7 +2120,12 @@ Task가 바뀌면 그 순간 `subscribe_events` 피드에 한 줄이 나간다. 
 **envelope.** 새 Task, 이어지는 메시지, 취소는 맡은 패널에 `[task <id> from <보낸 쪽 role | user>]
 <text>`로 들어간다. text는 Part를 이어 붙인 것이다(`data`는 JSON, `url`은 `<url>`). 본문 안의
 `[task `는 `\[task `로 바꾼다 — envelope 모양을 caucus 하나가 정하므로 escape도 caucus가 하고, 보내는
-쪽은 escape하지 않는다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
+쪽은 escape하지 않는다. 보낸 쪽 이름과 본문의 제어 문자(C0 중 `\n`·`\t` 말고 전부, DEL, C1)와 보이지
+않거나 방향을 바꾸는 서식 문자(U+200B–200F, U+202A–202E, U+2066–2069, U+FEFF)는 `\u{1b}`처럼 보이는
+escape로 쓴다(`runtime::visible::visible`). 받는 쪽은 보낸 것을 보고, 그중 어느 것도 동작하지 않는다.
+정착 보고도 envelope이라 같은 규칙을 탄다. caucus가 main에 넣는 다른 글 — 워커 배달(push·pull·hook
+reply 공용), question notice, blocked-prompt notice, stranded nudge, resume notice — 도 조립하는 자리에서
+같은 함수를 지난다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
 거부되고 다음 tick에 다시 시도한다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
 입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
 메시지)와 정착 보고는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림(취소, 리마인더)은

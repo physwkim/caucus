@@ -1,3 +1,4 @@
+use super::visible::visible;
 use super::*;
 use crate::agent::derive_state::DerivedState;
 use crate::agent::manifest::TurnMark;
@@ -1181,10 +1182,12 @@ impl Multiplexer {
         if !self.main_deliverable() {
             return;
         }
-        let notice = self
-            .resume_round_notice
-            .clone()
-            .expect("checked Some above");
+        let notice = visible(
+            self.resume_round_notice
+                .as_deref()
+                .expect("checked Some above"),
+        )
+        .into_owned();
         match McpToolSurface::send_keys(self, main_id, &notice, true) {
             // Delivered: drop the in-memory copy and the durable backup together.
             Ok(()) => {
@@ -1478,6 +1481,7 @@ impl Multiplexer {
              finishes. Use read_panel or kill_panel if they should not be \
              running at all.",
         );
+        let notice = visible(&notice).into_owned();
         match McpToolSurface::send_keys(self, main_id, &notice, true) {
             // Arm the cooldown only on a real push. A failed delivery must not
             // start the cooldown, or the next tick would wait it out on a nudge
@@ -1602,10 +1606,11 @@ impl Multiplexer {
                  turn to answer into; the question may explain why it stopped.)"
                 .to_string(),
         };
-        format!(
+        visible(&format!(
             "[caucus] panel {} (role: {}) asks:\n{}\n{}",
             notice.panel, notice.role, notice.body, guidance
-        )
+        ))
+        .into_owned()
     }
 
     /// Announce to the main worker when a panel in a pending round has stopped
@@ -1794,7 +1799,7 @@ impl Multiplexer {
     /// how the main worker answers it: `select_option` for a menu, `send_keys`
     /// for a yes/no prompt.
     fn blocked_prompt_notice(pid: PanelId, role: &str, prompt: &BlockedPrompt) -> String {
-        match prompt {
+        let notice = match prompt {
             BlockedPrompt::Selection(menu) => format!(
                 "[caucus] panel {pid} (role: {role}) is waiting on a selection — \
                  answer it so the round can finish.\n{}\n(answer with \
@@ -1808,7 +1813,8 @@ impl Multiplexer {
                  send_keys({pid}, \"y\") or send_keys({pid}, \"n\") as appropriate; \
                  caucus never auto-answers prompts.)"
             ),
-        }
+        };
+        visible(&notice).into_owned()
     }
 
     /// Pick which round panel to announce a blocking prompt for this tick.
@@ -2031,7 +2037,7 @@ impl Multiplexer {
         let c = self.worker_contribution(w)?;
         let report = self.assemble_watch_report(w, &c);
         let path = self.spill_watch_report(w, &report);
-        Some(self.render_watch_summary(w, &c, path.as_deref()))
+        Some(visible(&self.render_watch_summary(w, &c, path.as_deref())).into_owned())
     }
 
     /// Write one worker's full delivery report to
@@ -4767,6 +4773,14 @@ mod tests {
         });
         assert!(!text.contains("send_keys"), "gone: {text}");
         assert!(text.contains("exited"), "gone: {text}");
+
+        // A question's text is shown, not acted on.
+        let text = mux.question_notice(&QuestionNotice {
+            panel: sub,
+            role: "reviewer".into(),
+            body: "ok?\u{2066}\u{1b}c".into(),
+        });
+        assert!(text.contains("ok?\\u{2066}\\u{1b}c"), "coded: {text}");
         mux.shutdown();
     }
 
@@ -5183,6 +5197,34 @@ mod tests {
             mux.take_ready_round_deliveries().is_empty(),
             "a delivered panel cannot be taken twice"
         );
+        mux.shutdown();
+    }
+
+    /// A worker's own text reaches main with its controls and bidi
+    /// characters shown as escapes, whichever path delivers it.
+    #[tokio::test]
+    async fn a_worker_delivery_shows_controls_as_escapes() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let sub = push_cat_panel(&mut mux, "reviewer", PanelState::Working);
+        mux.note_prompt_delivered(sub);
+        arm(&mut mux, sub, 3600);
+        // The watch reads the agent's last message, which the manifest keeps.
+        let manifest = crate::agent::manifest::AgentManifest::new(
+            mux.session.id,
+            sub,
+            "reviewer",
+            "reviewer-1",
+            crate::role::spec::AgentCli::Claude,
+            None,
+        );
+        mux.manifests.insert(sub, manifest);
+        stop_turn(&mut mux, sub, "done \u{202e}fdp.exe \u{200b}x");
+        let deliveries = mux.take_ready_round_deliveries();
+        assert_eq!(deliveries.len(), 1);
+        let text = &deliveries[0];
+        assert!(text.contains("done \\u{202e}fdp.exe \\u{200b}x"), "{text}");
+        assert!(!text.contains(['\u{202e}', '\u{200b}']), "{text}");
         mux.shutdown();
     }
 
