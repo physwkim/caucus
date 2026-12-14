@@ -559,7 +559,7 @@ impl Multiplexer {
     /// timeline. A panel waiting on tasks it delegated itself is not
     /// stalled, so it is not reminded. caucus never reports for it.
     pub(super) fn remind_unreported_tasks(&mut self, panel: PanelId) {
-        if self.tasks.has_open_delegated_by(panel) {
+        if self.tasks.has_running_delegated_by(panel) {
             return;
         }
         let reports = self.reports_via(panel);
@@ -2255,6 +2255,34 @@ mod tests {
                 1,
                 "an input-required task is not reminded"
             );
+            mux.shutdown();
+        }
+
+        /// A panel that delegated work still running is waiting on it and is
+        /// not reminded; once that work asks it for input, the panel is not
+        /// waiting on anyone, and a task it left unreported is reminded.
+        #[tokio::test]
+        async fn a_delegated_task_asking_for_input_does_not_hold_back_a_reminder() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let lead = agent(&mut mux, "lead");
+            let helper = agent(&mut mux, "helper");
+            delegate_as(&mut mux, Principal::User, lead, "do it");
+            let sub = delegate_as(&mut mux, Principal::Panel(lead), helper, "part");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            stop(&mut mux, lead);
+            assert_eq!(reminders(&mux, lead), 0, "waiting on its helper");
+            report(
+                &mut mux,
+                sub,
+                helper,
+                Report::InputRequired,
+                Some("which?"),
+                vec![],
+            );
+            stop(&mut mux, lead);
+            assert_eq!(reminders(&mux, lead), 1, "the helper waits on it");
             mux.shutdown();
         }
     }

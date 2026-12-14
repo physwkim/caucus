@@ -1077,19 +1077,22 @@ impl TaskStore {
         self.commit(next)
     }
 
-    /// Whether `panel` has an open task assigned to it.
-    pub fn has_open_assigned_to(&self, panel: PanelId) -> bool {
+    /// Whether `panel` holds a task that has not settled: work it was
+    /// handed and owes a report on. An input- or auth-required task waits on
+    /// its delegator, not on `panel`.
+    pub fn has_running_assigned_to(&self, panel: PanelId) -> bool {
         self.tasks
             .values()
-            .any(|e| matches!(e, Entry::Open(t) if t.common.tenant == panel))
+            .any(|e| !e.state().is_settled() && e.common().tenant == panel)
     }
 
-    /// Whether `panel` delegated a task that is still open — it is waiting
-    /// on that work, so ending its turn is not a stall.
-    pub fn has_open_delegated_by(&self, panel: PanelId) -> bool {
+    /// Whether `panel` delegated a task that has not settled — it is waiting
+    /// on that work, so ending its turn is not a stall. A delegated task that
+    /// asks for input waits on `panel` instead.
+    pub fn has_running_delegated_by(&self, panel: PanelId) -> bool {
         self.tasks
             .values()
-            .any(|e| matches!(e, Entry::Open(t) if t.common.delegator == Principal::Panel(panel)))
+            .any(|e| !e.state().is_settled() && e.common().delegator == Principal::Panel(panel))
     }
 
     /// Every task, read-only.
@@ -1758,6 +1761,24 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    /// A task that settled on input or auth waits on its delegator, so it
+    /// keeps neither side busy; a submitted or working one does.
+    #[test]
+    fn only_unsettled_tasks_keep_their_panels_busy() {
+        let mut f = fixture();
+        let id = f.create();
+        assert!(f.store.has_running_assigned_to(f.worker));
+        assert!(f.store.has_running_delegated_by(f.main));
+        f.report(&id, Report::InputRequired).unwrap();
+        assert!(!f.store.has_running_assigned_to(f.worker), "input-required");
+        assert!(!f.store.has_running_delegated_by(f.main), "input-required");
+        f.report(&id, Report::AuthRequired).unwrap();
+        assert!(!f.store.has_running_delegated_by(f.main), "auth-required");
+        f.report(&id, Report::Working).unwrap();
+        assert!(f.store.has_running_assigned_to(f.worker));
+        assert!(f.store.has_running_delegated_by(f.main));
     }
 
     /// A cancel is owed to the delegator as a report only when someone else

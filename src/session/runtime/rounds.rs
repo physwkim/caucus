@@ -1436,7 +1436,7 @@ impl Multiplexer {
                 .filter(|p| {
                     p.id != main_id
                         && p.state() == PanelState::Working
-                        && !self.tasks.has_open_assigned_to(p.id)
+                        && !self.tasks.has_running_assigned_to(p.id)
                 })
                 .map(|p| p.id)
                 .collect()

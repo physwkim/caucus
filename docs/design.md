@@ -2198,7 +2198,7 @@ UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
 **리마인더.** 패널의 턴이 Stop 신호로 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
 Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 끝낸 것이다 — 리마인더 envelope 하나를
 보내고 `task_reminded`를 기록한다. Task마다 지시(새 Task 또는 이어지는 메시지) 하나에 한 번뿐이다.
-자기가 맡긴 열린 Task가 있는 패널은 그것을 기다리는 중이므로 리마인더를 받지 않는다. caucus는 결과를
+자기가 맡긴 Task가 아직 정착하지 않은(SUBMITTED·WORKING) 패널은 그것을 기다리는 중이므로 리마인더를 받지 않는다(맡긴 Task가 입력·승인을 물으면 그쪽이 이 패널을 기다리는 것이므로 리마인더를 막지 않는다). caucus는 결과를
 지어내지 않는다.
 
 **맡긴 쪽에게.** 패널이 맡긴 Task가 정착 상태(§13.2)의 status를 새로 가질 때마다, 맡긴 패널은 그
@@ -2215,7 +2215,7 @@ status가 다시 빚이 된다. 맡긴 쪽이 스스로 취소한 CANCELED는 �
 보고다 — 단, 제어 서버가 그 답 줄을 호출자에게 실제로 썼을 때만(`ControlJob::written`). 쓰였는지 모르는
 동안에는 표시도 envelope도 없고 main의 pull·hook-reply도 그 보고를 가져가지 않는다. 쓰이지
 않았으면(호출자가 이미 끊김) 보고는 빚으로 남아 envelope으로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
-Task를 `task(s) still running`으로 함께 보여 준다. 열린 Task를 맡은 패널이 `Working`이면 main은
+Task를 `task(s) still running`으로 함께 보여 준다. 정착하지 않은 Task를 맡은 패널이 `Working`이면 main은
 stranded가 아니다(§7.6의 nudge 대상에서 빠진다) — 그 보고가 깨우는 경로다.
 
 **main의 MCP 도구.** `delegate(panel, text)`, `task_reply(task, text)`, `task_cancel(task)`,
