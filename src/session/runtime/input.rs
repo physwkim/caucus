@@ -992,22 +992,12 @@ impl Multiplexer {
         self.open_turn(panel_id, Submission::Work);
     }
 
-    /// A `\r` that submits `panel_id`'s input line was just written to its
-    /// PTY, by a send, a deferred Enter or a keypress, with `own_prompt` its
-    /// writer's line being a prompt. The only place a prompt is counted, so
-    /// the forward half of the outstanding-prompt accounting: submitted while
-    /// the panel's turn was open, a prompt opens no turn of its own (the agent
-    /// CLI queues it), so without this count the *earlier* turn's Stop would
-    /// pass for its boundary. The `\r` submits a paste whose Enter is still
-    /// owed too, so that Enter is settled here and its line counted with this
-    /// one, once.
-    ///
-    /// Into a panel paused on a blocked prompt (selection menu, `[y/N]`) the
-    /// `\r` is an **answer**: it resumes the open turn, which has *not*
-    /// ended, so exactly one Stop still follows. Counting it would make that
-    /// single Stop read as "a queued prompt is still pending", pinning the
-    /// panel `Working` forever with its watch never settled; and it submits
-    /// no pasted line, so an owed Enter stays owed.
+    /// A `\r` that submits `panel_id`'s input line, `own_prompt` its
+    /// writer's line being a prompt, was just written: the only place a
+    /// prompt is counted. It also submits a paste whose Enter is owed, so that
+    /// Enter is settled and counted with it, once. Into a blocked prompt it is
+    /// an answer that resumes the open turn: one Stop still follows, so it
+    /// counts nothing and an owed Enter stays owed.
     pub(super) fn note_cr_written(&mut self, panel_id: PanelId, own_prompt: bool) {
         let answers_blocked_prompt = self
             .panels
