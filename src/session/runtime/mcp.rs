@@ -1,6 +1,6 @@
 use super::input::Submission;
 use super::lane::{self, Answer, Event, InputId, Lane, Note, Presence, Send, View};
-use super::rounds::MainNotice;
+use super::rounds::PanelNotice;
 use super::spawn_async::Site;
 use super::*;
 use crate::agent::derive_state::DerivedState;
@@ -396,13 +396,15 @@ impl Multiplexer {
     /// that fails does not stop the others. `reply` is answered at once, in
     /// the caller's order, with where each send stood: an answer is never
     /// waited for, and a send not yet written is reported queued, never
-    /// delivered. One that fails later is told to the main worker as a
-    /// notice ([`MainNotice::Undelivered`]).
+    /// delivered. One that fails later is told to `caller`, the panel that
+    /// made the broadcast, as a notice ([`PanelNotice::Undelivered`]); with no
+    /// caller it is logged.
     pub(crate) fn begin_broadcast(
         &mut self,
         panels: &[PanelId],
         text: &str,
         enter: bool,
+        caller: Option<PanelId>,
         reply: oneshot::Sender<ControlResponse>,
     ) {
         let mut sends = Vec::with_capacity(panels.len());
@@ -428,7 +430,14 @@ impl Multiplexer {
                         .iter()
                         .find(|p| p.id == panel)
                         .map_or_else(String::new, |p| p.role.clone());
-                    self.replies.insert(id, Reply::Notice { panel, role });
+                    self.replies.insert(
+                        id,
+                        Reply::Notice {
+                            panel,
+                            role,
+                            caller,
+                        },
+                    );
                     let queued = self.lanes.get(&panel).is_some_and(|lane| lane.queues(id));
                     let status = if queued {
                         SendStatus::Queued
@@ -558,8 +567,13 @@ pub(crate) enum Reply {
     /// A control-socket caller or the outbox, waiting on the channel.
     Caller(oneshot::Sender<ControlResponse>),
     /// A `broadcast` send its caller was told is written or queued: an
-    /// answer that is not ok goes to the main worker as a notice.
-    Notice { panel: PanelId, role: String },
+    /// answer that is not ok goes to `caller` as a notice, or to the log when
+    /// the user made the broadcast.
+    Notice {
+        panel: PanelId,
+        role: String,
+        caller: Option<PanelId>,
+    },
     /// A caucus delivery whose caller went on when its text was written:
     /// its text goes to `dropped-rounds.log` if it is not submitted.
     Spill(String),
@@ -724,13 +738,26 @@ impl Multiplexer {
                 // A closed channel: the caller hung up; nothing to tell.
                 let _ = reply.send(response(answer.clone()));
             }
-            Some(Reply::Notice { panel, role }) if !answer.is_ok() => {
+            Some(Reply::Notice {
+                panel,
+                role,
+                caller,
+            }) if !answer.is_ok() => {
                 let reason = response_message(answer.clone());
-                self.enqueue_main_notice(MainNotice::Undelivered {
-                    panel,
-                    role,
-                    reason,
-                });
+                match caller {
+                    Some(to) => self.enqueue_notice(PanelNotice::Undelivered {
+                        to,
+                        panel,
+                        role,
+                        reason,
+                    }),
+                    None => warn!(
+                        %panel,
+                        %role,
+                        %reason,
+                        "a broadcast send the user made did not go through"
+                    ),
+                }
             }
             Some(Reply::Spill(text)) if !answer.is_ok() => {
                 warn!(
@@ -2679,9 +2706,10 @@ mod tests {
         mux: &mut Multiplexer,
         panels: &[PanelId],
         text: &str,
+        caller: Option<PanelId>,
     ) -> Vec<crate::mcp::protocol::BroadcastSend> {
         let (tx, mut rx) = oneshot::channel();
-        mux.begin_broadcast(panels, text, true, tx);
+        mux.begin_broadcast(panels, text, true, caller, tx);
         match rx.try_recv() {
             Ok(ControlResponse::Broadcast { sends }) => sends,
             other => panic!("not answered at once: {other:?}"),
@@ -2690,13 +2718,14 @@ mod tests {
 
     /// A broadcast answers at once, a send still waiting for its agent to
     /// start reported queued; when that send later times out, the main
-    /// worker is told by a notice.
+    /// worker that made the broadcast is told by a notice.
     #[tokio::test]
     async fn a_broadcast_answers_at_once_and_tells_main_of_a_later_failure() {
         use crate::mcp::protocol::SendStatus;
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        mux.main_panel_id = Some(agent_panel(&mut mux));
+        let main = agent_panel(&mut mux);
+        mux.main_panel_id = Some(main);
         let started = agent_panel(&mut mux);
         bracket(&mut mux, started);
         let booting = agent_panel(&mut mux);
@@ -2706,7 +2735,7 @@ mod tests {
             .unwrap()
             .state = PanelState::Spawning;
 
-        let sends = broadcast_now(&mut mux, &[started, booting], "the agenda");
+        let sends = broadcast_now(&mut mux, &[started, booting], "the agenda", Some(main));
         let got: Vec<_> = sends.iter().map(|s| (s.panel, s.status)).collect();
         assert_eq!(
             got,
@@ -2715,17 +2744,66 @@ mod tests {
                 (booting, SendStatus::Queued)
             ]
         );
-        assert!(mux.pending_main_notices.is_empty());
+        assert!(mux.pending_notices.is_empty());
 
         mux.held_input_overdue();
         mux.poll_pending_submits();
-        let [MainNotice::Undelivered { panel, reason, .. }] =
-            mux.pending_main_notices.iter().collect::<Vec<_>>()[..]
+        let [
+            PanelNotice::Undelivered {
+                to, panel, reason, ..
+            },
+        ] = mux.pending_notices.iter().collect::<Vec<_>>()[..]
         else {
-            panic!("{:?}", mux.pending_main_notices);
+            panic!("{:?}", mux.pending_notices);
         };
-        assert_eq!(*panel, booting);
+        assert_eq!((*to, *panel), (main, booting));
         assert!(reason.contains("nothing was written"), "{reason}");
+        mux.shutdown();
+    }
+
+    /// A broadcast's later failure is told to the panel that made it, never
+    /// to main for it; one the user made, or whose maker is gone, is logged.
+    #[tokio::test]
+    async fn a_late_broadcast_failure_goes_to_its_caller() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = agent_panel(&mut mux);
+        mux.main_panel_id = Some(main);
+        let lead = agent_panel(&mut mux);
+        bracket(&mut mux, lead);
+        let booting = |mux: &mut Multiplexer| {
+            let id = agent_panel(mux);
+            mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Spawning;
+            id
+        };
+        let fail_later = |mux: &mut Multiplexer| {
+            mux.held_input_overdue();
+            mux.poll_pending_submits();
+        };
+
+        let to_lead = booting(&mut mux);
+        let _ = broadcast_now(&mut mux, &[to_lead], "the agenda", Some(lead));
+        fail_later(&mut mux);
+        mux.poll_notices();
+        assert!(mux.pending_notices.is_empty(), "{:?}", mux.pending_notices);
+        assert!(echoed(&mut mux, lead).contains("did not go through"));
+        assert!(!screen(&mux, main).contains("did not go through"));
+
+        let by_user = booting(&mut mux);
+        let _ = broadcast_now(&mut mux, &[by_user], "the agenda", None);
+        fail_later(&mut mux);
+        assert!(mux.pending_notices.is_empty(), "{:?}", mux.pending_notices);
+
+        let gone = agent_panel(&mut mux);
+        let to_gone = booting(&mut mux);
+        let _ = broadcast_now(&mut mux, &[to_gone], "the agenda", Some(gone));
+        let panel = mux.panels.iter_mut().find(|p| p.id == gone).unwrap();
+        crate::panel::lifecycle::transition(panel, PanelState::Exited).unwrap();
+        fail_later(&mut mux);
+        assert_eq!(mux.pending_notices.len(), 1);
+        mux.poll_notices();
+        assert!(mux.pending_notices.is_empty(), "{:?}", mux.pending_notices);
+        assert!(!echoed(&mut mux, main).contains("did not go through"));
         mux.shutdown();
     }
 
@@ -2741,7 +2819,7 @@ mod tests {
         let idle = hooked_panel(&mut mux);
         let ghost = PanelId::new();
 
-        let sends = broadcast_now(&mut mux, &[busy, idle, ghost], "/compact");
+        let sends = broadcast_now(&mut mux, &[busy, idle, ghost], "/compact", None);
         let got: Vec<_> = sends.iter().map(|s| (s.panel, s.status)).collect();
         assert_eq!(
             got,

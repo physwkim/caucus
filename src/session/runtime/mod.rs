@@ -50,7 +50,7 @@ mod wait;
 
 use self::lane::{InputId, Lane};
 use self::mcp::Reply;
-use self::rounds::{MainNotice, WorkerWatch};
+use self::rounds::{PanelNotice, WorkerWatch};
 pub(crate) use self::scroll::ScrollState;
 
 /// The live multiplexer: one [`Session`] plus every panel running in it.
@@ -237,16 +237,15 @@ pub struct Multiplexer {
     /// leaves `Working` (a real boundary), sits on a blocked prompt, or is
     /// detached.
     lost_turn_probe: HashMap<PanelId, input::LostTurnProbe>,
-    /// Notices waiting to be announced to the main worker: `question` notes
-    /// posted by panel agents (`caucus signal note --kind question`), and
-    /// `broadcast` sends that failed after the broadcast was answered. FIFO,
-    /// drained
-    /// one per tick by [`Multiplexer::poll_main_notices`] under the same
-    /// `main_deliverable` gate as every other caucus→main push. Capped at
-    /// [`rounds::MAIN_NOTICE_CAP`] (oldest dropped, with a warning) so a
+    /// Notices waiting to be announced to a panel's agent: `question` notes
+    /// posted by panel agents (`caucus signal note --kind question`), for the
+    /// main worker, and `broadcast` sends that failed after the broadcast was
+    /// answered, for the panel that made it. FIFO per panel, drained one per
+    /// panel per tick by [`Multiplexer::poll_notices`]. Capped at
+    /// [`rounds::NOTICE_CAP`] (oldest dropped, with a warning) so a
     /// runaway agent cannot grow it unbounded. Ephemeral, like
     /// `watches`: a notice does not survive a caucus restart.
-    pending_main_notices: VecDeque<MainNotice>,
+    pending_notices: VecDeque<PanelNotice>,
     /// Instant of the last stranded-main nudge, or `None` while not stranded.
     /// caucus's only caucus→main pushes require a registered round; if the
     /// main worker ends its turn without one while sub-panels still run, no
@@ -482,7 +481,7 @@ impl Multiplexer {
                 main_compose_since: None,
                 main_last_boundary_hook_continued: false,
                 notified_blockers: HashMap::new(),
-                pending_main_notices: VecDeque::new(),
+                pending_notices: VecDeque::new(),
                 auto_answered: HashMap::new(),
                 local_commands_without_turn: HashMap::new(),
                 outstanding_prompts: HashMap::new(),

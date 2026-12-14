@@ -194,7 +194,8 @@ impl Multiplexer {
                     panels,
                     text,
                     enter,
-                } => self.begin_broadcast(&panels, &text, enter, reply),
+                    caller,
+                } => self.begin_broadcast(&panels, &text, enter, caller, reply),
                 ControlRequest::A2a { caller, call } => {
                     self.begin_a2a(caller, call, reply, written)
                 }
@@ -380,7 +381,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         // The ghost is interleaved between the two real ids — it must not
         // stop `b` from receiving the text.
-        mux.begin_broadcast(&[a, ghost, b], "the agenda", true, tx);
+        mux.begin_broadcast(&[a, ghost, b], "the agenda", true, None, tx);
 
         // Each real panel took the text with `enter=true`: written and its
         // turn opened (`Working`), or held whole for an agent still booting,

@@ -75,7 +75,7 @@ pub struct ControlCall {
     #[serde(default)]
     pub params: Value,
     /// The panel making the call; absent is the user. Read by the A2A
-    /// methods and `task_update` only (`docs/design.md` §13.4).
+    /// methods, `task_update` and `broadcast` (`docs/design.md` §13.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
     /// A2A service parameters (`A2A-Version`), keys case-insensitive.
@@ -184,12 +184,14 @@ pub enum ControlRequest {
     /// does no turn/`Working` bookkeeping — it is a bare keystroke.
     SendKey { panel: PanelId, key: String },
     /// Type the same `text` into several panels' PTYs at once — a round's
-    /// fan-out. Equivalent to one [`ControlRequest::SendKeys`] per panel;
-    /// executed synchronously like `SendKeys`, not deferred.
+    /// fan-out, made by `caller` (`None`: the user). Answered at once with
+    /// [`ControlResponse::Broadcast`], each panel's send as it stands then; a
+    /// send that fails later is told to `caller`.
     Broadcast {
         panels: Vec<PanelId>,
         text: String,
         enter: bool,
+        caller: Option<PanelId>,
     },
     /// Send `Ctrl-C` (0x03) to a panel's PTY.
     CtrlC { panel: PanelId },
@@ -329,18 +331,22 @@ impl ControlRequest {
     /// [`Self::from_call`] does. The control socket decodes here and nowhere
     /// else.
     pub fn from_control_call(call: &ControlCall) -> Result<Self, CallError> {
-        let Some(method) = A2aMethod::of(&call.method) else {
-            return Self::decode_tool(&call.method, &call.params)
-                .map_err(|message| CallError::new(ErrorCode::InvalidRequest, message));
-        };
         let invalid = |message: String| CallError::new(ErrorCode::InvalidRequest, message);
-        let caller = match call.caller.as_deref().filter(|c| !c.is_empty()) {
-            None => None,
-            Some(raw) => Some(
-                raw.parse::<PanelId>()
-                    .map_err(|e| invalid(format!("invalid caller panel id `{raw}`: {e}")))?,
-            ),
+        let caller = || match call.caller.as_deref().filter(|c| !c.is_empty()) {
+            None => Ok(None),
+            Some(raw) => raw
+                .parse::<PanelId>()
+                .map(Some)
+                .map_err(|e| invalid(format!("invalid caller panel id `{raw}`: {e}"))),
         };
+        let Some(method) = A2aMethod::of(&call.method) else {
+            let mut request = Self::decode_tool(&call.method, &call.params).map_err(invalid)?;
+            if let Self::Broadcast { caller: by, .. } = &mut request {
+                *by = caller()?;
+            }
+            return Ok(request);
+        };
+        let caller = caller()?;
         if method.needs_version() {
             check_version(call.service_params.as_ref())?;
         }
@@ -532,6 +538,7 @@ impl ControlRequest {
                     panels,
                     text,
                     enter,
+                    caller: None,
                 })
             }
             "ctrl_c" => Ok(Self::CtrlC {
@@ -1123,7 +1130,25 @@ mod tests {
                 panels: vec![a, b],
                 text: "the agenda".into(),
                 enter: true,
+                caller: None,
             }
+        );
+    }
+
+    /// A broadcast call line names its caller, as an A2A call does.
+    #[test]
+    fn a_broadcast_call_carries_its_caller() {
+        let (a, main) = (PanelId::new(), PanelId::new());
+        let mut call = ControlCall::new(
+            "1",
+            "broadcast",
+            json!({"panels": [a.to_string()], "text": "go"}),
+        );
+        call.caller = Some(main.to_string());
+        let req = ControlRequest::from_control_call(&call).unwrap();
+        assert!(
+            matches!(req, ControlRequest::Broadcast { caller, .. } if caller == Some(main)),
+            "{req:?}"
         );
     }
 
@@ -1141,6 +1166,7 @@ mod tests {
                 panels: vec![a],
                 text: "hi".into(),
                 enter: false,
+                caller: None,
             }
         );
     }

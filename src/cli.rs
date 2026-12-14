@@ -143,6 +143,9 @@ pub enum Command {
         /// Path to the main caucus process's control socket.
         #[arg(long)]
         control_sock: PathBuf,
+        /// The panel whose agent runs this server: its calls are made as it.
+        #[arg(long)]
+        caller: Option<PanelId>,
     },
     /// Make one control-socket call against a running session and print the
     /// reply lines — the main worker's MCP tools (`list_panels`,
@@ -530,7 +533,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             session,
             panel,
         ),
-        Some(Command::McpServe { control_sock }) => run_mcp_serve(&control_sock),
+        Some(Command::McpServe {
+            control_sock,
+            caller,
+        }) => run_mcp_serve(&control_sock, caller),
         Some(Command::Ctl {
             sock,
             session,
@@ -552,8 +558,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
 /// Blocks serving JSON-RPC over stdio until `stdin` reaches EOF (the parent
 /// Claude Code instance closed the pipe). A control-socket I/O failure is a
 /// per-call error surfaced as an MCP tool error, not a process exit.
-fn run_mcp_serve(control_sock: &std::path::Path) -> Result<ExitCode> {
-    crate::mcp::serve::run(control_sock).context("run caucus mcp-serve")?;
+fn run_mcp_serve(control_sock: &std::path::Path, caller: Option<PanelId>) -> Result<ExitCode> {
+    crate::mcp::serve::run(control_sock, caller).context("run caucus mcp-serve")?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1280,16 +1286,23 @@ mod tests {
 
     #[test]
     fn mcp_serve_parses_control_sock() {
+        let panel = PanelId::new();
         let cli = Cli::try_parse_from([
             "caucus",
             "mcp-serve",
             "--control-sock",
             "/tmp/caucus-ctl.sock",
+            "--caller",
+            &panel.to_string(),
         ])
         .unwrap();
         match cli.command {
-            Some(Command::McpServe { control_sock }) => {
+            Some(Command::McpServe {
+                control_sock,
+                caller,
+            }) => {
                 assert_eq!(control_sock, PathBuf::from("/tmp/caucus-ctl.sock"));
+                assert_eq!(caller, Some(panel));
             }
             other => panic!("expected McpServe, got {other:?}"),
         }

@@ -16,9 +16,10 @@ use super::manifest::AgentManifest;
 /// The caucus MCP server registration for the main worker panel: the absolute
 /// `caucus` binary and the control socket it serves on. The main worker drives
 /// the sub-agent panels through this server's tools (`spawn_role`, `list_panels`,
-/// ...). claude registers it via the written `.mcp.json` (`mcp_config_path`,
-/// `--mcp-config`); codex has no such flag, so its argv injects
+/// ...). claude registers it with `--mcp-config` and the config inline; codex
+/// has no such flag, so its argv injects
 /// `-c mcp_servers.caucus.{command,args,tool_timeout_sec}` built from this.
+/// Either way the server is told the panel it serves (`--caller`).
 /// `None` for every non-main panel — a sub-agent is not an orchestrator and
 /// must not receive the caucus tool surface.
 #[derive(Debug, Clone)]
@@ -89,11 +90,6 @@ pub struct SpawnRequest {
     /// the agent. This only suppresses interactive confirmations that would
     /// otherwise stall an agent inside a non-interactive panel.
     pub skip_permissions: bool,
-    /// Path to an MCP-config JSON to register with the backend CLI
-    /// (`docs/design.md` §0 #4). Set for the main worker panel so its Claude Code
-    /// instance loads the caucus MCP server; `None` for every other panel.
-    /// Honoured only by the `claude` backend (`--mcp-config`).
-    pub mcp_config_path: Option<PathBuf>,
     /// The Claude Code conversation the agent runs, fixed before launch.
     /// Honoured only by the `claude` backend — codex has no standard resume
     /// flag, so for it the session is ignored and the agent spawns fresh.
@@ -110,8 +106,8 @@ pub struct SpawnRequest {
     /// ([`crate::role::prompt::subagent_worktree_contract`]).
     pub system_prompt: Option<String>,
     /// caucus MCP server registration — set only for the main worker panel (the
-    /// orchestrator). The codex backend consumes it via `-c mcp_servers.caucus.*`;
-    /// the claude backend uses `mcp_config_path` instead. `None` for sub-agents.
+    /// orchestrator): `--mcp-config` for claude, `-c mcp_servers.caucus.*` for
+    /// codex (`docs/design.md` §0 #4). `None` for sub-agents.
     pub caucus_mcp: Option<CaucusMcp>,
     /// The caucus a codex panel's `notify` runs. `None` is this running binary;
     /// a sub-host panel names the one on its host.
@@ -144,7 +140,6 @@ impl Default for SpawnRequest {
             session_dir: PathBuf::new(),
             sock_path: None,
             skip_permissions: false,
-            mcp_config_path: None,
             claude_session: ClaudeSession::new_conversation(),
             system_prompt: None,
             caucus_mcp: None,
@@ -287,12 +282,15 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     }
     let system_prompt = Some(parts.join("\n\n"));
 
+    let caucus_config = request.caucus_mcp.as_ref().map(|mcp| {
+        crate::mcp::serve::mcp_config_json(&mcp.caucus_bin, &mcp.control_sock, panel_id).to_string()
+    });
     let args: Vec<OsString> = match cli {
         AgentCli::Claude => claude_args(
             &request.role,
             model.as_deref(),
             request.skip_permissions,
-            request.mcp_config_path.as_deref(),
+            caucus_config.as_deref(),
             &request.claude_session,
             system_prompt.as_deref(),
             request.is_main(),
@@ -324,7 +322,7 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
                 model.as_deref(),
                 request.skip_permissions,
                 system_prompt.as_deref(),
-                request.caucus_mcp.as_ref(),
+                request.caucus_mcp.as_ref().map(|mcp| (mcp, panel_id)),
                 notify.as_ref(),
             )
         }
@@ -384,7 +382,7 @@ fn claude_args(
     role: &RoleSpec,
     model: Option<&str>,
     skip_permissions: bool,
-    mcp_config: Option<&std::path::Path>,
+    caucus_config: Option<&str>,
     session: &ClaudeSession,
     system_prompt: Option<&str>,
     is_main: bool,
@@ -441,13 +439,14 @@ fn claude_args(
     }
     // `--mcp-config` takes several values; it stays last so nothing after it
     // is read as one.
-    let mcp_configs: Vec<&std::path::Path> = mcp_config
+    let mcp_configs: Vec<OsString> = caucus_config
+        .map(OsString::from)
         .into_iter()
-        .chain(role.mcp_config.as_deref())
+        .chain(role.mcp_config.as_deref().map(OsString::from))
         .collect();
     if !mcp_configs.is_empty() {
         args.push("--mcp-config".into());
-        args.extend(mcp_configs.into_iter().map(OsString::from));
+        args.extend(mcp_configs);
     }
     args
 }
@@ -471,7 +470,7 @@ fn codex_args(
     model: Option<&str>,
     skip_permissions: bool,
     system_prompt: Option<&str>,
-    caucus_mcp: Option<&CaucusMcp>,
+    caucus_mcp: Option<(&CaucusMcp, PanelId)>,
     notify: Option<&CodexNotify>,
 ) -> Vec<OsString> {
     // Two startup choosers would stop a codex panel before its first turn, and
@@ -503,7 +502,7 @@ fn codex_args(
     // *does* honour (verified: codex starts the server and discovers its tools,
     // unlike the trust gate that ignores `-c`). The command path is quoted as a
     // TOML string; the args are a TOML string array.
-    if let Some(mcp) = caucus_mcp {
+    if let Some((mcp, caller)) = caucus_mcp {
         args.push("-c".into());
         let mut command = OsString::from("mcp_servers.caucus.command=\"");
         command.push(mcp.caucus_bin.as_os_str());
@@ -514,7 +513,7 @@ fn codex_args(
         let mut server_args =
             OsString::from("mcp_servers.caucus.args=[\"mcp-serve\", \"--control-sock\", \"");
         server_args.push(mcp.control_sock.as_os_str());
-        server_args.push("\"]");
+        server_args.push(format!("\", \"--caller\", \"{caller}\"]"));
         args.push(server_args);
 
         args.push("-c".into());
@@ -1124,7 +1123,8 @@ mod tests {
             }),
             ..SpawnRequest::default()
         };
-        let args = args_of(&build_command(&req, PanelId::new()));
+        let panel = PanelId::new();
+        let args = args_of(&build_command(&req, panel));
         assert!(
             args.windows(2)
                 .any(|w| w[0] == "-c"
@@ -1134,8 +1134,10 @@ mod tests {
         assert!(
             args.windows(2).any(|w| w[0] == "-c"
                 && w[1]
-                    == "mcp_servers.caucus.args=[\"mcp-serve\", \"--control-sock\", \
-                        \"/repo/.caucus/sessions/S1/control.sock\"]"),
+                    == format!(
+                        "mcp_servers.caucus.args=[\"mcp-serve\", \"--control-sock\", \
+                         \"/repo/.caucus/sessions/S1/control.sock\", \"--caller\", \"{panel}\"]"
+                    )),
             "codex must register the caucus server args: {args:?}"
         );
         let timeout = format!(
@@ -1375,15 +1377,24 @@ mod tests {
         let req = SpawnRequest {
             role: r,
             agent_name: "main-1".into(),
-            mcp_config_path: Some(PathBuf::from("/tmp/caucus/.mcp.json")),
+            caucus_mcp: Some(CaucusMcp {
+                caucus_bin: PathBuf::from("/bin/caucus"),
+                control_sock: PathBuf::from("/tmp/ctl.sock"),
+            }),
             ..SpawnRequest::default()
         };
-        let args = args_of(&build_command(&req, PanelId::new()));
+        let panel = PanelId::new();
+        let args = args_of(&build_command(&req, panel));
+        let caucus = crate::mcp::serve::mcp_config_json(
+            std::path::Path::new("/bin/caucus"),
+            std::path::Path::new("/tmp/ctl.sock"),
+            panel,
+        );
         assert_eq!(
             args[args.len() - 3..],
             [
                 "--mcp-config".to_string(),
-                "/tmp/caucus/.mcp.json".to_string(),
+                caucus.to_string(),
                 "/srv/gate/main.json".to_string()
             ]
         );
@@ -1419,20 +1430,26 @@ mod tests {
         assert!(spawn(&claude).is_ok());
     }
 
+    /// The main worker's caucus server is registered inline, naming the
+    /// panel it serves.
     #[test]
     fn claude_argv_includes_mcp_config_when_set() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "main-1".into(),
-            mcp_config_path: Some(PathBuf::from("/tmp/caucus/.mcp.json")),
+            caucus_mcp: Some(CaucusMcp {
+                caucus_bin: PathBuf::from("/bin/caucus"),
+                control_sock: PathBuf::from("/tmp/ctl.sock"),
+            }),
             ..SpawnRequest::default()
         };
-        let cmd = build_command(&req, PanelId::new());
-        let args = args_of(&cmd);
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--mcp-config", "/tmp/caucus/.mcp.json"])
-        );
+        let panel = PanelId::new();
+        let args = args_of(&build_command(&req, panel));
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        let config: serde_json::Value = serde_json::from_str(&args[at + 1]).unwrap();
+        let server_args = &config["mcpServers"]["caucus"]["args"];
+        assert_eq!(server_args[3], "--caller");
+        assert_eq!(server_args[4], panel.to_string());
     }
 
     #[test]

@@ -720,8 +720,11 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
   (cap 32, drop-oldest)에 쌓이고, round 배달과 동일한 deliverability gate
   (main `Idle` + compose hold 없음, `main_deliverable`)에서 tick당 하나씩
   `send_keys`로 들어간다. main이 사라지면(패널 없음/`Exited`) 큐를 버린다 —
-  round 배달과 같은 규칙. 같은 큐(`pending_main_notices`)에 `broadcast`의 send가
-  답한 뒤에 실패한 것도 선다(§7.11 입력 lane).
+  round 배달과 같은 규칙. 같은 큐(`pending_notices`)에 `broadcast`의 send가
+  답한 뒤에 실패한 것도 서는데, 그 notice는 main이 아니라 broadcast를 부른
+  패널에게 간다(§7.11 입력 lane). 큐의 notice는 받을 패널을 하나씩 가지며, 패널마다
+  tick당 하나씩 배달된다: main은 위 gate로, 다른 패널은 `Idle`이고 watch가 없고
+  화면이 막히지 않았을 때. 받을 패널이 사라진 notice는 경고와 함께 버린다.
 - notice의 안내 절은 **배달 시점의 패널 상태**를 보고한다. notice는 round
   push 뒤에서 main 턴 하나를 통째로 기다릴 수 있고(같은 push-per-tick 게이트),
   그 창에서 질문한 패널이 정착하거나 종료할 수 있다: `Working`이면 "mid-turn,
@@ -749,7 +752,7 @@ shell로 보고하는(`reports_via = "shell"`, §6) 모든 sub-agent system prom
 **해결**: main의 턴 경계에서 원자적으로 전달한다. Claude Stop hook이 stdout에
 `{"decision":"block","reason":"<텍스트>"}`를 내면 Claude는 **같은 턴 안에서**
 reason을 피드백으로 받아 계속한다(공식 문서 검증). due인 round의 요약과 대기
-중인 main notice들(question 노트, 늦게 실패한 broadcast send)을 그 reason으로 실어 보낸다. 키스트로크 push는 강등되지 않는다 — main이 먼저 idle이
+중인 main notice들(question 노트, main이 부른 broadcast의 늦게 실패한 send)을 그 reason으로 실어 보낸다. 키스트로크 push는 강등되지 않는다 — main이 먼저 idle이
 된 흔한 경우는 여전히 push가 전달하며, hook-reply는 "round가 main 턴 도중
 완료"된 경우를 턴 경계에서 닫는 보완이다. A2A Task 보고는 싣지 않는다(§13.7). reason 줄이 hook
 클라이언트의 한도(`MAX_REPLY_LINE_BYTES`, 256 KiB)를 넘으면 hook이 버리므로 처음부터 키스트로크로
@@ -786,8 +789,8 @@ compose 중, 런타임 종료)가 코드 0줄로 allow에 정합한다. allow를
    `collect_workers` pull을 hook reply로 일반화한 것: latch 갱신(I-9) → push와
    동일한 `watch_ready` 판정 → 준비된 워커마다 `render_watch_delivery` 후 그
    watch 제거(I-10))
-   **또는** 대기 중인 main notice (`take_main_notice_texts` — §7.5 큐
-   전체를 batch; push는 push마다 main 턴을 하나 여니까 tick당 1건이지만, reply는
+   **또는** 대기 중인 main notice (`take_main_notice_texts` — §7.5 큐에서
+   main에게 가는 것 전체를 batch; push는 push마다 main 턴을 하나 여니까 tick당 1건이지만, reply는
    하나의 이어지는 턴이라 나눠 보내면 notice가 main 턴 하나를 통째로 더
    기다린다). reason은 워커 요약이 앞(primary deliverable), notice들이 뒤.
 
@@ -814,7 +817,7 @@ EOF, 크기 초과, 파싱 실패, 미지의 action — 아무것도 출력하�
 `dropped-rounds.log`에 남는다. 전체 리포트는 어느 경우든 이미 디스크에 있다
 (`rounds/<panel-id>-<n>.md`).
 
-**종결 논증**: block 1회 = 준비된 워커 전체 + main notice 큐 전체
+**종결 논증**: block 1회 = 준비된 워커 전체 + main에게 가는 notice 전체
 소비이므로, 연속 block은 그 사이 새로 도착한 deliverable(새로 정착한 워커 또는
 새 notice)이 있어야만 가능하다 — 종결은
 구조적이고 `stop_hook_active` 파싱이 필요 없다. Claude의 연속 block 8회 하드
@@ -1238,7 +1241,9 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   패널마다 send가 어디 있는지로 곧바로 답한다 — `written`(글이 쓰였다), `queued`(아직
   아무것도 쓰이지 않았다), `refused`·`failed`(이유와 함께, 아무것도 쓰이지 않았다).
   쓰이지 않은 것을 `ok`로 알리지 않는다. 그 뒤 실패한 send(시간 안에 쓰이지 않음, Enter를
-  포기함)는 main에 `[caucus]` notice로 알린다(`MainNotice::Undelivered`).
+  포기함)는 broadcast를 부른 패널에 `[caucus]` notice로 알린다(`PanelNotice::Undelivered`).
+  부른 패널은 호출 줄의 `caller`다: `mcp-serve --caller <panel>`이 자기 호출마다 찍는다.
+  caller가 없으면(사용자의 `caucus ctl`) 로그에 남기고, main에 기본으로 보내지 않는다.
 - **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
   id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 다른 키가 그것을
   제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음) — 패널을 hook에 올리는
@@ -1762,7 +1767,10 @@ caucus task update <id> --state <state> [--text <line>] [--artifact <text>]... [
                                     # sock/session/panel은 CAUCUS_* env.
                                     # 보고가 틀리면 2, 소켓에 못 닿으면 3
 
-caucus mcp-serve --control-sock <p> # main worker용 stdio MCP 서버
+caucus mcp-serve --control-sock <p> [--caller <panel>]
+                                    # main worker용 stdio MCP 서버; --caller는
+                                    # 호출마다 `caller`로 찍는다. claude main은
+                                    # 이 설정을 `--mcp-config` 인라인 JSON으로 받는다
                                     # (main worker의 Claude Code가 spawn, 내부용)
 caucus ctl [--sock <p> | --session <id>] [--id <id>] [--caller <panel>] <method> [<params-json>]
                                     # 실행 중인 세션의 제어 소켓에 콜 1회 (§10.3).

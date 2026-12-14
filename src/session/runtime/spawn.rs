@@ -25,16 +25,13 @@ struct SpawnPanelOpts<'a> {
     model: Option<String>,
     worktree_path: Option<PathBuf>,
     worktree_branch: Option<String>,
-    mcp_config_path: Option<PathBuf>,
     resume_session_id: Option<String>,
     /// Inline system prompt for a free-form role (`docs/design.md` §6). When
     /// `Some`, it *is* the role's instructions and replaces the spec's prompt
     /// template; when `None`, the template is resolved as before.
     inline_prompt: Option<String>,
     /// caucus MCP server registration — set only for the main worker panel, so
-    /// a codex-backed main worker can drive the sub-agents (codex registers it
-    /// via `-c mcp_servers.caucus.*`; claude uses `mcp_config_path`). `None` for
-    /// every sub-agent panel.
+    /// it can drive the sub-agents. `None` for every sub-agent panel.
     caucus_mcp: Option<CaucusMcp>,
     /// The `hosts.toml` sub-host the panel runs on; `None` runs it here.
     host: Option<String>,
@@ -118,7 +115,6 @@ impl Multiplexer {
             model,
             worktree_path,
             worktree_branch: None,
-            mcp_config_path: None,
             resume_session_id: None,
             inline_prompt: None,
             caucus_mcp: None,
@@ -160,26 +156,9 @@ impl Multiplexer {
         resume_session_id: Option<String>,
         agent_cli: Option<AgentCli>,
     ) -> Result<PanelId> {
-        // The caucus MCP server registration — both backends need it, delivered
-        // through their own mechanism. codex consumes `caucus_mcp` directly;
-        // claude needs an on-disk `.mcp.json` it is pointed at with
-        // `--mcp-config`, so write that file only for a claude main worker (a
-        // codex main ignores it).
         let caucus_mcp = CaucusMcp {
             caucus_bin: caucus_bin.to_path_buf(),
             control_sock: self.control_sock_path.clone(),
-        };
-        let mcp_config_path = if agent_cli == Some(AgentCli::Codex) {
-            None
-        } else {
-            Some(
-                crate::mcp::serve::write_mcp_config(
-                    &self.session.root_dir,
-                    caucus_bin,
-                    &self.control_sock_path,
-                )
-                .context("write main worker panel .mcp.json")?,
-            )
         };
         let id = self.spawn_panel_inner(SpawnPanelOpts {
             role,
@@ -187,7 +166,6 @@ impl Multiplexer {
             model: None,
             worktree_path: None,
             worktree_branch: None,
-            mcp_config_path,
             resume_session_id,
             inline_prompt: None,
             caucus_mcp: Some(caucus_mcp),
@@ -226,7 +204,6 @@ impl Multiplexer {
             model,
             worktree_path,
             worktree_branch,
-            mcp_config_path: None,
             resume_session_id,
             inline_prompt,
             caucus_mcp: None,
@@ -234,8 +211,8 @@ impl Multiplexer {
         })
     }
 
-    /// Shared spawn path. `mcp_config_path` is set only for the main worker
-    /// panel; `worktree_branch` / `resume_session_id` only on the resume path.
+    /// Shared spawn path. `caucus_mcp` is set only for the main worker panel;
+    /// `worktree_branch` / `resume_session_id` only on the resume path.
     fn spawn_panel_inner(&mut self, opts: SpawnPanelOpts<'_>) -> Result<PanelId> {
         let SpawnPanelOpts {
             role,
@@ -243,7 +220,6 @@ impl Multiplexer {
             model,
             worktree_path,
             worktree_branch,
-            mcp_config_path,
             resume_session_id,
             inline_prompt,
             caucus_mcp,
@@ -337,7 +313,6 @@ impl Multiplexer {
             // Panels are non-interactive for the agent's own prompts; the
             // role's tool restriction is the boundary (`SpawnRequest` doc).
             skip_permissions: true,
-            mcp_config_path,
             claude_session: match resume_session_id {
                 Some(id) => ClaudeSession::Resume(id),
                 None => ClaudeSession::new_conversation(),
