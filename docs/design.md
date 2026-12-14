@@ -2195,8 +2195,9 @@ reply 공용), question notice, blocked-prompt notice, stranded nudge, resume no
 모양으로 보고된다. 정착 보고는 맡긴 패널 자신의 일을 잇는 턴을 연다: 그 패널이 정착하지 않은 Task를
 맡고 있으면 결과가 그 Task로 돌아오므로 무장하지 않고, 아니면(키로 일을 받고 그중 일부를 위임한 패널)
 보통의 일이므로 무장한다 — 그 패널의 최종 결과가 main에 닿게. 거꾸로, 키로 받은 일을 watch가 아직
-지켜보는 패널에는 지시를 보내지 않고 그 일이 배달될 때까지 기다린다: 그 사이 들어간 Task의 턴이 지켜보던
-턴을 끝내면 Task의 결과가 watch 배달로도 main에 가서 두 번 보고된다. 턴·`Working`·미결 프롬프트
+지켜보는 패널에는 어떤 envelope(지시, 정착 보고, 알림)도 보내지 않고 그 일이 배달될 때까지 기다린다
+(`envelope_ready`): 그 사이 들어간 envelope의 턴이 지켜보던 턴 안에서 열리면 그 결과가 watch 배달로도
+main에 가서, Task의 일이 두 번 보고된다. 턴·`Working`·미결 프롬프트
 회계(I-9)는 다른 프롬프트와 같다.
 
 **계약.** 모든 패널의 시스템 프롬프트에 task contract(`role::prompt::task_contract`)가 붙는다: `[task …]`

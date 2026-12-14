@@ -368,13 +368,9 @@ impl Multiplexer {
                     continue;
                 }
                 pending = true;
-                // Only each panel's oldest owed instruction, in order. A
-                // panel whose work came by keys is watched until that work is
-                // delivered; a task typed in meanwhile would end the watched
-                // turn and be told to main twice, so it waits.
+                // Only each panel's oldest owed instruction, in order.
                 if !first.insert(next.tenant)
                     || self.outbox.in_flight.contains_key(&next.tenant)
-                    || self.worker_watched(next.tenant)
                     || !self.envelope_ready(next.tenant)
                 {
                     continue;
@@ -484,9 +480,15 @@ impl Multiplexer {
 
     /// Whether an envelope may be typed into `panel` now, beyond the send's
     /// own state condition: main takes it only when deliverable (idle, the
-    /// human not composing), like every caucus→main push.
+    /// human not composing), like every caucus→main push; any other panel
+    /// only once the keys work a watch follows there is delivered, since a
+    /// turn opened inside that work would be told to main as part of it.
     fn envelope_ready(&mut self, panel: PanelId) -> bool {
-        Some(panel) != self.main_panel_id || self.main_deliverable()
+        if Some(panel) == self.main_panel_id {
+            self.main_deliverable()
+        } else {
+            !self.worker_watched(panel)
+        }
     }
 
     fn send_envelope(&mut self, panel: PanelId, text: String, sent: Sent) {
@@ -2165,26 +2167,58 @@ mod tests {
             mux.shutdown();
         }
 
-        /// An instruction for a panel whose keys work is still watched waits
-        /// for that work's delivery, so the task's turn does not end the
-        /// watched one and reach main twice.
+        /// No envelope — instruction, report or notice — is typed into a
+        /// panel whose keys work is still watched: it waits for that work's
+        /// delivery, so its turn is not told to main as part of that work.
         #[tokio::test]
-        async fn an_instruction_waits_out_a_watched_turn() {
+        async fn envelopes_wait_out_a_watched_turn() {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let main = agent(&mut mux, "main");
             mux.main_panel_id = Some(main);
-            let worker = agent(&mut mux, "worker");
-            mux.arm_worker_watch(worker);
-            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            let lead = agent(&mut mux, "lead");
+            let helper = agent(&mut mux, "helper");
+            let part = delegate_as(&mut mux, Principal::Panel(lead), helper, "part");
             mux.poll_task_delivery();
             mux.poll_task_delivery();
-            let instruction = format!("[task {task} from user] do it");
-            assert!(!screen(&mut mux, worker).contains(&instruction), "waits");
+            mux.arm_worker_watch(lead);
+            let task = delegate_as(&mut mux, Principal::User, lead, "do it");
+            report(
+                &mut mux,
+                part,
+                helper,
+                Report::Completed,
+                Some("done"),
+                Vec::new(),
+            );
+            mux.outbox
+                .notice(lead, Notice::Told("[task 9 from user] canceled".into()));
+            for _ in 0..3 {
+                mux.poll_task_delivery();
+            }
+            let text = screen(&mut mux, lead);
+            assert!(
+                !text.contains(&format!("[task {task} from user]")),
+                "instruction waits"
+            );
+            assert!(
+                !text.contains(&format!("[task {part} report")),
+                "report waits"
+            );
+            assert!(!text.contains("[task 9 from user]"), "notice waits");
             mux.watches.clear();
-            mux.poll_task_delivery();
-            mux.poll_task_delivery();
-            assert!(screen(&mut mux, worker).contains(&instruction), "then goes");
+            for _ in 0..8 {
+                mux.poll_task_delivery();
+            }
+            let text = screen(&mut mux, lead);
+            assert!(
+                text.contains(&format!("[task {task} from user] do it")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("[task {part} report from helper]")),
+                "{text}"
+            );
             mux.shutdown();
         }
 
