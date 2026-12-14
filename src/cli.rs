@@ -811,9 +811,10 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
             let panel_id = PanelId::from_str(&panel)
                 .with_context(|| format!("invalid --panel id '{panel}'"))?;
             if let Some(hook) = kind.lifecycle_hook() {
-                // A lifecycle hook (`PostCompact` / `SessionStart`) posts a
-                // fire-and-forget lifecycle signal; its payload's own
-                // `trigger` / `source` field is read from stdin.
+                // A lifecycle hook (`PostCompact` / `SessionStart` /
+                // `SessionEnd`) posts a lifecycle signal and returns once it is
+                // queued; its payload's own `trigger` / `source` / `reason`
+                // field is read from stdin.
                 crate::signal::post::run_lifecycle(&sock, session_id, panel_id, hook)?;
                 return Ok(ExitCode::SUCCESS);
             }

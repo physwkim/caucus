@@ -916,11 +916,11 @@ mod tests {
         daemon.stop().await;
     }
 
-    /// A sub-host's transcripts are not readable here, so a `/clear` start
-    /// that reaches caucus before its panel's `SessionEnd(clear)` is held
-    /// until that end arrives, which moves the panel and closes the command.
+    /// A sub-host's transcripts are not readable here, so only the panel's
+    /// own `SessionEnd(clear)` proves a `/clear` start there: a nested start
+    /// before it moves nothing, and the start after it moves the panel.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_sub_host_clear_start_is_adopted_when_its_end_follows() {
+    async fn a_sub_host_panels_own_end_pairs_only_the_start_after_it() {
         let tmp = TempDir::new().unwrap();
         let host_tmp = TempDir::new().unwrap();
         let paths = test_paths(&host_tmp);
@@ -943,15 +943,17 @@ mod tests {
             ))
         };
 
-        let start = LifecycleKind::SessionStart {
+        let start = || LifecycleKind::SessionStart {
             source: "clear".into(),
         };
-        mux.ingest_signal(lifecycle(start, "conv-b"), None, Some("box"));
+        mux.ingest_signal(lifecycle(start(), "conv-n"), None, Some("box"));
+        assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-a"));
         assert_eq!(state(&mux, id), PanelState::Working);
         let end = LifecycleKind::SessionEnd {
             reason: "clear".into(),
         };
         mux.ingest_signal(lifecycle(end, "conv-a"), None, Some("box"));
+        mux.ingest_signal(lifecycle(start(), "conv-b"), None, Some("box"));
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
         assert_eq!(state(&mux, id), PanelState::Idle);
 

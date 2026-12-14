@@ -30,6 +30,7 @@ use crate::session::state::Session;
 use crate::signal::server::SignalServer;
 use crate::worktree::cleanup::CleanupQueue;
 
+mod clear;
 mod control;
 mod host_restore;
 mod hosts;
@@ -318,7 +319,7 @@ pub struct Multiplexer {
     /// What has been seen of a `/clear` on each panel
     /// ([`Multiplexer::handle_bound_lifecycle`]). Any later signal of the
     /// panel's own conversation ends it.
-    clears: HashMap<PanelId, unbound::ClearSeen>,
+    clears: clear::ClearPairings,
     /// The `subscribe_events` feed: the `list_panels` rows last published and
     /// their `seq` ([`Multiplexer::publish_panel_events`]).
     events: EventFeed,
@@ -480,7 +481,7 @@ impl Multiplexer {
                 view_epoch: 0,
                 pending_clipboard: None,
                 unbound_unclaimed: HashSet::new(),
-                clears: HashMap::new(),
+                clears: clear::ClearPairings::default(),
                 events,
                 tasks,
                 parked_sends: Vec::new(),

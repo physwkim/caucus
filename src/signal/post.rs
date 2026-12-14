@@ -238,7 +238,9 @@ pub(crate) fn run_lifecycle(
         },
     };
     let signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
-    send_line(sock_path, &signal)
+    // Claude runs the next event's hooks only after these return, so a
+    // `/clear`'s `SessionEnd` reaches caucus before its `SessionStart`.
+    send_line_queued(sock_path, &signal)
 }
 
 /// Run `caucus signal note` — post one mid-turn [`AgentNote`].
@@ -259,31 +261,15 @@ pub(crate) fn run_note(
     send_line(sock_path, &note)
 }
 
-/// Post `caucus task update`'s report ([`crate::task_cli`]): one line, like
-/// a note, then wait for the server to close the connection. The server
-/// closes only after it has queued the line, so a report made inside a turn
-/// is on the queue before that turn's Stop signal, and the reminder check
-/// sees it. A server that does not close within
-/// [`TASK_REPORT_QUEUED_TIMEOUT`] still has the line in the socket buffer.
+/// Post `caucus task update`'s report ([`crate::task_cli`]) once it is
+/// queued ([`send_line_queued`]), so a report made inside a turn is on the
+/// queue before that turn's Stop signal, and the reminder check sees it.
 pub(crate) fn run_task_report(
     sock_path: &Path,
     report: &crate::signal::TaskReportSignal,
 ) -> Result<()> {
-    use std::io::Read;
-    let mut stream = send_line_on(sock_path, report)?;
-    stream
-        .shutdown(std::net::Shutdown::Write)
-        .context("finish the report line")?;
-    stream
-        .set_read_timeout(Some(TASK_REPORT_QUEUED_TIMEOUT))
-        .context("set the report wait")?;
-    let mut sink = [0u8; 256];
-    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
-    Ok(())
+    send_line_queued(sock_path, report)
 }
-
-/// Longest `caucus task update` waits for the server to take its line.
-const TASK_REPORT_QUEUED_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run `caucus signal codex-notify` — the codex counterpart of [`run`].
 ///
@@ -333,6 +319,27 @@ pub(crate) fn run_codex_notify(
 fn send_line<T: serde::Serialize>(sock_path: &Path, value: &T) -> Result<()> {
     send_line_on(sock_path, value).map(drop)
 }
+
+/// [`send_line`], returning once the server has queued the line: it closes
+/// the connection only after that, so what the caller does next reaches
+/// caucus after it. A server that does not close within [`QUEUED_WAIT`] still
+/// has the line in the socket buffer.
+fn send_line_queued<T: serde::Serialize>(sock_path: &Path, value: &T) -> Result<()> {
+    use std::io::Read;
+    let mut stream = send_line_on(sock_path, value)?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .context("finish the signal line")?;
+    stream
+        .set_read_timeout(Some(QUEUED_WAIT))
+        .context("set the queue wait")?;
+    let mut sink = [0u8; 256];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+    Ok(())
+}
+
+/// Longest [`send_line_queued`] waits for the server to take its line.
+const QUEUED_WAIT: Duration = Duration::from_secs(2);
 
 /// [`send_line`], returning the connected stream so a reply-reading caller
 /// ([`run`] under `wants_reply`) can keep the connection open for the server's

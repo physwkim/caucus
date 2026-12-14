@@ -1101,30 +1101,41 @@ id는 라우팅 힌트일 뿐이다.
   발화하고, 새 transcript는 `SessionStart` hook이 돌아온 뒤에야 쓴다(실측: hook이
   3초 기다려도 파일이 없고, 돌아온 지 0.1초 뒤 `derived-from` 레코드와 함께 생긴다).
   `claude -p /clear`도 `SessionStart(clear)`를 발화한다(실측). 패널의 대화가 아닌
-  `SessionStart(clear)`는 버리지 않고 판정될 때까지 잡아 둔다(`unbound::ClearSeen`):
-  - 패널 자신의 `SessionEnd(clear)`(payload가 끝나는 대화, 즉 패널의 id를 싣는다)가
-    먼저 왔으면 뒤따르는 시작이 패널의 것이다.
-  - 이 머신의 패널은 잡아 둔 시작을 그 transcript가 매 tick 판정한다
-    (`poll_held_clears`): `derived-from` 레코드가 `via: "clear"`로 패널의 대화를
-    가리키면 채택, 다른 대화를 가리키면 버린다. `SessionEnd` hook이 없는 설치도,
-    두 hook이 소켓에 뒤집혀 도착한 경우도 이 길로 닫힌다.
-  - sub-host 패널은 transcript를 main이 읽을 수 없어(§7.8), 잡아 둔 시작 뒤에 온 패널
-    자신의 `SessionEnd(clear)`가 채택한다.
+  `SessionStart(clear)`는 버리지 않고 `clear::ClearPairings` 하나가 판정한다. 규칙:
+  **패널은 `/clear`가 시작한 대화로, 그 시작이 패널의 대화를 잇는다고 증명될 때만
+  옮겨진다 — 패널 자신의 `SessionEnd(clear)` 뒤 첫 시작이거나, transcript의
+  `derived-from` 레코드가 `via: "clear"`로 패널의 대화를 가리킬 때. 잡아 둔 시작은
+  모두 정확히 한 번, 채택되거나 버려진다.** 상태는 패널마다 `Ended`(끝이 와서 다음
+  시작을 기다림)와 `Held`(끝 없이 온 시작들, 도착 순) 중 하나이고, 상태를 떠나는 모든
+  길이 판정(`Decision`)을 돌려준다.
+  - 끝의 증명은 순서에 기댄다. lifecycle post는 caucus가 그 줄을 큐에 넣은 뒤에야
+    돌아오고(`send_line_queued`), Claude는 `SessionEnd` hook이 돌아온 뒤에야
+    `SessionStart`를 발화하므로, 끝이 알린 시작은 이 머신에서도 sub-host를 거쳐서도
+    끝 뒤에 도착한다. 그래서 끝 뒤 첫 시작은 transcript 없이 바로 채택하고, 끝보다
+    먼저 와 잡혀 있던 시작은 그 끝의 것이 아니므로 버린다.
+  - 끝 없이 온 시작은 transcript로 판정한다(`poll_held_clears`, 매 tick): 패널의
+    대화를 가리키면 채택(나머지는 버림), 다른 대화를 가리키거나 메시지가 먼저 나오면
+    버린다. 읽을 transcript가 없으면(sub-host 패널, `transcript_path` 없음) 증명할 길이
+    없어 바로 버리고, 아직 안 쓰였으면 `CLEAR_PROOF_WAIT`(2분)까지 기다린 뒤 버린다.
+    읽기는 `derived-from`이나 첫 메시지에서 멈춘다.
+  - 패널 자신의 다른 신호가 오면 잡아 둔 시작은 모두 버려지고, 시작이 따르지 않은
+    끝은 `CLEAR_PROOF_WAIT` 뒤 닫힌다.
 
   채택은 패널을 새 대화로 옮기고(`manifest::record_conversation` + session record
   재기록) `/clear` phase를 닫는다. 중첩 `/clear`의 `SessionEnd`는 남의 대화라
-  무시된다. 대기 상태는 패널 자신의 다른 신호가 오면 풀린다.
+  무시된다.
 - `SessionEnd` hook은 `HOOK_EVENTS`에 추가돼 `caucus init --install-hook`이
   설치한다(doctor가 누락을 경고).
 
 **알려진 한계**
 
 - sub-host 패널은 transcript를 main이 읽을 수 없어(§7.8) lineage fallback이 없다 —
-  그 호스트에 `SessionEnd` hook이 없으면 `/clear` 시작은 잡힌 채 판정되지 않아
-  §7.9 3번 층(재조정)이 늦게 닫고, 패널은 `/clear` 뒤 신호를 증명하지 못한다.
-- `SessionEnd(clear)`와 `SessionStart(clear)` 사이에, 그리고 sub-host에서 잡아 둔
-  시작이 있으면 다음 자기 신호 전까지, 백그라운드로 이미 돌던 중첩 프로세스가
-  `/clear`를 실행하면 그 대화로 옮겨질 수 있다.
+  그 호스트에 `SessionEnd` hook이 없으면 `/clear` 시작은 증명되지 않아 버려지고,
+  §7.9 3번 층(재조정)이 늦게 닫으며, 패널은 이전 대화 id에 남는다.
+- 끝의 순서 보장은 서버가 `QUEUED_WAIT`(2초) 안에 줄을 읽을 때만 선다. 그보다 오래
+  멈춘 서버에서는 시작이 끝을 앞질러 버려질 수 있다.
+- 패널 자신의 `SessionEnd(clear)`와 `SessionStart(clear)` 사이 몇 밀리초에 백그라운드
+  중첩 프로세스가 `/clear`를 시작하면 그 대화로 옮겨질 수 있다.
 - 패널의 대화 id 자체로 `claude --resume <id>`를 돌리는 중첩 실행은 같은 대화라
   구분하지 않는다. `caucus signal note`는 agent의 셸에서 쓰라고 만든 채널이라
   상속 env를 그대로 신뢰한다(턴을 끝내지 않는다).
