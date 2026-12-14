@@ -669,9 +669,8 @@ impl Multiplexer {
                     self.close_local_command(sig.panel_id, "/clear");
                 }
             }
-            LifecycleKind::PromptSubmit { prompt_id, prompt } => {
-                self.handle_prompt_submit(sig.panel_id, prompt_id, prompt.as_deref());
-            }
+            // Taken by `handle_bound_lifecycle`, which proves it the panel's own.
+            LifecycleKind::PromptSubmit { .. } => {}
         }
     }
 

@@ -2065,9 +2065,9 @@ mod tests {
 
     // ── panels on their submit hook ──
 
-    /// Claude took `prompt` on `id` into the turn `prompt_id`.
+    /// The panel's own claude took `prompt` on `id` into the turn `prompt_id`.
     fn submitted(mux: &mut Multiplexer, id: PanelId, prompt_id: &str, prompt: &str) {
-        mux.handle_lifecycle(crate::signal::LifecycleSignal::now(
+        let mut signal = crate::signal::LifecycleSignal::now(
             mux.session.id,
             id,
             crate::signal::LifecycleKind::PromptSubmit {
@@ -2075,7 +2075,12 @@ mod tests {
                 prompt: Some(prompt.to_string()),
             },
             serde_json::Value::Null,
-        ));
+        );
+        signal.claude = Some(crate::signal::HookClaude {
+            pid: 1,
+            started_by: Some(crate::signal::StartedBy::NoClaude),
+        });
+        mux.handle_bound_lifecycle(signal);
     }
 
     /// `id`'s turn stopped with `queued` prompts claude still held.

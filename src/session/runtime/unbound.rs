@@ -81,12 +81,13 @@ pub(super) fn payload_conversation(payload: &serde_json::Value) -> Option<&str> 
 /// ([`Multiplexer::signal_owner`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignalOwner {
-    /// The panel's own claude: born from no claude.
+    /// The own claude of a panel known to run claude: born from no claude.
     Panel,
     /// A claude the panel's agent started: dropped.
     Nested,
-    /// The hook could not tell: its turn signals count for the panel, and
-    /// its `SessionStart` moves no conversation.
+    /// The hook could not tell, or the panel's agent is not known: its turn
+    /// signals count for the panel, but its `SessionStart` moves no
+    /// conversation and its submit is dropped.
     Unproven,
 }
 
@@ -100,12 +101,10 @@ impl Multiplexer {
         let Some(claude) = claude else {
             return SignalOwner::Unproven;
         };
-        if self
-            .manifests
-            .get(&panel)
-            .is_some_and(|m| m.agent_cli != AgentCli::Claude)
-        {
-            return SignalOwner::Nested;
+        match self.manifests.get(&panel).map(|m| m.agent_cli) {
+            Some(AgentCli::Claude) => {}
+            Some(_) => return SignalOwner::Nested,
+            None => return SignalOwner::Unproven,
         }
         match claude.started_by {
             Some(StartedBy::NoClaude) => SignalOwner::Panel,
@@ -132,25 +131,36 @@ impl Multiplexer {
     }
 
     /// Ingest a lifecycle signal, under the same rule as
-    /// [`Self::handle_bound_signal`]. Only the panel's own `SessionStart` can
-    /// move it to another conversation: `/clear` began one, a resume continued
-    /// one, or the panel had none recorded.
+    /// [`Self::handle_bound_signal`]. Only the panel's own claude, proven,
+    /// can put it on its submit hooks or, by its `SessionStart`, move it to
+    /// another conversation: `/clear` began one, a resume continued one, or
+    /// the panel had none recorded.
     pub(super) fn handle_bound_lifecycle(&mut self, sig: LifecycleSignal) {
-        match self.signal_owner(sig.panel_id, sig.claude) {
-            SignalOwner::Nested => {
+        let owner = self.signal_owner(sig.panel_id, sig.claude);
+        if owner == SignalOwner::Nested {
+            debug!(
+                panel = %sig.panel_id,
+                claude = ?sig.claude,
+                "lifecycle signal of a claude the panel runs; dropped"
+            );
+            return;
+        }
+        if let LifecycleKind::PromptSubmit { prompt_id, prompt } = sig.kind {
+            if owner == SignalOwner::Panel {
+                self.handle_prompt_submit(sig.panel_id, prompt_id, prompt.as_deref());
+            } else {
                 debug!(
                     panel = %sig.panel_id,
                     claude = ?sig.claude,
-                    "lifecycle signal of a claude the panel runs; dropped"
+                    "submit of a claude not proven the panel's own; dropped"
                 );
-                return;
             }
-            SignalOwner::Panel => {
-                if let LifecycleKind::SessionStart { source } = &sig.kind {
-                    self.follow_conversation(sig.panel_id, &sig.raw_hook_payload, source);
-                }
-            }
-            SignalOwner::Unproven => {}
+            return;
+        }
+        if owner == SignalOwner::Panel
+            && let LifecycleKind::SessionStart { source } = &sig.kind
+        {
+            self.follow_conversation(sig.panel_id, &sig.raw_hook_payload, source);
         }
         self.handle_lifecycle(sig);
     }
@@ -965,6 +975,35 @@ mod tests {
         mux.ingest_signal(env_submit(&mux, id, nested, "n1"), None, None);
         mux.ingest_signal(env_stop_queued(&mux, id, own, 1), None, None);
         assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A submit whose claude the hook could not prove the panel's own puts
+    /// nothing on hooks, on a claude panel or a codex one, nor does a proven
+    /// one on a panel not known to run claude: each stays counting.
+    #[tokio::test]
+    async fn only_a_proven_own_submit_of_a_claude_panel_puts_it_on_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let (own, _) = claudes();
+        let claude = panel_with_known_id(&mut mux, "conv-main");
+        let codex = push_cat_panel(&mut mux, "worker", PanelState::Working);
+        let mf = AgentManifest::new(
+            mux.session.id,
+            codex,
+            "worker",
+            "worker-1",
+            AgentCli::Codex,
+            None,
+        );
+        mux.manifests.insert(codex, mf);
+        let unknown = push_cat_panel(&mut mux, "worker", PanelState::Working);
+
+        for (id, claude) in [(claude, None), (codex, None), (unknown, own)] {
+            mux.ingest_signal(env_submit(&mux, id, claude, "p1"), None, None);
+            mux.ingest_signal(env_stop_queued(&mux, id, claude, 1), None, None);
+            assert_eq!(state_of(&mux, id), PanelState::Idle);
+        }
         mux.shutdown();
     }
 

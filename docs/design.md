@@ -1111,13 +1111,14 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   claude 안에서 띄워도 같다.
 - **판정은 단일 진입점** `Multiplexer::ingest_signal`(로컬 소켓·sub-host 공통)의
   `signal_owner`, 셋 중 하나다.
-  - `Nested`: `started_by`가 다른 claude이거나, 패널의 agent가 claude가 아니다
-    (codex 패널의 claude는 codex가 띄운 것). drop — reply sender도 drop(allow)되고
+  - `Nested`: `started_by`가 다른 claude이거나, manifest가 패널의 agent를 claude가
+    아닌 것으로 적는다(codex 패널의 claude는 codex가 띄운 것). drop — reply sender도 drop(allow)되고
     manifest·lane event 스트림·round 어디에도 닿지 않는다.
-  - `Panel`: `started_by`가 `no_claude`. 패널의 신호다.
+  - `Panel`: manifest가 claude 패널로 적고 `started_by`가 `no_claude`. 패널의 신호다.
   - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
-    읽지 못했거나 비어 있었다. main과 똑같이 다룬다 — 턴 신호는 패널의 것으로 세고,
-    `SessionStart`는 대화를 옮기지 않는다(main의 `handle_lifecycle` 그대로).
+    읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 턴 신호는 패널의 것으로
+    세지만, `SessionStart`는 대화를 옮기지 않고 제출 신호는 패널을 hook으로 옮기지
+    않는다(버린다).
 - **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
   자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
   pid(놓치거나 wrapper가 claude를 다시 띄우면 낡는다)도 아니다. 증거는 신호를 낸
@@ -1189,8 +1190,9 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   `system`이다. 흡수는 그 뒤 API 호출 한 번 이상 앞서므로 Stop 때는 이미 디스크에
   있다.
 
-**규칙**: 패널 자신의 claude(§7.10의 `Nested`가 아닌)의 제출 신호가 처음 오면
-그 패널은 hook으로 옮긴다(`submit_hooked`). 그때부터:
+**규칙**: 패널 자신의 claude로 증명된(§7.10의 `Panel`) 제출 신호가 처음 오면 그
+패널은 hook으로 옮긴다(`submit_hooked`). `Unproven`·`Nested`의 제출은 버린다 —
+codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
 
 - **턴을 여는 것**: caucus send의 paste(지금처럼 — watch와 조건부 send가 "send가
   곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. send가
