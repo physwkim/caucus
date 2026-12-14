@@ -1909,7 +1909,7 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   `\r`을 정산한다(`settle_owed_enter`: 그 send에 `ok`, 다시 쓰지 않음). 한 `\r`이 합친 여러
   paste도 하나다. 선택 메뉴에 쓰인 `\r`은 답이라 세지도 정산하지도 않는다. 버린 `\r`은 쓰이지
   않았으니 셀 것도 거둘 것도 없다. reverse는 실제 턴 경계의 `consume_outstanding_prompt`
-  뿐이다. 잔량이 남으면 그 경계는 턴 사이가 아니라 **큐에 대기
+  하나이고, 유실 턴을 재조정하는 `reconcile_lost_turn`이 패널의 잔량을 통째로 비운다. 잔량이 남으면 그 경계는 턴 사이가 아니라 **큐에 대기
   중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시 다시 연다
   (열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이 사라진다).
 - **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅(`close_local_command`)은
@@ -1925,7 +1925,7 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. `local_commands_without_turn`은 분류 지점(`send_keys`)에서만 삽입되고
   `close_local_command`에서만 소비된다. `outstanding_prompts`의 증가는
   `note_prompt_outstanding`(`note_cr_written`과 hook-reply 형제에서만), 감소는 `consume_outstanding_prompt` 단
-  하나씩이며, 두 맵 모두
+  하나씩이고, 비우는 것은 `reconcile_lost_turn`(유실 턴 재조정)뿐이며, 두 맵 모두
   `detach_panel`에서 패널과 함께 사라진다.
 - **Tests**: latch 후 패널을 다시 `Working`으로 깨워도 watch가 미정착으로 돌아가지 않고 기여가
   남는지; latch 후 도착한 `Stop` 훅이 리포트의 `last_message`를 덮지 못하는지; 정체 경보가 와도 backlog가

@@ -1069,9 +1069,10 @@ impl Multiplexer {
         *self.outstanding_prompts.entry(panel_id).or_insert(0) += 1;
     }
 
-    /// Reverse half of `outstanding_prompts`, and its only decrement: consume
-    /// the prompt whose turn just ended on `panel_id`, and report whether
-    /// another one is still queued behind it.
+    /// Reverse half of `outstanding_prompts`, and its only decrement (a
+    /// reconciled lost turn clears the panel's count whole): consume the
+    /// prompt whose turn just ended on `panel_id`, and report whether another
+    /// one is still queued behind it.
     ///
     /// `true` means the panel is not between turns at all — the agent CLI is
     /// about to run the next queued prompt — so the caller must keep the panel
