@@ -797,6 +797,40 @@ mod tests {
         }
     }
 
+    /// A panel spawned on a sub-host names that host from its manifest's
+    /// first write: the lane events it publishes and the manifest on disk.
+    /// Spawning needs a real agent CLI; the test is skipped when none is on
+    /// PATH.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sub_host_panels_first_lane_events_name_its_host() {
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let (mut mux, mut daemon, _there) = with_host_checkout(&tmp, &host_tmp).await;
+        let mut lanes = crate::agent::lane_bus::subscribe();
+
+        let ControlResponse::Spawned { panel: panel_id } = spawn_on(&mut mux, "box") else {
+            eprintln!("skipping: no agent CLI on PATH");
+            mux.close_hosts().await;
+            daemon.stop().await;
+            return;
+        };
+        let mut hosts = Vec::new();
+        while let Ok(record) = lanes.try_recv() {
+            if record.panel_id == panel_id {
+                hosts.push(record.host);
+            }
+        }
+        assert!(!hosts.is_empty(), "the spawn published its Started event");
+        assert!(hosts.iter().all(|h| h == "box"), "{hosts:?}");
+        let agent_id = mux.manifests[&panel_id].agent_id;
+        let on_disk = manifest::read(&mux.session.root_dir, agent_id).unwrap();
+        assert_eq!(on_disk.host.as_deref(), Some("box"));
+
+        mux.shutdown();
+        mux.close_hosts().await;
+        daemon.stop().await;
+    }
+
     /// A role's MCP config is a file on this host, so the role is refused on
     /// a connected sub-host rather than started there without it.
     #[tokio::test(flavor = "multi_thread")]

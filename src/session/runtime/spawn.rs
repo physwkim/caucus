@@ -359,21 +359,24 @@ impl Multiplexer {
         )?;
         let panel_id = panel.id;
 
-        // Persist the manifest (Invariant I-2). A worktree panel opens its
-        // timeline with the worktree it owns: the directory already exists by
-        // now (`create_role_worktree` ran before the spawn), so the event is a
-        // fact at the manifest's first write rather than an intention recorded
-        // earlier and hoped for.
+        // Persist the manifest (Invariant I-2) once the panel has joined, so
+        // its first write already names the host it runs on. A worktree panel
+        // opens its timeline with the worktree it owns: the directory already
+        // exists by now (`create_role_worktree` ran before the spawn), so the
+        // event is a fact at the manifest's first write rather than an
+        // intention recorded earlier and hoped for.
         let mut mf = outcome.manifest;
         mf.worktree_path = worktree_path;
         let created = mf
             .worktree_path
             .clone()
             .map(|path| LaneEvent::now(LaneEventKind::WorktreeCreated { path }));
-        if let Err(err) = manifest::write(&mut mf, &self.session.root_dir, created) {
+        self.install_panel(panel, mf, worktree_branch);
+        if let Some(mf) = self.manifests.get_mut(&panel_id)
+            && let Err(err) = manifest::write(mf, &self.session.root_dir, created)
+        {
             warn!(panel = %panel_id, error = %err, "manifest write failed");
         }
-        self.install_panel(panel, mf, worktree_branch);
         Ok(panel_id)
     }
 
