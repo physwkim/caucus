@@ -651,7 +651,7 @@ impl Multiplexer {
             bracketed,
             claude: self.marks_sends(panel),
             idle: state == PanelState::Idle,
-            local_command: self.local_commands_without_turn.contains(&panel),
+            local_command: self.local_commands_without_turn.contains_key(&panel),
             chooser,
             state: reported,
             role,
@@ -674,20 +674,9 @@ impl Multiplexer {
         let hooked = self.submit_hooked.contains(&panel);
         for note in &write.notes {
             match *note {
-                Note::Line {
-                    send,
-                    kind,
-                    opens,
-                    hook_closed,
-                } => {
+                Note::Line { send, kind, opens } => {
                     if let Some(id) = send {
                         self.sends.paste(panel, id, kind, turns);
-                    }
-                    // A local command opens no turn and fires no Stop; the one
-                    // a hook closes is marked, so that close takes no prompt's
-                    // turn (`close_local_command`).
-                    if hook_closed {
-                        self.local_commands_without_turn.insert(panel);
                     }
                     if opens {
                         self.open_turn(panel, kind);
@@ -698,9 +687,16 @@ impl Multiplexer {
                     counts,
                     opens,
                     send,
+                    local,
                 } => {
                     if let Some(id) = send {
                         self.sends.enter(panel, &[id]);
+                    }
+                    // A local command opens no turn and fires no Stop; the one
+                    // a hook closes is marked, so that close takes no prompt's
+                    // turn (`close_local_command`).
+                    if local {
+                        self.mark_local_command(panel);
                     }
                     if !hooked {
                         if counts {
@@ -2759,6 +2755,40 @@ mod tests {
         assert!(reason(0).contains("slash command"), "{}", reason(0));
         assert!(reason(2).contains("no such panel"), "{}", reason(2));
         assert_eq!(sends[1].reason, None);
+        mux.shutdown();
+    }
+
+    /// The mark of a running local command ends without its hook once the
+    /// panel's screen shows it over, so later slash commands are written.
+    #[tokio::test]
+    async fn a_local_command_mark_ends_without_its_hook() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        let _compact = send(&mut mux, id, "/compact", true);
+        assert!(
+            !mux.local_commands_without_turn.contains_key(&id),
+            "marked at its paste"
+        );
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert!(mux.local_commands_without_turn.contains_key(&id));
+        let mut refused_now = send(&mut mux, id, "/clear", true);
+        assert!(matches!(
+            refused_now.try_recv(),
+            Ok(ControlResponse::Refused { .. })
+        ));
+
+        pump_for(&mut mux, Duration::from_millis(200));
+        mux.poll_lost_turns();
+        mux.local_commands_without_turn
+            .get_mut(&id)
+            .unwrap()
+            .age_out_quiescence();
+        mux.poll_lost_turns();
+        assert!(!mux.local_commands_without_turn.contains_key(&id));
+        let _clear = send(&mut mux, id, "/clear", true);
+        assert!(echoed(&mut mux, id).contains("/clear"));
         mux.shutdown();
     }
 

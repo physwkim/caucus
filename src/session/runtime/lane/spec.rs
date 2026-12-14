@@ -22,6 +22,7 @@ struct MEnter {
     due: Instant,
     cond: Option<SendCondition>,
     prompt: bool,
+    local: bool,
     marker: Option<SendId>,
     kind: Submission,
     chooser: bool,
@@ -34,6 +35,7 @@ enum MLine {
     User,
     Ours {
         prompt: bool,
+        local: bool,
         marker: Option<SendId>,
         kind: Submission,
     },
@@ -51,6 +53,7 @@ struct MWrite {
     input: Option<InputId>,
     what: What,
     counts: bool,
+    local: bool,
     marker: Option<SendId>,
     done: Vec<(InputId, Kind)>,
 }
@@ -237,6 +240,7 @@ impl Model {
                     input: Some(id),
                     what: What::Interrupt,
                     counts: false,
+                    local: false,
                     marker: None,
                     done: vec![(id, Kind::Written)],
                 });
@@ -245,6 +249,7 @@ impl Model {
                 input: Some(id),
                 what: What::Pick,
                 counts: false,
+                local: false,
                 marker: None,
                 done: vec![(id, Kind::Written)],
             }),
@@ -274,6 +279,7 @@ impl Model {
                     input: None,
                     what: What::Paste,
                     counts: false,
+                    local: false,
                     marker: None,
                     done: Vec::new(),
                 });
@@ -321,6 +327,7 @@ impl Model {
                     input: Some(enter.id),
                     what: What::Enter,
                     counts,
+                    local: enter.local && !enter.chooser,
                     marker: None,
                     done: vec![(enter.id, Kind::Submitted)],
                 });
@@ -331,6 +338,7 @@ impl Model {
                 if !enter.chooser {
                     self.line = MLine::Ours {
                         prompt: enter.prompt || self.line != MLine::Empty,
+                        local: enter.local,
                         marker: enter.marker,
                         kind: enter.kind,
                     };
@@ -369,29 +377,36 @@ impl Model {
                     input: Some(id),
                     what: What::Text,
                     counts: false,
+                    local: false,
                     marker: None,
                     done: vec![(id, Kind::Written)],
                 });
                 return;
             }
-            let (counts, mut done) = self.press_enter(view);
+            let (counts, local, mut done) = self.press_enter(view);
             done.push((id, Kind::Submitted));
             writes.push(MWrite {
                 input: Some(id),
                 what: What::Text,
                 counts,
+                local,
                 marker: None,
                 done,
             });
             return;
         }
-        let prompt = classify_local_slash_command(&send.text).is_none();
+        let command = classify_local_slash_command(&send.text);
+        let prompt = command.is_none();
+        let local = command == Some(LocalCommandKind::HookClosed)
+            && !view.chooser
+            && self.line == MLine::Empty;
         let marker = (send.enter && view.claude && kept_as_prompt(&send.text) && !view.chooser)
             .then_some(view.fresh);
         let mut write = MWrite {
             input: Some(id),
             what: What::Text,
             counts: false,
+            local: false,
             marker,
             done: Vec::new(),
         };
@@ -406,12 +421,14 @@ impl Model {
                 due: now + submit_delay_for(line.len()),
                 cond: send.condition,
                 prompt,
+                local,
                 marker,
                 kind: send.kind,
                 chooser: view.chooser,
             });
         } else if send.enter {
             write.counts = !view.chooser && (prompt || self.line != MLine::Empty);
+            write.local = local;
             if !view.chooser {
                 self.line = MLine::Empty;
             }
@@ -420,6 +437,7 @@ impl Model {
             if !view.chooser {
                 self.line = MLine::Ours {
                     prompt: prompt || self.line != MLine::Empty,
+                    local,
                     marker: None,
                     kind: send.kind,
                 };
@@ -429,33 +447,47 @@ impl Model {
         writes.push(write);
     }
 
-    /// A `\r` that is not a send's own: what it counts and settles.
-    fn press_enter(&mut self, view: &View) -> (bool, Vec<(InputId, Kind)>) {
+    /// A `\r` that is not a send's own: what it counts, whether it submits
+    /// a hook-closed local command, and what it settles.
+    fn press_enter(&mut self, view: &View) -> (bool, bool, Vec<(InputId, Kind)>) {
         let mut done = Vec::new();
         if view.chooser {
             if self.enter.as_ref().is_some_and(|e| e.chooser) {
                 done.push((self.enter.take().expect("checked").id, Kind::Submitted));
             }
-            return (false, done);
+            return (false, false, done);
         }
-        let mut counts = false;
+        let (mut counts, mut local) = (false, false);
         if self.enter.as_ref().is_some_and(|e| !e.chooser) {
             let enter = self.enter.take().expect("checked");
-            counts = enter.prompt;
+            (counts, local) = (enter.prompt, enter.local);
             done.push((enter.id, Kind::Submitted));
         }
-        counts |= match std::mem::take(&mut self.line) {
-            MLine::Empty => false,
-            MLine::User => true,
-            MLine::Ours { prompt, .. } => prompt,
-        };
-        (counts, done)
+        match std::mem::take(&mut self.line) {
+            MLine::Empty => {}
+            MLine::User => counts = true,
+            MLine::Ours {
+                prompt,
+                local: ours,
+                ..
+            } => {
+                counts |= prompt;
+                local |= ours;
+            }
+        }
+        (counts, local, done)
     }
 
-    /// The user's edit: the line is theirs.
+    /// The user's edit: the line is theirs, and no longer the command
+    /// caucus pasted into it.
     fn edit(&mut self, view: &View) {
         if !view.chooser {
             self.line = MLine::User;
+            if let Some(enter) = &mut self.enter
+                && !enter.chooser
+            {
+                enter.local = false;
+            }
         }
     }
 
@@ -475,23 +507,24 @@ impl Model {
         writes: &mut Vec<MWrite>,
         answers: &mut Vec<(InputId, Kind)>,
     ) {
-        let (counts, mut done) = match key_is(bytes) {
+        let (counts, local, mut done) = match key_is(bytes) {
             KeyIs::CtrlC => {
                 self.ctrl_c(answers);
-                (false, Vec::new())
+                (false, false, Vec::new())
             }
             KeyIs::Enter => self.press_enter(view),
             KeyIs::Types => {
                 self.edit(view);
-                (false, Vec::new())
+                (false, false, Vec::new())
             }
-            KeyIs::Nothing => (false, Vec::new()),
+            KeyIs::Nothing => (false, false, Vec::new()),
         };
         done.extend(id.map(|id| (id, Kind::Written)));
         writes.push(MWrite {
             input: id,
             what,
             counts,
+            local,
             marker: None,
             done,
         });
@@ -743,6 +776,7 @@ impl Checker {
         for write in writes {
             let what = self.what(write, event);
             let nonempty_before = self.nonempty;
+            let ours_before = self.ours;
             if let Some(id) = write.input
                 && self.written.insert(id)
                 && !self.inputs[&id].immediate
@@ -761,18 +795,34 @@ impl Checker {
                 .notes
                 .iter()
                 .any(|note| matches!(note, Note::Submit { counts: true, .. }));
+            // A send typed with its `\r` submits its own text.
+            let own_text = what == What::Text
+                && write.input.is_some_and(|id| {
+                    self.inputs[&id]
+                        .send
+                        .as_ref()
+                        .is_some_and(|(text, _)| !text.is_empty())
+                });
             if counts {
-                // A send typed with its `\r` submits its own text.
-                let own_text = what == What::Text
-                    && write.input.is_some_and(|id| {
-                        self.inputs[&id]
-                            .send
-                            .as_ref()
-                            .is_some_and(|(text, _)| !text.is_empty())
-                    });
                 prop_assert!(submits(write, what), "counted without an Enter");
                 prop_assert!(!view.chooser, "counted an answer to a chooser");
                 prop_assert!(nonempty_before || own_text, "counted an empty line");
+            }
+            let local = write
+                .notes
+                .iter()
+                .any(|note| matches!(note, Note::Submit { local: true, .. }));
+            if local {
+                prop_assert!(submits(write, what), "a local command marked unsubmitted");
+                prop_assert!(!view.chooser, "a local command marked on a chooser");
+                // A send with text submits its own; any other `\r` the line's.
+                let line = if own_text { write.input } else { ours_before };
+                let hook_closed = line
+                    .and_then(|id| self.inputs[&id].send.as_ref())
+                    .is_some_and(|(text, _)| {
+                        classify_local_slash_command(text) == Some(LocalCommandKind::HookClosed)
+                    });
+                prop_assert!(hook_closed, "a line that is no local command marked as one");
             }
             match what {
                 What::Text => {
@@ -896,6 +946,10 @@ fn normalize(checker: &Checker, writes: &[Write], event: &Event) -> Vec<MWrite> 
                 .notes
                 .iter()
                 .any(|note| matches!(note, Note::Submit { counts: true, .. })),
+            local: write
+                .notes
+                .iter()
+                .any(|note| matches!(note, Note::Submit { local: true, .. })),
             marker: write.notes.iter().find_map(|note| match note {
                 Note::Line { send, .. } => *send,
                 _ => None,

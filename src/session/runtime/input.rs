@@ -743,7 +743,7 @@ impl Multiplexer {
     fn close_local_command(&mut self, panel_id: PanelId, command: &str) {
         // A submit-hooked panel opened no turn for the command either way: claude
         // submits none for it.
-        let opened_no_turn = self.local_commands_without_turn.remove(&panel_id)
+        let opened_no_turn = self.local_commands_without_turn.remove(&panel_id).is_some()
             || self.submit_hooked.contains(&panel_id);
         // A hand-typed command was counted as a prompt on the way in
         // (`note_prompt_delivered` cannot classify keystrokes), so this close is
@@ -796,6 +796,7 @@ impl Multiplexer {
     /// workers alike.
     pub fn poll_lost_turns(&mut self) {
         let now = Instant::now();
+        self.poll_local_commands(now);
         let working: Vec<(PanelId, Option<u64>)> = self
             .panels
             .iter()
@@ -840,6 +841,60 @@ impl Multiplexer {
         });
         for (id, loss) in due {
             self.reconcile_lost_turn(id, loss);
+        }
+    }
+
+    /// Mark `panel` as running a local command caucus just submitted, which a
+    /// hook will close ([`Multiplexer::close_local_command`]).
+    pub(super) fn mark_local_command(&mut self, panel: PanelId) {
+        let Some(generation) = self
+            .panels
+            .iter()
+            .find(|p| p.id == panel)
+            .map(|p| p.grid().generation())
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let probe = LostTurnProbe::new(generation, now, ScreenTrack::AwaitingEffect(now));
+        self.local_commands_without_turn.insert(panel, probe);
+    }
+
+    /// End the mark of a local command whose hook never came, on the
+    /// evidence that ends a lost turn: the panel showed its idle prompt
+    /// [`PROMPT_EFFECT_TIMEOUT`] after the submit with nothing running
+    /// between (it failed at once), held it after it visibly ran, or went
+    /// still.
+    fn poll_local_commands(&mut self, now: Instant) {
+        let marked: Vec<(PanelId, Option<u64>)> = self
+            .local_commands_without_turn
+            .keys()
+            .map(|&id| {
+                let panel = self.panels.iter().find(|p| p.id == id);
+                (id, panel.and_then(|p| p.live_generation()))
+            })
+            .collect();
+        for (id, generation) in marked {
+            let Some(generation) = generation else {
+                if let Some(probe) = self.local_commands_without_turn.get_mut(&id) {
+                    probe.hold(now);
+                }
+                continue;
+            };
+            let Some(scan) = self.panel_screen_cached(id, generation) else {
+                continue;
+            };
+            if scan.blocked.is_some() {
+                continue;
+            }
+            let activity = scan.activity;
+            if self
+                .local_commands_without_turn
+                .get_mut(&id)
+                .is_some_and(|probe| probe.observe(generation, activity, now).is_some())
+            {
+                self.local_commands_without_turn.remove(&id);
+            }
         }
     }
 
@@ -1619,7 +1674,7 @@ mod tests {
 
         // The marker is spent: a *hand-typed* `/compact` later on this panel is
         // unclassifiable, so that one's close does own the turn.
-        assert!(!mux.local_commands_without_turn.contains(&id));
+        assert!(!mux.local_commands_without_turn.contains_key(&id));
         mux.shutdown();
     }
 

@@ -1227,8 +1227,10 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   사용자의 마지막 키 뒤 5초 동안 배달을 미룬다), paste와 Enter 사이에 친 글은 함께
   제출된다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
   때만 쓰고, 차례가 왔을 때 바쁘면 쥐지 않고 거부한다 — 뒤의 send를 막지 않는다.
-  hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 그 hook이 올 때까지, hook 없는 것은
-  그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 둘뿐이다: 시작하지 않은 agent(
+  hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 그것을 제출한 Enter(`Note::Submit`의
+  `local`)부터 그 hook이 올 때까지, 또는 화면이 다시 쉬는 프롬프트를 보일 때까지
+  돈다 — 잃은 턴과 같은 증거다(돌다가 쉬는 프롬프트로 1초, 아무것도 돌지 않고 5초,
+  또는 20초 동안 화면이 그대로). hook 없는 것은 그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 둘뿐이다: 시작하지 않은 agent(
   `Spawning`, 또는 bracketed paste가 꺼진 claude에 Enter로 제출하는 줄)에 보낸 send는
   받아들인 때부터 `START_LIMIT`(10분)이 지나면 쓰지 않고 답하고, 빚진 Enter는 아래
   조건부 send 규칙대로 쥔다. 답은 그것을 참으로 만드는 쓰기와 함께 준다: `send_keys`·
@@ -1301,8 +1303,8 @@ I-9의 `\r` 카운터 그대로다. env 없는 Stop(§7.8)이 hook 패널로 해
 - 대화가 바뀐 것은 SessionStart hook으로만 안다.
 - 빈 Enter도 send라 빚진 Enter 뒤에 쓰인다: 앞 send의 Enter가 줄을 이미 제출했으면
   빈 줄을 제출하고 아무것도 세지 않는다.
-- hook이 닫는 로컬 커맨드(`/compact`·`/clear`)가 실패해 그 hook이 오지 않으면,
-  그 패널에는 재시작할 때까지 슬래시 커맨드가 거부된다.
+- hook이 닫는 로컬 커맨드가 실패해 그 hook이 오지 않으면, 화면이 쉬는 프롬프트로
+  돌아왔다고 판독될 때까지(최소 5초) 그 패널의 슬래시 커맨드는 거부된다.
 - marker 줄은 패널 화면과 transcript에 그대로 보인다.
 - Stop hook은 Stop마다 transcript 전체를 읽는다.
 - marker id를 싣지 않는 구버전 hook 바이너리(sub-host의 사본 등)와 짝지어지면
@@ -2095,8 +2097,9 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   쓴다. `watch_ready`는 latch(`settled`)와 정체 경보 시계(`stall`)만 읽고 `self.panels`의 상태로
   재판정하지 않는다(gone 판정 제외). `stall`은 `poll_worker_watch`(패널 grid generation이 바뀌면
   재무장), `after_handoff`(경보를 넘기면 `Alarmed`), `queue_tasks`의 `fallback_secs`(창 재설정)만
-  쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. `local_commands_without_turn`은 hook이 닫는 로컬 커맨드를 쓴 때(`apply_write`의
-  `Note::Line { hook_closed }`)에만 삽입되고 `close_local_command`에서만 소비된다.
+  쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. `local_commands_without_turn`은 hook이 닫는 로컬 커맨드를 제출한 `\r`을 쓴 때(`apply_write`의
+  `Note::Submit { local }`)에만 삽입되고, `close_local_command`(그 hook)와 화면이 커맨드가
+  끝났다고 보일 때의 `poll_lost_turns`에서만 지워진다.
   `submit_hooked` 패널의 `\r`은 `apply_write`에서 아무것도 세지 않는다. `outstanding_prompts`의 증가는
   `note_prompt_outstanding`(`apply_write`의 `Note::Submit`과 hook-reply 형제에서만), 감소는 `consume_outstanding_prompt` 단
   하나씩이고, 비우는 것은 `reconcile_lost_turn`(유실 턴 재조정)뿐이며, 두 맵 모두

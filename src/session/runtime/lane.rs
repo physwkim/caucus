@@ -52,8 +52,9 @@
 //! idle claude that is running no local command and shows no chooser. When
 //! its turn comes and the claude is busy it is refused, never held, so it
 //! never holds up the sends behind it. A hook-closed local command
-//! (`/compact`, `/clear`) runs until its hook arrives; a hookless one while
-//! its picker or dialog is on screen.
+//! (`/compact`, `/clear`) runs from the Enter that submits it
+//! ([`Note::Submit`]'s `local`) until its hook arrives or the panel shows its
+//! idle prompt again; a hookless one while its picker or dialog is on screen.
 //!
 //! **Prompt count.** A write counts a prompt ([`Note::Submit`]) only when it
 //! is a `\r` that submits a line known not to be empty, with no chooser on
@@ -160,7 +161,7 @@ pub(crate) struct View {
     pub(crate) claude: bool,
     /// The panel is `idle`.
     pub(crate) idle: bool,
-    /// A local command written to it has not finished.
+    /// A local command submitted to it has not finished.
     pub(crate) local_command: bool,
     /// A chooser, prompt or dialog is on screen and takes what is typed.
     pub(crate) chooser: bool,
@@ -328,20 +329,21 @@ pub(crate) struct Write {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Note {
     /// A send's text is written: `send` is its marker; `opens` when its line
-    /// is a prompt submitted with Enter, whose turn opens now;
-    /// `hook_closed` when it is a local command a hook will close.
+    /// is a prompt submitted with Enter, whose turn opens now.
     Line {
         send: Option<SendId>,
         kind: Submission,
         opens: bool,
-        hook_closed: bool,
     },
     /// A `\r` that submits the input line: `counts` a prompt, `opens` the
-    /// turn of a line typed rather than sent, `send` the marked text it took.
+    /// turn of a line typed rather than sent, `send` the marked text it took;
+    /// `local` when that line is a local command caucus wrote that a hook
+    /// will close.
     Submit {
         counts: bool,
         opens: Option<Submission>,
         send: Option<SendId>,
+        local: bool,
     },
     /// Keys that answer the chooser on screen.
     Answer,
@@ -374,6 +376,8 @@ enum Line {
 struct Left {
     /// Submitting it is a prompt.
     prompt: bool,
+    /// It is a local command a hook will close.
+    local: bool,
     send: Option<SendId>,
     kind: Submission,
 }
@@ -386,6 +390,8 @@ struct Owed {
     condition: Option<SendCondition>,
     /// Its line is a prompt, not a local command; its turn opened with it.
     prompt: bool,
+    /// Its line is a local command a hook will close.
+    local: bool,
     send: Option<SendId>,
     kind: Submission,
     /// The paste was written to a chooser, as its answer.
@@ -707,17 +713,21 @@ impl Lane {
             None if view.claude => crate::signal::escape_markers(&text).into_owned(),
             None => text.clone(),
         };
-        let local = classify_local_slash_command(&text);
-        let prompt = local.is_none();
+        let command = classify_local_slash_command(&text);
+        let prompt = command.is_none();
+        // Pasted onto other text or a chooser, it is no command.
+        let local = command == Some(LocalCommandKind::HookClosed)
+            && !on_chooser
+            && self.line == Line::Empty;
         let written = Note::Line {
             send: marker,
             kind,
             opens: enter && prompt,
-            hook_closed: enter && local == Some(LocalCommandKind::HookClosed),
         };
         let left = |line: &Line| {
             Line::Left(Left {
                 prompt: prompt || *line != Line::Empty,
+                local,
                 send: None,
                 kind,
             })
@@ -728,6 +738,7 @@ impl Lane {
                 due: now + submit_delay_for(line.len()),
                 condition,
                 prompt,
+                local,
                 send: marker,
                 kind,
                 on_chooser,
@@ -755,6 +766,7 @@ impl Lane {
                 counts,
                 opens: None,
                 send: marker,
+                local,
             };
             out.write(
                 bytes,
@@ -784,6 +796,7 @@ impl Lane {
             counts,
             opens: None,
             send: owed.send,
+            local: owed.local && !owed.on_chooser,
         };
         out.write(
             b"\r".to_vec(),
@@ -806,6 +819,7 @@ impl Lane {
         if !owed.on_chooser {
             self.line = Line::Left(Left {
                 prompt: owed.prompt || self.line != Line::Empty,
+                local: owed.local,
                 send: owed.send,
                 kind: owed.kind,
             });
@@ -826,10 +840,10 @@ impl Lane {
             }
             return vec![Note::Answer];
         }
-        let (mut counts, mut send, mut opened) = (false, None, false);
+        let (mut counts, mut send, mut opened, mut local) = (false, None, false, false);
         if let Some(owed) = self.owed.take_if(|owed| !owed.on_chooser) {
             done.push((owed.id, Answer::Submitted));
-            (counts, send, opened) = (owed.prompt, owed.send, true);
+            (counts, send, opened, local) = (owed.prompt, owed.send, true, owed.local);
         }
         let mut opens = None;
         match std::mem::take(&mut self.line) {
@@ -840,17 +854,19 @@ impl Lane {
             }
             Line::Left(left) => {
                 counts |= left.prompt;
+                local |= left.local;
                 send = send.or(left.send);
                 opens = (left.prompt && !opened).then_some(left.kind);
             }
         }
-        if !counts && send.is_none() && opens.is_none() {
+        if !counts && send.is_none() && opens.is_none() && !local {
             return Vec::new();
         }
         vec![Note::Submit {
             counts,
             opens,
             send,
+            local,
         }]
     }
 
@@ -892,10 +908,17 @@ impl Lane {
         out.write(paste(&text), None, Vec::new(), Vec::new());
     }
 
-    /// An edit makes the input line the user's.
+    /// An edit makes the input line the user's: what caucus wrote there is
+    /// no longer known to be a command.
     fn user_edits(&mut self, view: &View) {
-        if !view.chooser {
-            self.line = Line::User;
+        if view.chooser {
+            return;
+        }
+        self.line = Line::User;
+        if let Some(owed) = &mut self.owed
+            && !owed.on_chooser
+        {
+            owed.local = false;
         }
     }
 
@@ -1198,24 +1221,30 @@ mod tests {
         #[test]
         fn a_local_command_is_refused_while_another_runs() {
             let (t0, mut v) = (Instant::now(), view());
-            let (lane, writes, _) = go(
+            let (lane, _, _) = go(
                 Lane::default(),
                 Event::Send(send(1, "/compact", true)),
                 t0,
                 &v,
             );
-            assert!(writes[0].notes.iter().any(|note| matches!(
-                note,
-                Note::Line {
-                    hook_closed: true,
-                    ..
-                }
-            )));
-            let (lane, _, _) = go(lane, Event::Tick, t0 + submit_delay_for(0), &v);
+            let (lane, writes, _) = go(lane, Event::Tick, t0 + submit_delay_for(0), &v);
+            assert!(
+                writes[0]
+                    .notes
+                    .iter()
+                    .any(|note| matches!(note, Note::Submit { local: true, .. }))
+            );
             v.local_command = true;
             let (_, writes, answers) = go(lane, Event::Send(send(2, "/clear", true)), t0, &v);
             assert!(writes.is_empty());
             assert!(matches!(answers[..], [(2, Answer::Refused { .. })]));
+        }
+
+        fn marks_local(writes: &[Write]) -> bool {
+            writes
+                .iter()
+                .flat_map(|w| &w.notes)
+                .any(|note| matches!(note, Note::Submit { local: true, .. }))
         }
 
         /// Alt-Enter and Ctrl-J add a line to the input: they neither
@@ -1261,6 +1290,32 @@ mod tests {
                 [Some(2)]
             );
             assert!(answers.is_empty(), "{answers:?}");
+        }
+
+        /// A local command is marked running by the Enter that submits it:
+        /// not by its paste, nor when its Enter is given up, and by the
+        /// Enter that later submits the text left.
+        #[test]
+        fn a_local_command_is_marked_by_the_enter_that_submits_it() {
+            let (t0, mut v) = (Instant::now(), view());
+            let (lane, writes, _) = go(
+                Lane::default(),
+                Event::Send(send(1, "/compact", true)),
+                t0,
+                &v,
+            );
+            assert!(!marks_local(&writes), "marked at its paste");
+            v.chooser = true;
+            let late = t0 + submit_delay_for(0) + ENTER_HOLD_LIMIT;
+            let (lane, writes, answers) = go(lane, Event::Tick, late, &v);
+            assert!(matches!(answers[..], [(1, Answer::Unsubmitted(_))]));
+            assert!(!marks_local(&writes), "marked with its Enter given up");
+            v.chooser = false;
+            let (_, writes, _) = go(lane, Event::Send(send(2, "", true)), late, &v);
+            assert!(
+                marks_local(&writes),
+                "not marked by the Enter that submits it"
+            );
         }
 
         /// An envelope queued behind an Enter is checked for readiness when

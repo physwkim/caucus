@@ -178,10 +178,13 @@ pub struct Multiplexer {
     auto_answered: HashMap<PanelId, u64>,
     /// Panels on which caucus submitted a *local* slash command (`/compact`,
     /// `/clear`) and, having classified it, deliberately opened **no** capture
-    /// turn for it ([`McpToolSurface::send_keys`]). Consumed by
-    /// [`Multiplexer::close_local_command`] when the command's lifecycle hook
-    /// fires: with the marker set there is no turn of caucus's to close, so the
-    /// close must touch neither the capture turn nor the panel state.
+    /// turn for it: set by the Enter that submits it ([`lane::Note::Submit`]'s
+    /// `local`). Consumed by [`Multiplexer::close_local_command`] when the
+    /// command's lifecycle hook fires: with the marker set there is no turn of
+    /// caucus's to close, so the close must touch neither the capture turn nor
+    /// the panel state. Each carries the screen evidence that ends it without
+    /// its hook ([`Multiplexer::poll_lost_turns`]): the panel back on its idle
+    /// prompt.
     ///
     /// This is the identity `close_local_command` otherwise lacks. Without it
     /// the close decides from the *live* state and so cannot tell "the turn I
@@ -192,7 +195,7 @@ pub struct Multiplexer {
     /// did). A panel *not* in this set typed the command by hand: keystrokes
     /// arrive byte-by-byte and cannot be classified, so a turn *was* opened for
     /// it and the hook is the only thing that can close it.
-    local_commands_without_turn: HashSet<PanelId>,
+    local_commands_without_turn: HashMap<PanelId, input::LostTurnProbe>,
     /// Prompts caucus delivered to a panel whose own turn has not closed yet.
     ///
     /// A prompt submitted while the panel's turn is already open does not start
@@ -481,7 +484,7 @@ impl Multiplexer {
                 notified_blockers: HashMap::new(),
                 pending_main_notices: VecDeque::new(),
                 auto_answered: HashMap::new(),
-                local_commands_without_turn: HashSet::new(),
+                local_commands_without_turn: HashMap::new(),
                 outstanding_prompts: HashMap::new(),
                 submit_hooked: HashSet::new(),
                 hooked_turns: HashMap::new(),
