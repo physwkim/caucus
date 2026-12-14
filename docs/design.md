@@ -1251,7 +1251,9 @@ Hook 모드처럼 기록한다(`record_turn_signal`). Hook 모드 패널에서�
   키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다. 사용자가 친 글 위에는 붙인다: send는
   사용자가 그 패널에 마지막으로 친 키 뒤 `COMPOSE_GRACE`(5초) 동안 기다렸다가
   (`View::composing`, 패널마다) 그 위에 붙고, 그 Enter가 함께 제출한다. 기다릴 수 없는
-  send(`now_only`)는 그동안 거부한다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
+  send(`now_only`)는 그동안 거부한다. 슬래시 커맨드는 Enter와 함께 보낼 때만 받는다 —
+  Enter 없는 `/…` send는 거부한다(나중에 따로 보낸 Enter가 제출하면 아무도 그
+  커맨드를 추적하지 않는다). 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
   때만 쓰고, 차례가 왔을 때 바쁘면 쥐지 않고 거부한다 — 뒤의 send를 막지 않는다.
   hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 hook 모드 패널에서만, 그것을
   제출한 Enter부터 그 Enter 뒤에 발화한 그 claude의 hook, 쓰인 Esc·Ctrl-C,
