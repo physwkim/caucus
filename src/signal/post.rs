@@ -135,8 +135,8 @@ pub(crate) fn run_discover(kind: TurnKind, fired_ns: u64) -> Result<()> {
 
 /// Run `caucus signal post --discover --kind prompt-submit`: the submit,
 /// without the prompt's text, to every socket [`run_discover`] posts a Stop
-/// to. It counts for the panel whose conversation it names; nothing answers
-/// it, so nothing is waited for ([`post_unbound`]).
+/// to. It counts for the panel whose conversation it names
+/// ([`post_unbound`]).
 pub(crate) fn run_discover_submit(fired_ns: u64) -> Result<()> {
     let mut raw = read_payload()?;
     let Some(LifecycleKind::PromptSubmit { prompt_id, sends }) =
@@ -155,26 +155,44 @@ pub(crate) fn run_discover_submit(fired_ns: u64) -> Result<()> {
 /// every Claude Code session on the machine, caucus panels or not.
 const SUBMIT_POST_LIMIT: Duration = Duration::from_millis(200);
 
-/// Write `signal` to every socket in `socks` and read nothing back, giving
-/// up after `limit`: the posts run on a thread the process does not wait for
-/// past it, as neither a connect nor a write to a stalled server can be timed.
+/// Write `signal` to every socket in `socks` at once and wait for each
+/// server's answer, which it sends once its caucus has taken the signal, so
+/// the owner's submit is taken before a Stop the same claude posts next. All
+/// of it within `limit`: a post runs on a thread of its own that the process
+/// does not wait for past it, as neither a connect nor a write to a stalled
+/// server can be timed, and one such server holds up no other.
 fn post_unbound(socks: Vec<std::path::PathBuf>, signal: &UnboundSignal, limit: Duration) {
-    use std::io::Write;
+    use std::io::{Read, Write};
+    let deadline = std::time::Instant::now() + limit;
     let Ok(mut line) = serde_json::to_string(signal) else {
         return;
     };
     line.push('\n');
-    let (done, posted) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for sock in &socks {
-            if let Ok(mut stream) = UnixStream::connect(sock) {
-                let _ = stream.write_all(line.as_bytes());
-                let _ = stream.shutdown(std::net::Shutdown::Write);
+    let line = std::sync::Arc::new(line);
+    let (done, answered) = std::sync::mpsc::channel();
+    for sock in &socks {
+        let (sock, line, done) = (sock.clone(), line.clone(), done.clone());
+        std::thread::spawn(move || {
+            if let Ok(mut stream) = UnixStream::connect(&sock) {
+                let _ = stream.set_write_timeout(Some(limit));
+                let _ = stream.set_read_timeout(Some(limit));
+                if stream.write_all(line.as_bytes()).is_ok() {
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let mut answer = [0u8; 256];
+                    while matches!(stream.read(&mut answer), Ok(n) if n > 0 && !answer[..n].contains(&b'\n'))
+                    {
+                    }
+                }
             }
+            let _ = done.send(());
+        });
+    }
+    for _ in &socks {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if answered.recv_timeout(left).is_err() {
+            return;
         }
-        let _ = done.send(());
-    });
-    let _ = posted.recv_timeout(limit);
+    }
 }
 
 /// The Claude hook payload on stdin; not JSON reads as `null`.
@@ -1148,25 +1166,33 @@ mod tests {
         );
     }
 
-    /// An env-less submit waits on no socket: not on a server that takes the
-    /// line and never answers, and not past its limit on one that never even
-    /// takes it.
+    /// An env-less submit waits for each server's answer, so the owner has
+    /// taken it before the post returns, but never past its limit: not for a
+    /// server that takes the line and never answers, and not, for the others,
+    /// on one that never even takes it.
     #[test]
-    fn a_submit_post_waits_on_no_socket() {
-        use std::io::BufRead;
+    fn a_submit_post_waits_for_each_ack_within_its_limit() {
+        use std::io::{BufRead, Write};
         use std::os::unix::net::UnixListener;
         let dir = tempfile::tempdir().unwrap();
-        let silent = dir.path().join("caucus-silent.sock");
-        let listener = UnixListener::bind(&silent).unwrap();
-        let (got, line) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = std::io::BufReader::new(stream);
-            let mut text = String::new();
-            reader.read_line(&mut text).unwrap();
-            got.send(text).unwrap();
-            std::thread::sleep(Duration::from_secs(30));
-        });
+        let serve = |name: &str, answer_after: Option<Duration>| {
+            let listener = UnixListener::bind(dir.path().join(name)).unwrap();
+            let (got, line) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                let mut text = String::new();
+                reader.read_line(&mut text).unwrap();
+                got.send(text).unwrap();
+                let Some(after) = answer_after else {
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                };
+                std::thread::sleep(after);
+                let _ = reader.get_mut().write_all(b"{\"action\":\"allow\"}\n");
+            });
+            (dir.path().join(name), line)
+        };
         let submit = |payload| {
             let kind = UnboundKind::PromptSubmit {
                 prompt_id: Some("p1".into()),
@@ -1174,26 +1200,40 @@ mod tests {
             };
             UnboundSignal::now(kind, None, payload)
         };
-
-        let started = std::time::Instant::now();
         let signal = submit(serde_json::json!({ "session_id": "conv-x" }));
-        post_unbound(vec![silent], &signal, Duration::from_secs(10));
+
+        let (owner, line) = serve("caucus-owner.sock", Some(Duration::from_millis(80)));
+        let started = std::time::Instant::now();
+        post_unbound(vec![owner], &signal, Duration::from_secs(5));
+        let took = started.elapsed();
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "waited for an answer"
+            took >= Duration::from_millis(80),
+            "not waited for: {took:?}"
         );
-        let text = line.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        let text = line.try_recv().expect("taken before the post returned");
         assert!(matches!(
             crate::signal::server::ingest(&text).unwrap(),
             crate::signal::SignalEvent::Unbound(sig) if sig.kind == signal.kind
         ));
 
-        let stalled = dir.path().join("caucus-stalled.sock");
+        let (silent, line) = serve("caucus-silent.sock", None);
+        let started = std::time::Instant::now();
+        post_unbound(vec![silent], &signal, Duration::from_millis(150));
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "past its limit: {took:?}");
+        line.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let stalled = dir.path().join("caucus-0stalled.sock");
         let _never_accepted = UnixListener::bind(&stalled).unwrap();
+        let (owner, line) = serve("caucus-1owner.sock", Some(Duration::ZERO));
         let big = submit(serde_json::json!({ "pad": "x".repeat(8 << 20) }));
         let started = std::time::Instant::now();
-        post_unbound(vec![stalled], &big, Duration::from_millis(100));
-        assert!(started.elapsed() < Duration::from_secs(1), "past its limit");
+        post_unbound(vec![stalled, owner], &big, Duration::from_millis(200));
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "past its limit: {took:?}");
+        line.recv_timeout(Duration::from_secs(5))
+            .expect("the stalled server held up the owner");
     }
 
     /// [`broadcast_unbound`] posts to every live socket in the dir, skips a

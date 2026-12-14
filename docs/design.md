@@ -920,9 +920,12 @@ resume`이 fork 이전 대화를 되살린다. env 상속을 끊는 **모든** �
   소켓은 connect 실패로 자체 스킵. 첫 deliver reason이 이긴다(한 대화의 owner는 최대 하나).
   싣는 것(`UnboundKind`)은 턴 종류(Stop 등)와 프롬프트 제출(`prompt_submit`, 프롬프트
   텍스트 없이 marker만)이다. `PostCompact`·`SessionStart`는 싣지 않는다. 제출은
-  아무도 답하지 않으므로 쓰고 쓰기 쪽을 닫을 뿐 아무것도 읽지 않으며, 전체가
-  `SUBMIT_POST_LIMIT`(200ms)를 넘지 않는다(`post_unbound`) — 그 hook은 이 머신의
-  모든 Claude Code 세션에서 발화하므로, 어느 세션도 caucus 소켓을 기다리지 않는다.
+  모든 소켓에 동시에(소켓마다 스레드 하나) 쓰고 쓰기 쪽을 닫은 뒤 서버마다의 답을
+  기다린다. 서버는 그 caucus가 신호를 받아 처리한 뒤에 답하므로, 보통은 소유자가 그
+  제출을 같은 claude의 다음 Stop보다 먼저 받는다. 전체는 `SUBMIT_POST_LIMIT`(200ms)를
+  넘지 않는다(`post_unbound`) — 그 hook은 이 머신의 모든 Claude Code 세션에서
+  발화하므로, 멈춘 서버나 그 종류를 모르는 옛 서버가 있어도 한 세션이 치르는 것은
+  많아야 200ms이고, 그 서버가 다른 서버로의 전달을 막지 않는다.
 - **서버**: unbound 라인은 항상 reply slot을 받는다(§7.6과 동일한 대기).
   런타임의 `Multiplexer::handle_unbound_signal`이 단일 owner로서 unbound→bound
   변환을 수행한다. 규칙은 하나다: payload의 conversation id가, 그 신호가 온
