@@ -1,0 +1,1062 @@
+//! The lane rules as a reference model, and generated event sequences that
+//! must keep every rule and agree with it.
+//!
+//! The model is written as "find the next action, then apply it", from the
+//! module docs, not from [`step`]'s code. The checker derives what it checks
+//! from the writes and answers alone, with its own idea of the input line.
+
+use super::*;
+use proptest::prelude::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Default)]
+struct Model {
+    enter: Option<MEnter>,
+    line: MLine,
+    pending: VecDeque<MItem>,
+}
+
+#[derive(Debug, Clone)]
+struct MEnter {
+    id: InputId,
+    due: Instant,
+    cond: Option<SendCondition>,
+    prompt: bool,
+    marker: Option<SendId>,
+    kind: Submission,
+    chooser: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+enum MLine {
+    #[default]
+    Empty,
+    User,
+    Ours {
+        prompt: bool,
+        marker: Option<SendId>,
+        kind: Submission,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum MItem {
+    Send(Send, Instant),
+    Key(InputId, Vec<u8>),
+}
+
+/// A write, in the terms the model and [`step`] are compared in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MWrite {
+    input: Option<InputId>,
+    what: What,
+    counts: bool,
+    marker: Option<SendId>,
+    done: Vec<(InputId, Kind)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum What {
+    Text,
+    Enter,
+    Key,
+    Interrupt,
+    Pick,
+    User,
+    Paste,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Submitted,
+    Written,
+    Unsubmitted,
+    Refused,
+    TimedOut,
+    Interrupted,
+    Lost,
+}
+
+fn kind(answer: &Answer) -> Kind {
+    match answer {
+        Answer::Submitted => Kind::Submitted,
+        Answer::Written => Kind::Written,
+        Answer::Unsubmitted(_) => Kind::Unsubmitted,
+        Answer::Refused { .. } => Kind::Refused,
+        Answer::TimedOut(_) => Kind::TimedOut,
+        Answer::Interrupted(_) => Kind::Interrupted,
+        Answer::Lost(_) => Kind::Lost,
+    }
+}
+
+enum Action {
+    Enter,
+    GiveUp,
+    Key,
+    Write,
+    Refuse,
+    TimeOut,
+}
+
+fn holds(cond: &SendCondition, view: &View, own_working: bool) -> bool {
+    let states = match &cond.states {
+        None => true,
+        Some(states) => states.contains(&view.state) || own_working && view.state == "working",
+    };
+    let role = match &cond.role {
+        None => true,
+        Some(role) => *role == view.role,
+    };
+    states && role
+}
+
+fn is_slash(text: &str) -> bool {
+    let Some(word) = text.split_whitespace().next() else {
+        return false;
+    };
+    let mut chars = word.chars();
+    chars.next() == Some('/') && chars.clone().next().is_some() && !chars.any(|c| c == '/')
+}
+
+fn kept_as_prompt(text: &str) -> bool {
+    let line = text.trim_start();
+    !(line.is_empty() || line.starts_with('!') || is_slash(text))
+}
+
+/// What a key does, for the keys the generator makes.
+#[derive(PartialEq)]
+enum KeyIs {
+    Enter,
+    CtrlC,
+    Types,
+    Nothing,
+}
+
+fn key_is(bytes: &[u8]) -> KeyIs {
+    if bytes.contains(&0x03) {
+        KeyIs::CtrlC
+    } else if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+        KeyIs::Enter
+    } else if matches!(bytes, b"" | b"\x1b" | b"\x1b[5~") {
+        KeyIs::Nothing
+    } else {
+        KeyIs::Types
+    }
+}
+
+impl Model {
+    fn next(&self, now: Instant, view: &View) -> Option<Action> {
+        if let Some(enter) = &self.enter {
+            if now < enter.due {
+                return None;
+            }
+            let same_screen = view.chooser == enter.chooser;
+            let cond = enter
+                .cond
+                .as_ref()
+                .is_none_or(|c| holds(c, view, enter.prompt));
+            if same_screen && cond {
+                return Some(Action::Enter);
+            }
+            return (now >= enter.due + ENTER_HOLD_LIMIT).then_some(Action::GiveUp);
+        }
+        match self.pending.front()? {
+            MItem::Key(..) => Some(Action::Key),
+            MItem::Send(send, at) => {
+                let can_type = view.bracketed || !(view.starting || view.claude && send.enter);
+                if !can_type {
+                    return if send.now_only {
+                        Some(Action::Refuse)
+                    } else if now.duration_since(*at) >= START_LIMIT {
+                        Some(Action::TimeOut)
+                    } else {
+                        None
+                    };
+                }
+                let cond_fails = send
+                    .condition
+                    .as_ref()
+                    .is_some_and(|c| !holds(c, view, false));
+                let not_ready = send.envelope && !view.envelope_ready;
+                let slash_busy = view.claude
+                    && send.enter
+                    && is_slash(&send.text)
+                    && (!view.idle || view.local_command || view.chooser);
+                let onto_ours = !send.text.is_empty()
+                    && !view.chooser
+                    && matches!(self.line, MLine::Ours { .. });
+                Some(if cond_fails || not_ready || slash_busy || onto_ours {
+                    Action::Refuse
+                } else {
+                    Action::Write
+                })
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        event: Event,
+        now: Instant,
+        view: &View,
+    ) -> (Vec<MWrite>, Vec<(InputId, Kind)>) {
+        let mut writes = Vec::new();
+        let mut answers = Vec::new();
+        let gone = view.presence != Presence::Live;
+        if gone || matches!(event, Event::Broken { .. } | Event::Shutdown) {
+            if let Some(id) = event.id() {
+                answers.push((id, Kind::Lost));
+            }
+            if let Some(enter) = self.enter.take() {
+                answers.push((enter.id, Kind::Lost));
+            }
+            for item in self.pending.drain(..) {
+                let id = match item {
+                    MItem::Send(send, _) => send.id,
+                    MItem::Key(id, _) => id,
+                };
+                answers.push((id, Kind::Lost));
+            }
+            self.line = MLine::Empty;
+            return (writes, answers);
+        }
+        let clear = self.enter.is_none() && self.pending.is_empty();
+        match event {
+            Event::Send(send) if send.now_only && !clear => answers.push((send.id, Kind::Refused)),
+            Event::Send(send) => self.pending.push_back(MItem::Send(send, now)),
+            Event::Key { id, bytes, .. } if view.chooser => {
+                self.key(Some(id), &bytes, What::Key, view, &mut writes, &mut answers)
+            }
+            Event::Key { id, now_only, .. } if now_only && !clear => {
+                answers.push((id, Kind::Refused))
+            }
+            Event::Key { id, bytes, .. } => self.pending.push_back(MItem::Key(id, bytes)),
+            Event::Interrupt { id } => {
+                self.ctrl_c(&mut answers);
+                writes.push(MWrite {
+                    input: Some(id),
+                    what: What::Interrupt,
+                    counts: false,
+                    marker: None,
+                    done: vec![(id, Kind::Written)],
+                });
+            }
+            Event::Pick { id, .. } => writes.push(MWrite {
+                input: Some(id),
+                what: What::Pick,
+                counts: false,
+                marker: None,
+                done: vec![(id, Kind::Written)],
+            }),
+            Event::User { bytes } => {
+                self.key(None, &bytes, What::User, view, &mut writes, &mut answers)
+            }
+            Event::Paste { text } if !view.bracketed => {
+                let text = if view.claude {
+                    crate::signal::escape_markers(&text).into_owned()
+                } else {
+                    text
+                };
+                self.key(
+                    None,
+                    text.as_bytes(),
+                    What::Paste,
+                    view,
+                    &mut writes,
+                    &mut answers,
+                )
+            }
+            Event::Paste { text } => {
+                if !text.is_empty() && !view.chooser && self.line == MLine::Empty {
+                    self.line = MLine::User;
+                }
+                writes.push(MWrite {
+                    input: None,
+                    what: What::Paste,
+                    counts: false,
+                    marker: None,
+                    done: Vec::new(),
+                });
+            }
+            Event::Submitted { sends } => {
+                if let Some(enter) = &self.enter
+                    && enter.marker.is_some_and(|m| sends.contains(&m))
+                {
+                    answers.push((enter.id, Kind::Submitted));
+                    self.enter = None;
+                    self.line = MLine::Empty;
+                }
+                if let MLine::Ours {
+                    marker: Some(m), ..
+                } = &self.line
+                    && sends.contains(m)
+                {
+                    self.line = MLine::Empty;
+                }
+            }
+            Event::Tick | Event::Broken { .. } | Event::Shutdown => {}
+        }
+        while let Some(action) = self.next(now, view) {
+            self.apply(action, now, view, &mut writes, &mut answers);
+        }
+        (writes, answers)
+    }
+
+    fn apply(
+        &mut self,
+        action: Action,
+        now: Instant,
+        view: &View,
+        writes: &mut Vec<MWrite>,
+        answers: &mut Vec<(InputId, Kind)>,
+    ) {
+        match action {
+            Action::Enter => {
+                let enter = self.enter.take().expect("an Enter is owed");
+                let counts = !enter.chooser && (enter.prompt || self.line != MLine::Empty);
+                if !enter.chooser {
+                    self.line = MLine::Empty;
+                }
+                writes.push(MWrite {
+                    input: Some(enter.id),
+                    what: What::Enter,
+                    counts,
+                    marker: None,
+                    done: vec![(enter.id, Kind::Submitted)],
+                });
+            }
+            Action::GiveUp => {
+                let enter = self.enter.take().expect("an Enter is owed");
+                answers.push((enter.id, Kind::Unsubmitted));
+                if !enter.chooser {
+                    self.line = MLine::Ours {
+                        prompt: enter.prompt || self.line != MLine::Empty,
+                        marker: enter.marker,
+                        kind: enter.kind,
+                    };
+                }
+            }
+            Action::Key => {
+                let Some(MItem::Key(id, bytes)) = self.pending.pop_front() else {
+                    unreachable!("the head is a key");
+                };
+                self.key(Some(id), &bytes, What::Key, view, writes, answers);
+            }
+            Action::Refuse | Action::TimeOut => {
+                let Some(MItem::Send(send, _)) = self.pending.pop_front() else {
+                    unreachable!("the head is a send");
+                };
+                let kind = match action {
+                    Action::Refuse => Kind::Refused,
+                    _ => Kind::TimedOut,
+                };
+                answers.push((send.id, kind));
+            }
+            Action::Write => {
+                let Some(MItem::Send(send, _)) = self.pending.pop_front() else {
+                    unreachable!("the head is a send");
+                };
+                self.write(send, now, view, writes);
+            }
+        }
+    }
+
+    fn write(&mut self, send: Send, now: Instant, view: &View, writes: &mut Vec<MWrite>) {
+        let id = send.id;
+        if send.text.is_empty() {
+            if !send.enter {
+                writes.push(MWrite {
+                    input: Some(id),
+                    what: What::Text,
+                    counts: false,
+                    marker: None,
+                    done: vec![(id, Kind::Written)],
+                });
+                return;
+            }
+            let (counts, mut done) = self.press_enter(view);
+            done.push((id, Kind::Submitted));
+            writes.push(MWrite {
+                input: Some(id),
+                what: What::Text,
+                counts,
+                marker: None,
+                done,
+            });
+            return;
+        }
+        let prompt = classify_local_slash_command(&send.text).is_none();
+        let marker = (send.enter && view.claude && kept_as_prompt(&send.text) && !view.chooser)
+            .then_some(view.fresh);
+        let mut write = MWrite {
+            input: Some(id),
+            what: What::Text,
+            counts: false,
+            marker,
+            done: Vec::new(),
+        };
+        if send.enter && view.bracketed {
+            let line = match marker {
+                Some(m) => crate::signal::marked(&send.text, m),
+                None if view.claude => crate::signal::escape_markers(&send.text).into_owned(),
+                None => send.text.clone(),
+            };
+            self.enter = Some(MEnter {
+                id,
+                due: now + submit_delay_for(line.len()),
+                cond: send.condition,
+                prompt,
+                marker,
+                kind: send.kind,
+                chooser: view.chooser,
+            });
+        } else if send.enter {
+            write.counts = !view.chooser && (prompt || self.line != MLine::Empty);
+            if !view.chooser {
+                self.line = MLine::Empty;
+            }
+            write.done.push((id, Kind::Submitted));
+        } else {
+            if !view.chooser {
+                self.line = MLine::Ours {
+                    prompt: prompt || self.line != MLine::Empty,
+                    marker: None,
+                    kind: send.kind,
+                };
+            }
+            write.done.push((id, Kind::Written));
+        }
+        writes.push(write);
+    }
+
+    /// A `\r` that is not a send's own: what it counts and settles.
+    fn press_enter(&mut self, view: &View) -> (bool, Vec<(InputId, Kind)>) {
+        let mut done = Vec::new();
+        if view.chooser {
+            if self.enter.as_ref().is_some_and(|e| e.chooser) {
+                done.push((self.enter.take().expect("checked").id, Kind::Submitted));
+            }
+            return (false, done);
+        }
+        let mut counts = false;
+        if self.enter.as_ref().is_some_and(|e| !e.chooser) {
+            let enter = self.enter.take().expect("checked");
+            counts = enter.prompt;
+            done.push((enter.id, Kind::Submitted));
+        }
+        counts |= match std::mem::take(&mut self.line) {
+            MLine::Empty => false,
+            MLine::User => true,
+            MLine::Ours { prompt, .. } => prompt,
+        };
+        (counts, done)
+    }
+
+    fn ctrl_c(&mut self, answers: &mut Vec<(InputId, Kind)>) {
+        if let Some(enter) = self.enter.take() {
+            answers.push((enter.id, Kind::Interrupted));
+        }
+        self.line = MLine::Empty;
+    }
+
+    fn key(
+        &mut self,
+        id: Option<InputId>,
+        bytes: &[u8],
+        what: What,
+        view: &View,
+        writes: &mut Vec<MWrite>,
+        answers: &mut Vec<(InputId, Kind)>,
+    ) {
+        let (counts, mut done) = match key_is(bytes) {
+            KeyIs::CtrlC => {
+                self.ctrl_c(answers);
+                (false, Vec::new())
+            }
+            KeyIs::Enter => self.press_enter(view),
+            KeyIs::Types => {
+                if !view.chooser && self.line == MLine::Empty {
+                    self.line = MLine::User;
+                }
+                (false, Vec::new())
+            }
+            KeyIs::Nothing => (false, Vec::new()),
+        };
+        done.extend(id.map(|id| (id, Kind::Written)));
+        writes.push(MWrite {
+            input: id,
+            what,
+            counts,
+            marker: None,
+            done,
+        });
+    }
+}
+
+const TEXTS: &[&str] = &[
+    "",
+    "fix the bug",
+    "/compact",
+    "/clear",
+    "/model",
+    "/init",
+    "/home/me/notes.txt explain",
+    "!ls",
+    "two\nlines",
+    "esc \x1b[201~ inside",
+];
+const KEYS: &[&[u8]] = &[b"\r", b"a", b"\x03", b"\x1b[A", b"\x1b[5~", b"\x1b"];
+const ADVANCES_MS: &[u64] = &[0, 50, 150, 3_000, 130_000, 700_000];
+
+fn condition(index: u8) -> Option<SendCondition> {
+    let states = |s: &[&str]| SendCondition {
+        states: Some(s.iter().map(|s| s.to_string()).collect()),
+        role: None,
+    };
+    let role = |r: &str| SendCondition {
+        states: None,
+        role: Some(r.to_owned()),
+    };
+    match index {
+        0 => None,
+        1 => Some(states(&["idle"])),
+        2 => Some(states(&["idle", "working"])),
+        3 => Some(role("worker")),
+        _ => Some(role("reviewer")),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Gen {
+    Send {
+        text: usize,
+        enter: bool,
+        cond: u8,
+        envelope: bool,
+        now_only: bool,
+    },
+    Key {
+        key: usize,
+        now_only: bool,
+    },
+    Interrupt,
+    Pick,
+    User {
+        key: usize,
+    },
+    Paste {
+        text: usize,
+    },
+    /// A submit hook naming the owed send (0), the text left (1), or
+    /// another send (2).
+    Hook(u8),
+    Tick,
+}
+
+#[derive(Debug, Clone)]
+struct GenStep {
+    advance: usize,
+    event: Gen,
+    start: bool,
+    idle: bool,
+    local: bool,
+    chooser: bool,
+    ready: bool,
+    exit: bool,
+}
+
+fn gen_event() -> impl Strategy<Value = Gen> {
+    prop_oneof![
+        5 => (
+            0..TEXTS.len(),
+            prop::bool::weighted(0.8),
+            0u8..5,
+            prop::bool::weighted(0.15),
+            prop::bool::weighted(0.2),
+        )
+            .prop_map(|(text, enter, cond, envelope, now_only)| Gen::Send {
+                text,
+                enter,
+                cond,
+                envelope,
+                now_only,
+            }),
+        2 => (0..KEYS.len(), prop::bool::weighted(0.2))
+            .prop_map(|(key, now_only)| Gen::Key { key, now_only }),
+        1 => Just(Gen::Interrupt),
+        1 => Just(Gen::Pick),
+        2 => (0..KEYS.len()).prop_map(|key| Gen::User { key }),
+        1 => (0..TEXTS.len()).prop_map(|text| Gen::Paste { text }),
+        1 => (0u8..3).prop_map(Gen::Hook),
+        4 => Just(Gen::Tick),
+    ]
+}
+
+fn gen_step() -> impl Strategy<Value = GenStep> {
+    (
+        0..ADVANCES_MS.len(),
+        gen_event(),
+        prop::bool::weighted(0.3),
+        prop::bool::weighted(0.5),
+        prop::bool::weighted(0.2),
+        prop::bool::weighted(0.25),
+        prop::bool::weighted(0.7),
+        prop::bool::weighted(0.02),
+    )
+        .prop_map(
+            |(advance, event, start, idle, local, chooser, ready, exit)| GenStep {
+                advance,
+                event,
+                start,
+                idle,
+                local,
+                chooser,
+                ready,
+                exit,
+            },
+        )
+}
+
+/// What the checker knows of an accepted input.
+struct Info {
+    at: Instant,
+    send: Option<(String, bool)>,
+    immediate: bool,
+}
+
+/// One step: its event, the view and time it ran with, and what it gave.
+struct Seen<'a> {
+    event: &'a Event,
+    view: &'a View,
+    now: Instant,
+    writes: &'a [Write],
+    answers: &'a [(InputId, Answer)],
+    accepted: Option<InputId>,
+}
+
+/// The rules, checked from the writes and answers of each step.
+struct Checker {
+    claude: bool,
+    inputs: HashMap<InputId, Info>,
+    answered: HashMap<InputId, Kind>,
+    written: HashSet<InputId>,
+    pasted: HashMap<InputId, (Instant, Option<SendId>)>,
+    last_queued: Option<InputId>,
+    /// Caucus text written onto the line and not submitted.
+    ours: Option<InputId>,
+    /// The line holds something.
+    nonempty: bool,
+}
+
+impl Checker {
+    fn what(&self, write: &Write, event: &Event) -> What {
+        let Some(id) = write.input else {
+            return match event {
+                Event::Paste { .. } => What::Paste,
+                _ => What::User,
+            };
+        };
+        match &self.inputs[&id].send {
+            Some((text, _)) if !text.is_empty() && write.bytes == b"\r" => What::Enter,
+            Some(_) => What::Text,
+            None if matches!(event, Event::Interrupt { .. }) && write.input == event.id() => {
+                What::Interrupt
+            }
+            None if matches!(event, Event::Pick { .. }) && write.input == event.id() => What::Pick,
+            None => What::Key,
+        }
+    }
+
+    fn answer(&mut self, id: InputId, answer: Kind) -> Result<(), TestCaseError> {
+        prop_assert!(
+            self.answered.insert(id, answer).is_none(),
+            "input {id} answered twice"
+        );
+        let info = &self.inputs[&id];
+        if matches!(answer, Kind::Submitted | Kind::Written) {
+            prop_assert!(
+                self.written.contains(&id),
+                "input {id} answered ok unwritten"
+            );
+            let enter = info.send.as_ref().is_some_and(|(_, enter)| *enter);
+            prop_assert_eq!(answer == Kind::Submitted, enter, "input {}", id);
+        }
+        Ok(())
+    }
+
+    fn check(&mut self, seen: &Seen, model: &Model) -> Result<(), TestCaseError> {
+        let Seen {
+            event,
+            view,
+            now,
+            writes,
+            answers,
+            accepted,
+        } = *seen;
+        // A hook submitted the line before anything this step writes.
+        if let Event::Submitted { sends } = event
+            && let Some(ours) = self.ours
+            && self
+                .pasted
+                .get(&ours)
+                .and_then(|(_, marker)| *marker)
+                .is_some_and(|m| sends.contains(&m))
+        {
+            self.ours = None;
+            self.nonempty = false;
+        }
+        for write in writes {
+            let what = self.what(write, event);
+            let nonempty_before = self.nonempty;
+            if let Some(id) = write.input
+                && self.written.insert(id)
+                && !self.inputs[&id].immediate
+            {
+                prop_assert!(
+                    self.last_queued.is_none_or(|last| id > last),
+                    "input {id} written out of order"
+                );
+                self.last_queued = Some(id);
+            }
+            let marker = write.notes.iter().find_map(|note| match note {
+                Note::Line { send, .. } => *send,
+                _ => None,
+            });
+            let counts = write
+                .notes
+                .iter()
+                .any(|note| matches!(note, Note::Submit { counts: true, .. }));
+            if counts {
+                // A send typed with its `\r` submits its own text.
+                let own_text = what == What::Text
+                    && write.input.is_some_and(|id| {
+                        self.inputs[&id]
+                            .send
+                            .as_ref()
+                            .is_some_and(|(text, _)| !text.is_empty())
+                    });
+                let enter = write.bytes.contains(&b'\r') || write.bytes.contains(&b'\n');
+                prop_assert!(enter, "counted without an Enter");
+                prop_assert!(!view.chooser, "counted an answer to a chooser");
+                prop_assert!(nonempty_before || own_text, "counted an empty line");
+            }
+            match what {
+                What::Text => {
+                    let id = write.input.expect("a send");
+                    let (text, enter) = self.inputs[&id].send.clone().expect("a send");
+                    if self.claude && enter && slash_line(&text) {
+                        prop_assert!(
+                            view.idle && !view.local_command && !view.chooser,
+                            "slash command written to a busy claude"
+                        );
+                    }
+                    if marker.is_some() {
+                        prop_assert!(!view.chooser && enter && self.claude);
+                    }
+                    if !text.is_empty() && !view.chooser {
+                        prop_assert!(
+                            self.ours.is_none(),
+                            "text of {id} written onto unsubmitted caucus text"
+                        );
+                    }
+                    if write.bytes.contains(&b'\r') && !view.chooser {
+                        self.ours = None;
+                        self.nonempty = false;
+                    } else if !text.is_empty() && !view.chooser {
+                        self.ours = Some(id);
+                        self.nonempty = true;
+                        self.pasted.insert(id, (now, marker));
+                    } else if !text.is_empty() {
+                        self.pasted.insert(id, (now, marker));
+                    }
+                }
+                What::Enter => {
+                    let id = write.input.expect("a send");
+                    let (at, _) = self.pasted[&id];
+                    prop_assert!(now >= at + SUBMIT_DELAY_BASE, "Enter of {id} before due");
+                    if !view.chooser {
+                        prop_assert_eq!(self.ours, Some(id), "Enter shared");
+                        self.ours = None;
+                        self.nonempty = false;
+                    }
+                }
+                What::Interrupt => {
+                    self.ours = None;
+                    self.nonempty = false;
+                }
+                What::Pick => {}
+                What::Key | What::User | What::Paste => {
+                    let bracketed_paste = what == What::Paste && view.bracketed;
+                    match key_is(&write.bytes) {
+                        _ if bracketed_paste => {
+                            if write.bytes.len() > 12 && !view.chooser {
+                                self.nonempty = true;
+                            }
+                        }
+                        KeyIs::CtrlC => {
+                            self.ours = None;
+                            self.nonempty = false;
+                        }
+                        KeyIs::Enter if !view.chooser => {
+                            self.ours = None;
+                            self.nonempty = false;
+                        }
+                        KeyIs::Types if !view.chooser => self.nonempty = true,
+                        _ => {}
+                    }
+                }
+            }
+            for (id, answer) in &write.done {
+                self.answer(*id, kind(answer))?;
+            }
+        }
+        for (id, answer) in answers {
+            let answer = kind(answer);
+            self.answer(*id, answer)?;
+            match answer {
+                Kind::TimedOut => {
+                    let waited = now.duration_since(self.inputs[id].at);
+                    prop_assert!(waited >= START_LIMIT, "{id} timed out after {waited:?}");
+                    prop_assert!(!view.bracketed, "{id} timed out on a started panel");
+                }
+                Kind::Unsubmitted => {
+                    let (at, _) = self.pasted[id];
+                    prop_assert!(now >= at + ENTER_HOLD_LIMIT, "{id} given up early");
+                }
+                Kind::Interrupted => prop_assert!(self.pasted.contains_key(id)),
+                Kind::Submitted => {
+                    let by_hook = matches!(event, Event::Submitted { .. });
+                    prop_assert!(by_hook, "{id} submitted outside a write or hook");
+                }
+                _ => {}
+            }
+        }
+        if let Some(id) = accepted
+            && self.inputs[&id].immediate
+        {
+            prop_assert!(
+                self.written.contains(&id) || self.answered.contains_key(&id),
+                "immediate input {id} not written at once"
+            );
+        }
+        // Once started, nothing but an owed Enter waits.
+        if model.enter.is_none()
+            && let Some(head) = model.pending.front()
+        {
+            let MItem::Send(send, _) = head else {
+                return Err(TestCaseError::fail("a key waits with no Enter owed"));
+            };
+            prop_assert!(
+                !view.bracketed && (view.starting || view.claude && send.enter),
+                "send {} waits on a started panel",
+                send.id
+            );
+        }
+        Ok(())
+    }
+}
+
+fn normalize(checker: &Checker, writes: &[Write], event: &Event) -> Vec<MWrite> {
+    writes
+        .iter()
+        .map(|write| MWrite {
+            input: write.input,
+            what: checker.what(write, event),
+            counts: write
+                .notes
+                .iter()
+                .any(|note| matches!(note, Note::Submit { counts: true, .. })),
+            marker: write.notes.iter().find_map(|note| match note {
+                Note::Line { send, .. } => *send,
+                _ => None,
+            }),
+            done: write.done.iter().map(|(id, a)| (*id, kind(a))).collect(),
+        })
+        .collect()
+}
+
+fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCaseError> {
+    let panel = PanelId::new();
+    let mut now = Instant::now();
+    let (mut started, mut exited) = (false, false);
+    let mut lane = Lane::default();
+    let mut model = Model::default();
+    let mut next_id: InputId = 0;
+    let mut checker = Checker {
+        claude,
+        inputs: HashMap::new(),
+        answered: HashMap::new(),
+        written: HashSet::new(),
+        pasted: HashMap::new(),
+        last_queued: None,
+        ours: None,
+        nonempty: false,
+    };
+    for step_gen in steps {
+        now += Duration::from_millis(ADVANCES_MS[step_gen.advance]);
+        started |= step_gen.start;
+        exited |= step_gen.exit;
+        let chooser = step_gen.chooser;
+        let state = if !started {
+            "spawning"
+        } else if chooser {
+            "awaiting_selection"
+        } else if step_gen.idle {
+            "idle"
+        } else {
+            "working"
+        };
+        let view = View {
+            panel,
+            presence: if exited {
+                Presence::Exited
+            } else {
+                Presence::Live
+            },
+            starting: !started,
+            bracketed: started && (claude || paste_mode),
+            claude,
+            idle: started && step_gen.idle,
+            local_command: step_gen.local,
+            chooser,
+            state: state.to_owned(),
+            role: "worker".to_owned(),
+            envelope_ready: step_gen.ready,
+            fresh: SendId::new(),
+        };
+        let mut id = || {
+            next_id += 1;
+            next_id
+        };
+        let event = match &step_gen.event {
+            Gen::Send {
+                text,
+                enter,
+                cond,
+                envelope,
+                now_only,
+            } => Event::Send(Send {
+                id: id(),
+                text: TEXTS[*text].to_owned(),
+                enter: *enter,
+                condition: condition(*cond),
+                envelope: *envelope,
+                now_only: *now_only,
+                kind: Submission::Work,
+            }),
+            Gen::Key { key, now_only } => Event::Key {
+                id: id(),
+                bytes: KEYS[*key].to_vec(),
+                now_only: *now_only,
+            },
+            Gen::Interrupt => Event::Interrupt { id: id() },
+            Gen::Pick if chooser => Event::Pick {
+                id: id(),
+                bytes: b"\x1b[B\r".to_vec(),
+            },
+            Gen::Pick | Gen::Tick => Event::Tick,
+            Gen::User { key } => Event::User {
+                bytes: KEYS[*key].to_vec(),
+            },
+            Gen::Paste { text } => Event::Paste {
+                text: TEXTS[*text].to_owned(),
+            },
+            Gen::Hook(which) => {
+                let marker = match which {
+                    0 => model.enter.as_ref().and_then(|e| e.marker),
+                    1 => match &model.line {
+                        MLine::Ours { marker, .. } => *marker,
+                        _ => None,
+                    },
+                    _ => Some(SendId::new()),
+                };
+                Event::Submitted {
+                    sends: marker.into_iter().collect(),
+                }
+            }
+        };
+        let accepted = event.id();
+        if let Some(id) = accepted {
+            let immediate = matches!(event, Event::Interrupt { .. } | Event::Pick { .. })
+                || matches!(event, Event::Key { .. }) && view.chooser;
+            let send = match &event {
+                Event::Send(send) => Some((send.text.clone(), send.enter)),
+                _ => None,
+            };
+            checker.inputs.insert(
+                id,
+                Info {
+                    at: now,
+                    send,
+                    immediate,
+                },
+            );
+        }
+        let (next, writes, answers) = step(lane, event.clone(), now, &view);
+        lane = next;
+        let (model_writes, mut model_answers) = model.step(event.clone(), now, &view);
+        prop_assert_eq!(normalize(&checker, &writes, &event), model_writes);
+        let mut lane_answers: Vec<_> = answers.iter().map(|(id, a)| (*id, kind(a))).collect();
+        lane_answers.sort();
+        model_answers.sort();
+        prop_assert_eq!(lane_answers, model_answers);
+        let seen = Seen {
+            event: &event,
+            view: &view,
+            now,
+            writes: &writes,
+            answers: &answers,
+            accepted,
+        };
+        checker.check(&seen, &model)?;
+    }
+    let view = View {
+        panel,
+        presence: Presence::Live,
+        starting: false,
+        bracketed: true,
+        claude,
+        idle: true,
+        local_command: false,
+        chooser: false,
+        state: "idle".to_owned(),
+        role: "worker".to_owned(),
+        envelope_ready: true,
+        fresh: SendId::new(),
+    };
+    let (_, writes, answers) = step(lane, Event::Shutdown, now, &view);
+    prop_assert!(writes.is_empty());
+    let seen = Seen {
+        event: &Event::Shutdown,
+        view: &view,
+        now,
+        writes: &writes,
+        answers: &answers,
+        accepted: None,
+    };
+    checker.check(&seen, &Model::default())?;
+    for id in checker.inputs.keys() {
+        prop_assert!(
+            checker.answered.contains_key(id),
+            "input {id} never answered"
+        );
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 512,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn every_sequence_keeps_the_rules_and_agrees_with_the_model(
+        claude in any::<bool>(),
+        paste_mode in any::<bool>(),
+        steps in prop::collection::vec(gen_step(), 1..48),
+    ) {
+        run(claude, paste_mode, &steps)?;
+    }
+}

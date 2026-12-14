@@ -138,13 +138,12 @@ pub enum A2aCall {
     TaskUpdate(AssigneeReport),
 }
 
-/// What a conditional `send_keys` requires of its panel: checked when the
-/// send arrives, when its text is written (a send waits whole while its
-/// panel cannot take it) and when its held-back Enter is, on the event loop
-/// that serializes all panel input, so nothing can change the panel between
-/// the check and the write. A held-back Enter whose panel has left the condition
-/// waits, its text pasted, until the panel is back in it; the send is
-/// answered when it is written.
+/// What a conditional `send_keys` requires of its panel: checked when its
+/// text is written and again when its held-back Enter is, in the one
+/// transition that writes panel input (`lane::step`), so nothing can change
+/// the panel between the check and the write. A held-back Enter whose panel
+/// has left the condition waits, its text pasted, until the panel is back in
+/// it; the send is answered when it is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendCondition {
     /// The panel's `list_panels` state must be one of these; `None` accepts

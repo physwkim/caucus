@@ -3715,7 +3715,9 @@ mod tests {
             "the first feed must capture exactly one finished turn",
         );
 
-        // Settle, then second feed: captures task-1's output.
+        // Its Enter, then settle, then second feed: captures task-1's output.
+        mux.enters_due();
+        mux.poll_pending_submits();
         mux.handle_signal(TurnSignal::now(
             session_id,
             sub,

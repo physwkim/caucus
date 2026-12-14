@@ -841,9 +841,8 @@ async fn event_loop(
         //     out of the paste burst (the agent swallows a `\r` while it commits
         //     a `[Pasted text #N]` placeholder) and written here as a discrete
         //     keypress once its delay has elapsed, a tick after the paste landed.
-        //     Then each panel's held sends are written, in order, once the
-        //     panel can take them (the pump above may have seen it enable
-        //     bracketed paste or go idle).
+        //     Each waiting lane steps on the tick: the pump above may have seen
+        //     its panel enable bracketed paste, go idle or close a chooser.
         mux.poll_pending_submits();
         prof.lap("poll_pending_submits");
 

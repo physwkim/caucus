@@ -34,6 +34,7 @@ mod control;
 mod host_restore;
 mod hosts;
 mod input;
+mod lane;
 mod layout;
 mod mcp;
 mod persist;
@@ -47,7 +48,8 @@ mod unbound;
 mod visible;
 mod wait;
 
-use self::mcp::PanelInput;
+use self::lane::{InputId, Lane};
+use self::mcp::{ParkedBroadcast, Reply};
 use self::rounds::{QuestionNotice, WorkerWatch};
 pub(crate) use self::scroll::ScrollState;
 
@@ -116,14 +118,15 @@ pub struct Multiplexer {
     /// `wait` calls whose panel was still busy when drained; answered by
     /// [`Multiplexer::poll_waits`].
     pending_waits: Vec<wait::PendingWait>,
-    /// Input owed to each panel, written in order by
-    /// [`Multiplexer::poll_pending_submits`]: the sends it cannot take yet,
-    /// and the submitting Enter of the bracketed paste written last, held back
-    /// until the agent has ingested the paste. A bracketed-paste agent (Claude
-    /// Code) that commits a large paste to a `[Pasted text #N]` placeholder
-    /// swallows a `\r` arriving in the *same* PTY burst, so the submit is
-    /// delivered as a discrete keypress on a later tick.
-    pending_input: HashMap<PanelId, PanelInput>,
+    /// Each panel's input lane ([`lane::step`]): what it is owed and what its
+    /// input line holds. Every write to a panel's PTY goes through it.
+    lanes: HashMap<PanelId, Lane>,
+    /// Who waits for the answer of each accepted input not yet answered.
+    replies: HashMap<InputId, Reply>,
+    /// The last [`InputId`] given out.
+    next_input: InputId,
+    /// `broadcast` calls whose sends are not all answered yet.
+    broadcasts: HashMap<InputId, ParkedBroadcast>,
     /// The panel awaiting a close confirmation (`Ctrl-A x`), or `None`. While
     /// `Some`, the close-confirm prompt is drawn and the focus router captures
     /// keys ([`crate::input::FocusRouter::set_confirm_open`]): `y` kills the
@@ -205,8 +208,8 @@ pub struct Multiplexer {
     /// real result was never reported at all.
     ///
     /// Symmetric accounting through one owner each: incremented only by
-    /// [`Multiplexer::note_cr_written`] (and its hook-reply sibling), the
-    /// paths that actually submit a prompt; decremented only by
+    /// the write of a `\r` that submits a prompt ([`lane::Note::Submit`], in
+    /// `apply_write`) and its hook-reply sibling; decremented only by
     /// [`Multiplexer::consume_outstanding_prompt`] at a real turn boundary. A
     /// non-zero remainder means the panel is *between* queued prompts, not
     /// between turns — the boundary re-opens a capture turn and keeps the panel
@@ -468,7 +471,10 @@ impl Multiplexer {
                 watched_in_flight: HashSet::new(),
                 pending_spawns: Vec::new(),
                 pending_waits: Vec::new(),
-                pending_input: HashMap::new(),
+                lanes: HashMap::new(),
+                replies: HashMap::new(),
+                next_input: 0,
+                broadcasts: HashMap::new(),
                 pending_close: None,
                 main_panel_id: None,
                 main_compose_since: None,

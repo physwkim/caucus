@@ -555,7 +555,7 @@ impl Multiplexer {
     /// human not composing), like every caucus→main push; any other panel
     /// only once the keys work a watch follows there is delivered, since a
     /// turn opened inside that work would be told to main as part of it.
-    fn envelope_ready(&mut self, panel: PanelId) -> bool {
+    pub(super) fn envelope_ready(&mut self, panel: PanelId) -> bool {
         if Some(panel) == self.main_panel_id {
             self.main_deliverable()
         } else {
@@ -564,9 +564,8 @@ impl Multiplexer {
     }
 
     fn send_envelope(&mut self, panel: PanelId, text: String, sent: Sent) {
-        let (tx, rx) = oneshot::channel();
         let kind = self.envelope_kind(panel, &sent);
-        self.begin_send_if(panel, &text, true, envelope_condition(), tx, kind);
+        let rx = self.begin_envelope(panel, text, kind);
         let stage = Stage::Typing(rx);
         self.outbox
             .in_flight
@@ -579,11 +578,34 @@ impl Multiplexer {
             return;
         };
         let kind = self.envelope_kind(panel, &flight.sent);
-        let (tx, rx) = oneshot::channel();
-        self.begin_send_if(panel, "", true, envelope_condition(), tx, kind);
+        let rx = self.begin_envelope(panel, String::new(), kind);
         if let Some(flight) = self.outbox.in_flight.get_mut(&panel) {
             flight.stage = Stage::Submitting(rx);
         }
+    }
+
+    /// Send `text` to `panel` as an envelope, submitted: written only while
+    /// the panel is envelope-ready and in [`ENVELOPE_STATES`], both checked
+    /// when it is written ([`super::lane`]). The outbox checks readiness
+    /// first only to skip a send that would be refused.
+    fn begin_envelope(
+        &mut self,
+        panel: PanelId,
+        text: String,
+        kind: Submission,
+    ) -> oneshot::Receiver<ControlResponse> {
+        let (tx, rx) = oneshot::channel();
+        let send = super::lane::Send {
+            id: self.input_id(),
+            text,
+            enter: true,
+            condition: Some(envelope_condition()),
+            envelope: true,
+            now_only: false,
+            kind,
+        };
+        self.begin_send(send, panel, tx);
+        rx
     }
 
     /// What submitting `sent` to `panel` is. An instruction or notice is

@@ -1,3 +1,4 @@
+use super::lane::Event;
 use super::*;
 use crate::agent::lane_event::{LaneEvent, LaneEventKind};
 use crate::agent::manifest;
@@ -177,46 +178,16 @@ impl Multiplexer {
         match self.focus.route(key) {
             InputAction::ToPanel { panel, bytes } => {
                 let submit = bytes.contains(&b'\r') || bytes.contains(&b'\n');
-                let is_main = Some(panel) == self.main_panel_id;
                 // A non-submit keystroke to the main panel means the user may
                 // be composing an un-submitted line: open the compose hold so a
                 // round delivery never lands mid-line (see `poll_worker_watches`
-                // / `COMPOSE_GRACE`). A submit is not a compose — it is handled
-                // by `note_prompt_delivered` below, which clears the hold.
-                if is_main && !submit {
+                // / `COMPOSE_GRACE`). The turn a submit opens clears it.
+                if Some(panel) == self.main_panel_id && !submit {
                     self.main_compose_since = Some(Instant::now());
                 }
-                // A submit on the main panel delivers a prompt only if the user
-                // actually composed a line. A bare Enter on an empty main input
-                // (no composition since the last submit) sends the agent nothing
-                // to act on, so it never opens a turn that could end — flipping
-                // it to `Working` would wedge it there forever. `main_compose_since`
-                // is caucus's model of "the main line holds un-submitted text".
-                // Sub-panels carry no compose model, so a submit there always
-                // delivers (unchanged behaviour).
-                let delivers_prompt = submit && (!is_main || self.main_compose_since.is_some());
-                let written = match self.panels.iter_mut().find(|p| p.id == panel) {
-                    Some(p) => p
-                        .write_input(&bytes)
-                        .inspect_err(
-                            |err| warn!(panel = %panel, error = %err, "panel write failed"),
-                        )
-                        .is_ok(),
-                    None => false,
-                };
-                // A submitted line (Enter) typed directly into a panel is a
-                // prompt delivered by the user — flip it to `Working`, the
-                // same as the MCP `send_keys` path. An empty main submit is not
-                // a prompt: the keystroke still reaches the agent above, but no
-                // turn is opened and the panel stays put — though it still
-                // submits a paste whose Enter is owed. A submit-hooked panel's
-                // own hook says what a key submitted.
-                let hooked = self.submit_hooked.contains(&panel);
-                if written && !hooked && delivers_prompt {
-                    self.note_prompt_delivered(panel);
-                } else if written && !hooked && submit {
-                    self.note_cr_written(panel, false);
-                }
+                // Written at once, through the lane, which keeps what the key
+                // does to the input line ([`super::lane`]).
+                self.feed(panel, Event::User { bytes });
             }
             InputAction::Caucus(cmd) => self.apply_command(cmd),
             InputAction::Ignore => {}
@@ -226,11 +197,10 @@ impl Multiplexer {
     /// Deliver a host-side bracketed paste to the focused panel's PTY as one
     /// paste burst. Without this the host terminal streams a paste key-by-key
     /// and every embedded newline (`\r`) is taken as a submit, so a multi-line
-    /// paste fires the panel's prompt at its first line. Routed through the
-    /// same `Multiplexer::deliver_text` / `plan_delivery` framing the MCP
-    /// `send_keys` tool uses, with `enter = false`: a paste only *inserts* the
-    /// text — the user presses Enter themselves when ready — so no submitting
-    /// `\r` is appended or deferred and no turn is opened.
+    /// paste fires the panel's prompt at its first line. Written at once
+    /// through the panel's lane, framed as the agent's input mode wants: a
+    /// paste only *inserts* the text — the user presses Enter themselves when
+    /// ready — so no `\r` is appended and no turn is opened.
     ///
     /// Ignored when a modal (scrollback pager / close-confirm) owns input or no
     /// panel is focused ([`crate::input::FocusRouter::paste_target`]).
@@ -246,9 +216,12 @@ impl Multiplexer {
         if Some(panel) == self.main_panel_id {
             self.main_compose_since = Some(Instant::now());
         }
-        if let Err(undelivered) = self.deliver_text(panel, text, false, None, Submission::Work) {
-            warn!(panel = %panel, error = %undelivered.error, "panel paste write failed");
-        }
+        self.feed(
+            panel,
+            Event::Paste {
+                text: text.to_owned(),
+            },
+        );
     }
 
     /// Apply a mouse event (`docs/design.md` §1). The wheel has no mapping of
@@ -329,7 +302,7 @@ impl Multiplexer {
                 Ok(_) => {
                     // A freshly-spawned agent has booted once it enables
                     // bracketed paste (`CSI ?2004h`): its input loop is live,
-                    // so a prompt `deliver_text` frames for it now submits.
+                    // so a prompt its lane pastes now submits.
                     // Its first output byte is no such sign — it can be the
                     // tty's echo of input written during boot, and a `\r`
                     // written before `?2004h` is lost.
@@ -1070,42 +1043,6 @@ impl Multiplexer {
         self.checked_branch_tips.insert(panel_id, tip);
     }
 
-    /// Mark a panel as having received a prompt, its submitting `\r` just
-    /// written: count it, open a capture turn and flip it to `Working`
-    /// (`docs/design.md` §4).
-    pub fn note_prompt_delivered(&mut self, panel_id: PanelId) {
-        self.note_cr_written(panel_id, true);
-        self.open_turn(panel_id, Submission::Work);
-    }
-
-    /// A `\r` that submits `panel_id`'s input line, `own_prompt` its
-    /// writer's line being a prompt, was just written: the only place a
-    /// prompt is counted. It also submits a paste whose Enter is owed, so that
-    /// Enter is settled and counted with it, once. Into a blocked prompt it is
-    /// an answer that resumes the open turn: one Stop still follows, so it
-    /// counts nothing and an owed Enter stays owed.
-    pub(super) fn note_cr_written(&mut self, panel_id: PanelId, own_prompt: bool) {
-        if self.submit_hooked.contains(&panel_id) {
-            return;
-        }
-        let answers_blocked_prompt = self
-            .panels
-            .iter()
-            .find(|p| p.id == panel_id && p.state() == PanelState::Working)
-            .map(|p| p.grid().generation())
-            .is_some_and(|generation| self.panel_blocked_cached(panel_id, generation).is_some());
-        if answers_blocked_prompt {
-            return;
-        }
-        let owed_prompt = self.settle_owed_enter(panel_id).is_some_and(|settled| {
-            self.sends.enter(panel_id, settled.send.as_slice());
-            settled.prompt
-        });
-        if own_prompt || owed_prompt {
-            self.note_prompt_outstanding(panel_id);
-        }
-    }
-
     /// Open the turn a prompt of `kind` starts on `panel_id`, its text
     /// written: every kind opens it; only [`Submission::Work`] arms the
     /// panel's watch. A prompt to the *main* panel consumes the input line,
@@ -1155,9 +1092,9 @@ impl Multiplexer {
 
     /// Forward half of `outstanding_prompts`: one more prompt is in flight on
     /// `panel_id`. Called only from the two paths that actually submit one —
-    /// a written `\r` ([`Multiplexer::note_cr_written`]) and
+    /// a written `\r` that submits a line ([`super::lane::Note::Submit`]) and
     /// [`Multiplexer::reopen_turn_after_hook_delivery`].
-    fn note_prompt_outstanding(&mut self, panel_id: PanelId) {
+    pub(super) fn note_prompt_outstanding(&mut self, panel_id: PanelId) {
         *self.outstanding_prompts.entry(panel_id).or_insert(0) += 1;
     }
 

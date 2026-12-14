@@ -19,31 +19,12 @@ impl Multiplexer {
     /// [`ControlResponse::Error`] so the main worker sees the message in-band.
     pub fn execute_control(&mut self, request: ControlRequest) -> ControlResponse {
         match request {
-            ControlRequest::SendKeys {
-                panel,
-                text,
-                enter,
-                condition: None,
-            } => match self.send_keys(panel, &text, enter) {
-                Ok(()) => ControlResponse::Ok,
-                Err(err) => ControlResponse::error(err),
-            },
-            // Its reply may wait for a held-back Enter; `drain_control` parks
-            // it.
-            ControlRequest::SendKeys {
-                condition: Some(_), ..
-            } => ControlResponse::error(
-                "a conditional send_keys is answered only through the control socket",
+            // Answered once written, so `drain_control` parks the reply.
+            ControlRequest::SendKeys { .. }
+            | ControlRequest::SendKey { .. }
+            | ControlRequest::Broadcast { .. } => ControlResponse::error(
+                "send_keys, send_key and broadcast are answered only through the control socket",
             ),
-            ControlRequest::SendKey { panel, key } => match self.send_key(panel, &key) {
-                Ok(()) => ControlResponse::Ok,
-                Err(err) => ControlResponse::error(err),
-            },
-            ControlRequest::Broadcast {
-                panels,
-                text,
-                enter,
-            } => self.broadcast(&panels, &text, enter),
             ControlRequest::CtrlC { panel } => match self.ctrl_c(panel) {
                 Ok(()) => ControlResponse::Ok,
                 Err(err) => ControlResponse::error(err),
@@ -166,9 +147,9 @@ impl Multiplexer {
     /// (`Multiplexer::begin_spawn_role_worktree`) and its reply is sent later
     /// from `Multiplexer::poll_pending_spawns`. `wait` on a busy panel is
     /// parked (`Multiplexer::begin_wait`) and answered from
-    /// `Multiplexer::poll_waits`. A conditional `send_keys` whose Enter is
-    /// held back is answered when `Multiplexer::poll_pending_submits` writes
-    /// or refuses it (`Multiplexer::begin_send_keys_if`). `register_round` is
+    /// `Multiplexer::poll_waits`. `send_keys`, `send_key` and `broadcast` are
+    /// answered when the panel's lane writes or refuses their input
+    /// (`Multiplexer::begin_send_keys`). `register_round` is
     /// non-blocking in a different way: it acks now and the round is delivered
     /// later by the caucus→main push in [`Multiplexer::poll_worker_watches`].
     pub fn drain_control(&mut self, server: &mut ControlServer) {
@@ -205,8 +186,14 @@ impl Multiplexer {
                     panel,
                     text,
                     enter,
-                    condition: Some(condition),
-                } => self.begin_send_keys_if(panel, &text, enter, condition, reply),
+                    condition,
+                } => self.begin_send_keys(panel, &text, enter, condition, reply),
+                ControlRequest::SendKey { panel, key } => self.begin_send_key(panel, &key, reply),
+                ControlRequest::Broadcast {
+                    panels,
+                    text,
+                    enter,
+                } => self.begin_broadcast(&panels, &text, enter, reply),
                 ControlRequest::A2a { caller, call } => {
                     self.begin_a2a(caller, call, reply, written)
                 }
@@ -220,30 +207,6 @@ impl Multiplexer {
                     let _ = reply.send(response);
                 }
             }
-        }
-    }
-
-    /// Type the same `text` into every panel in `panels` — a round's fan-out
-    /// (`docs/design.md` §4). Each panel is driven exactly as the MCP
-    /// `send_keys` tool would drive it: the text is written, a `\r` appended
-    /// when `enter`, and on `enter` [`Multiplexer::note_prompt_delivered`]
-    /// opens a capture turn and flips the panel to `Working`.
-    ///
-    /// A panel id that does not exist (or whose write fails) is reported, not
-    /// fatal — the remaining panels still receive the text. The reply is
-    /// always [`ControlResponse::Panels`]: the post-broadcast [`PanelSummary`]
-    /// of each targeted id that exists, the same shape `list_panels` /
-    /// `register_round` return. A bad id is visible by its absence from that
-    /// list, so the main worker can tell which panels a typo missed while the
-    /// good ones still ran.
-    fn broadcast(&mut self, panels: &[PanelId], text: &str, enter: bool) -> ControlResponse {
-        for &panel in panels {
-            // Per-panel failures (no such panel, write error) are non-fatal:
-            // the other panels in the round still get the text.
-            let _ = self.send_keys(panel, text, enter);
-        }
-        ControlResponse::Panels {
-            panels: self.panel_summaries(panels),
         }
     }
 
@@ -395,9 +358,9 @@ mod tests {
         }
     }
 
-    /// `execute_control(Broadcast{..})` fans the same text into every panel:
-    /// each real panel that exists is flipped to `Working` (with `enter`) and
-    /// appears in the `Panels` reply; a non-existent id is non-fatal and is
+    /// `broadcast` fans the same text into every panel: each real panel that
+    /// exists takes it (with `enter`) and appears in the `Panels` reply, given
+    /// once every send is answered; a non-existent id is non-fatal and is
     /// simply absent from the reply.
     ///
     /// Spawning a panel needs a real agent CLI; the test is skipped (not
@@ -414,15 +377,25 @@ mod tests {
         let b = mux.spawn_panel("reviewer", None, None, None).unwrap();
         let ghost = PanelId::new();
 
-        let resp = mux.execute_control(ControlRequest::Broadcast {
-            // The ghost is interleaved between the two real ids — it must not
-            // stop `b` from receiving the text.
-            panels: vec![a, ghost, b],
-            text: "the agenda".into(),
-            enter: true,
-        });
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        // The ghost is interleaved between the two real ids — it must not
+        // stop `b` from receiving the text.
+        mux.begin_broadcast(&[a, ghost, b], "the agenda", true, tx);
 
-        match resp {
+        // Each real panel took the text with `enter=true`: written and its
+        // turn opened (`Working`), or held whole for an agent still booting,
+        // whose turn opens when it is written. The ghost did nothing.
+        for id in [a, b] {
+            let state = mux.panels().iter().find(|p| p.id == id).unwrap().state();
+            let held = mux.lanes.get(&id).is_some_and(|lane| lane.queued() > 0);
+            assert!(
+                state == PanelState::Working || state == PanelState::Spawning && held,
+                "{state:?}"
+            );
+        }
+        // Answered once every send is: here, by their end.
+        mux.abort_pending_sends();
+        match rx.try_recv().unwrap() {
             ControlResponse::Panels { panels } => {
                 // Only the two real panels come back; the ghost is omitted.
                 assert_eq!(panels.len(), 2, "ghost id must be reported by absence");
@@ -431,18 +404,6 @@ mod tests {
                 assert!(!ids.contains(&ghost));
             }
             other => panic!("expected Panels, got {other:?}"),
-        }
-
-        // Each real panel took the text with `enter=true`: written and its
-        // turn opened (`Working`), or held whole for an agent still booting,
-        // whose turn opens when it is written. The ghost did nothing.
-        for id in [a, b] {
-            let state = mux.panels().iter().find(|p| p.id == id).unwrap().state();
-            assert!(
-                state == PanelState::Working
-                    || (state == PanelState::Spawning && mux.pending_input.contains_key(&id)),
-                "{state:?}"
-            );
         }
 
         mux.shutdown();
