@@ -490,6 +490,7 @@ fn spawn_fresh_roster(
 fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
     const NOT_RESTORED: &str = "could not be restored on resume";
     let bin = caucus_bin();
+    mux.undo_unconfirmed_rebinds(record);
     let mut panels = record.panels.clone();
     panels.sort_by_key(|p| p.order_index);
     let has_explicit_main = panels.iter().any(|p| p.is_main);

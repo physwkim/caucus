@@ -2038,9 +2038,11 @@ kill된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에 맡�
 닫는다(`close_orphaned_tasks`). 재바인딩(resume, `restart_panel`, sub-host 복원)은 언제나 Task 파일을
 먼저 쓰고 session record를 나중에 쓰므로, 그 사이에 caucus가 죽으면 Task는 새 id를, record는 옛 id를
 가리킨다. 그래서 재바인딩은 Task를 옮기기 전에 `(옛 id, 새 id)`를 `tasks/rebinds`에 적고, session record가
-쓰이면 그 기록을 지운다(`confirm_rebinds`). Task store를 열 때 남은 기록이 있으면 새 것부터 거꾸로 Task를
-옛 id로 되돌린다 — 그 사이 새 id로 만들어진 Task까지 — 그래서 Task는 record가 마지막으로 적은 id를
-가리키고, 이어지는 resume이 거기서 다시 옮긴다. 끊긴 resume을 다시 하면 Task를 되찾는다. 다만 `Exited` 패널은 그 id로 다시 돌지
+쓰이면 그 기록을 지운다(`confirm_rebinds`). resume은 패널을 되살리기 전에 남은 기록을 새 것부터 거꾸로
+보며, record가 새 id를 이미 적고 있지 않은 것만 Task를 옛 id로 되돌린다(`undo_unconfirmed_rebinds`) — 그
+사이 새 id로 만들어진 Task까지. record는 썼는데 기록을 지우기 전에 죽었으면 record가 새 id를 적고 있으므로
+건드리지 않는다. 그래서 Task는 record가 적은 id를 가리키고, 이어지는 resume이 거기서 다시 옮긴다. 기록은
+다음 record 쓰기 때 지운다. 끊긴 resume을 다시 하면 Task를 되찾는다. 다만 `Exited` 패널은 그 id로 다시 돌지
 않으므로(재시작은 Task가 옮겨 가는 새 패널이다) envelope을 보내지 않고 새 Task도 받지 않는다 —
 화면에 없는 패널과 같다(`takes_envelopes`). 새 Task도, 열린 Task에 이어지는 메시지도
 `invalid_request`("has exited", 화면에 없으면 "is not on screen")로 거부된다(`takes_work`) — 아무것도 닿지

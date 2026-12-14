@@ -601,8 +601,8 @@ pub struct TaskStore {
 
 /// The moves of tasks to new panel ids not yet in a session record. Tasks
 /// move before the record is written, so a crash in between leaves them on
-/// ids no record names; [`TaskStore::open`] moves them back from this file.
-/// Not `.json`, so it is not read as a task.
+/// ids no record names; [`TaskStore::undo_unconfirmed_rebinds`] moves them
+/// back from this file. Not `.json`, so it is not read as a task.
 const REBINDS_FILE: &str = "rebinds";
 
 impl TaskStore {
@@ -635,38 +635,35 @@ impl TaskStore {
             .max()
             .unwrap_or(0)
             + 1;
-        let mut store = Self {
+        let path = dir.join(REBINDS_FILE);
+        let rebinds = match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
+                warn!(path = %path.display(), %err, "unreadable task rebind journal; ignored");
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        };
+        Ok(Self {
             dir,
             tasks,
             next_created,
-            rebinds: Vec::new(),
-        };
-        store.undo_unconfirmed_rebinds();
-        Ok(store)
+            rebinds,
+        })
     }
 
-    /// Move back the tasks of every rebind a crash left unconfirmed, newest
-    /// first, so they name the ids the session record last saved; tasks
-    /// created on a new id meanwhile go back with them. The resume that
-    /// follows rebinds them again from those ids.
-    fn undo_unconfirmed_rebinds(&mut self) {
-        let path = self.dir.join(REBINDS_FILE);
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let moves: Vec<(PanelId, PanelId)> = match serde_json::from_str(&raw) {
-            Ok(moves) => moves,
-            Err(err) => {
-                warn!(path = %path.display(), %err, "unreadable task rebind journal; ignored");
-                Vec::new()
+    /// On resume, before any panel is back: move back the tasks of every
+    /// rebind left unconfirmed, newest first, unless `in_record` says the
+    /// session record already names its new id (the record was written, the
+    /// journal's removal was not). Tasks then name the ids the record holds,
+    /// those created on a new id meanwhile included, and the resume rebinds
+    /// them from there. The journal goes once the next record is written.
+    pub fn undo_unconfirmed_rebinds(&mut self, in_record: impl Fn(PanelId) -> bool) {
+        for (old, new) in self.rebinds.clone().into_iter().rev() {
+            if in_record(new) {
+                continue;
             }
-        };
-        for (old, new) in moves.into_iter().rev() {
             let moved = self.move_tasks(new, old);
             warn!(%new, %old, moved, "moved tasks back from an unconfirmed rebind");
-        }
-        if let Err(err) = std::fs::remove_file(&path) {
-            warn!(path = %path.display(), %err, "task rebind journal not removed");
         }
     }
 
@@ -1756,11 +1753,11 @@ mod tests {
         assert_eq!(f.store.owed_reminder(fresh), vec![tid], "its reminder too");
     }
 
-    /// Rebinds no session record confirmed are undone when the store is
-    /// opened again, a task made on the new id meanwhile included; confirmed
-    /// ones are kept.
+    /// A resume undoes the rebinds no session record confirmed, a task made
+    /// on the new id meanwhile included; it keeps one whose new id the record
+    /// already names, and one a record write confirmed.
     #[test]
-    fn unconfirmed_rebinds_are_undone_on_open() {
+    fn unconfirmed_rebinds_are_undone_against_the_record() {
         let mut f = fixture();
         let moved = f.create();
         let (worker, main) = (PanelId::new(), PanelId::new());
@@ -1772,17 +1769,23 @@ mod tests {
             .unwrap()
             .task_id
             .to_string();
-        let again = TaskStore::open(f._tmp.path()).unwrap();
+
+        let mut again = TaskStore::open(f._tmp.path()).unwrap();
+        again.undo_unconfirmed_rebinds(|id| id == main);
         for task in [&moved, &made] {
             let info = again.get(task).unwrap();
-            assert_eq!(info.tenant, f.worker, "{task}");
-            assert_eq!(info.delegator, Principal::Panel(f.main), "{task}");
+            assert_eq!(info.tenant, f.worker, "record names the old id: {task}");
+            assert_eq!(
+                info.delegator,
+                Principal::Panel(main),
+                "record names it: {task}"
+            );
         }
 
-        let mut again = again;
         again.rebind(f.worker, worker, true);
         again.confirm_rebinds();
-        let last = TaskStore::open(f._tmp.path()).unwrap();
+        let mut last = TaskStore::open(f._tmp.path()).unwrap();
+        last.undo_unconfirmed_rebinds(|_| false);
         assert_eq!(last.get(&moved).unwrap().tenant, worker, "confirmed: kept");
     }
 

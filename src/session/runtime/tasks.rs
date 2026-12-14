@@ -1022,6 +1022,17 @@ impl Multiplexer {
         }
     }
 
+    /// On resume, before any panel is back: undo the task rebinds a crash
+    /// left that `record` does not name (`TaskStore::undo_unconfirmed_rebinds`).
+    pub(crate) fn undo_unconfirmed_rebinds(
+        &mut self,
+        record: &crate::session::record::SessionRecord,
+    ) {
+        let named: HashSet<PanelId> = record.panels.iter().filter_map(|p| p.panel_id).collect();
+        self.tasks
+            .undo_unconfirmed_rebinds(|id| named.contains(&id));
+    }
+
     /// Close the tasks of every panel an open task names that is neither on
     /// screen nor `pending` (a sub-host panel its host may still bring
     /// back): after a resume nothing can bring it back, as when a crash fell
