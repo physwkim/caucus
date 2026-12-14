@@ -2053,7 +2053,7 @@ custom binding이고 URI는 `urn:caucus:a2a:control-socket:v1`이다(§5.8). TCP
 
 | 메서드 | params → response | 동작 |
 |---|---|---|
-| `SendMessage` | `SendMessageRequest` → `SendMessageResponse` (`{"task":…}`) | `message.taskId`가 없으면 새 Task(`tenant` 필수), 있으면 이어지는 메시지. `returnImmediately`가 false(기본)면 Task가 정착할 때까지 reply를 붙잡는다. `historyLength` 적용 |
+| `SendMessage` | `SendMessageRequest` → `SendMessageResponse` (`{"task":…}`) | `message.taskId`가 없으면 새 Task(`tenant` 필수, 호출 패널 자신이면 `unsupported_operation`), 있으면 이어지는 메시지. `returnImmediately`가 false(기본)면 Task가 정착할 때까지 reply를 붙잡는다. `historyLength` 적용 |
 | `SendStreamingMessage` | 같은 요청 → 첫 줄 `StreamResponse{task}` | 이후 `SubscribeToTask`와 같은 스트림 |
 | `GetTask` | `GetTaskRequest` → `Task` | `tenant`를 주면 맡은 패널과 같아야 한다 |
 | `ListTasks` | `ListTasksRequest` → `ListTasksResponse` | `tenant` = 맡은 패널 필터, `contextId`·`status`·`statusTimestampAfter` 필터. 상태 시각 내림차순, `pageSize` 1–100(기본 50), 커서 `pageToken`(마지막 페이지면 `nextPageToken: ""`), `includeArtifacts` 기본 false(그때 `artifacts` 필드 없음) |
@@ -2088,7 +2088,7 @@ Task의 맡은 패널이 아니면 `permission_denied`. 패널의 도구 통로�
 | TaskNotFoundError | `task_not_found` |
 | TaskNotCancelableError | `task_not_cancelable` |
 | PushNotificationNotSupportedError | `push_notification_not_supported` |
-| UnsupportedOperationError (끝난 Task에 메시지·구독, 확장 카드) | `unsupported_operation` |
+| UnsupportedOperationError (끝난 Task에 메시지·구독, 확장 카드, 자기 패널에 위임) | `unsupported_operation` |
 | ContentTypeNotSupportedError (`raw` part) | `content_type_not_supported` |
 | VersionNotSupportedError | `version_not_supported` |
 | 권한 오류 (맡은 패널이 아닌 보고, 맡긴 쪽·사용자가 아닌 취소·답장) | `permission_denied` |
@@ -2097,6 +2097,14 @@ Task의 맡은 패널이 아니면 `permission_denied`. 패널의 도구 통로�
 
 InvalidAgentResponseError·ExtendedAgentCardNotConfiguredError·ExtensionSupportRequiredError는 caucus가
 내지 않는다.
+
+**자기 패널에 위임.** 새 Task의 `tenant`가 호출 패널(`caller`, main의 `delegate`면 main) 자신이면
+UnsupportedOperationError(`unsupported_operation`)다 — 요청은 모양이 맞고 `tenant`도 살아 있는 패널이지만,
+caucus가 지원하지 않는 "요청의 한 측면"(A2A §3.3.2)이다. 맡긴 쪽과 맡은 쪽이 같으면 보고가 자기에게
+돌아오고 리마인더가 자기 위임을 재촉하므로, 그 일은 그 턴에 하거나 다른 패널에 맡긴다. 판정은 Task를
+만드는 단 한 곳 `TaskStore::create`(`TaskError::SelfDelegation`)이고 거부는 아무것도 쓰지 않는다 —
+blocking·streaming `SendMessage`와 `delegate`가 같은 답을 받는다. 사용자(`caller` 없음)는 패널이 아니므로
+해당하지 않는다.
 
 ### 13.5 Agent Card
 

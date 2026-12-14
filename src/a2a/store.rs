@@ -470,6 +470,12 @@ pub enum TaskError {
     Terminal { id: TaskId, state: TaskState },
     #[error("{0}")]
     PermissionDenied(String),
+    /// A panel named itself as a new task's assignee: caucus does not
+    /// support it (A2A `UnsupportedOperationError`).
+    #[error(
+        "panel {0} cannot hand a task to itself; do the work in this turn, or delegate to another panel"
+    )]
+    SelfDelegation(PanelId),
     #[error("{0}")]
     InvalidParams(String),
     #[error("{0}")]
@@ -642,9 +648,7 @@ impl TaskStore {
             ));
         }
         if delegator == Principal::Panel(tenant) {
-            return Err(TaskError::InvalidParams(
-                "a panel cannot delegate a task to itself".into(),
-            ));
+            return Err(TaskError::SelfDelegation(tenant));
         }
         let id = TaskId::new();
         let context_id = message
@@ -1518,7 +1522,7 @@ mod tests {
         assert!(matches!(
             f.store
                 .create(f.worker, Principal::Panel(f.worker), msg("x"), Utc::now()),
-            Err(TaskError::InvalidParams(_))
+            Err(TaskError::SelfDelegation(_))
         ));
         let id = f.create();
         let mut other = msg("x");
@@ -1748,6 +1752,23 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    /// A panel cannot be its own task's assignee, and the refusal writes
+    /// nothing.
+    #[test]
+    fn a_panel_cannot_delegate_to_itself() {
+        let mut f = fixture();
+        let err = f
+            .store
+            .create(f.worker, Principal::Panel(f.worker), msg("me"), Utc::now())
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskError::SelfDelegation(p) if p == f.worker),
+            "{err}"
+        );
+        assert_eq!(f.store.all().count(), 0);
+        assert_eq!(std::fs::read_dir(&f.store.dir).unwrap().count(), 0);
     }
 
     /// A settled status is owed to the delegator until marked reported; a

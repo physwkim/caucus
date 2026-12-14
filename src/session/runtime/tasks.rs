@@ -193,6 +193,7 @@ impl From<TaskError> for Refusal {
             TaskError::NotCancelable { .. } => ErrorCode::TaskNotCancelable,
             TaskError::Terminal { .. } => ErrorCode::UnsupportedOperation,
             TaskError::PermissionDenied(_) => ErrorCode::PermissionDenied,
+            TaskError::SelfDelegation(_) => ErrorCode::UnsupportedOperation,
             TaskError::InvalidParams(_) => ErrorCode::InvalidRequest,
             TaskError::ContentTypeNotSupported(_) => ErrorCode::ContentTypeNotSupported,
             TaskError::Io(_) => ErrorCode::Failed,
@@ -1206,6 +1207,46 @@ mod tests {
                 ControlResponse::Fault { code, .. } => code,
                 other => panic!("expected a fault, got {other:?}"),
             }
+        }
+
+        /// A `SendMessage` that names the caller's own panel as the new
+        /// task's assignee is `unsupported_operation`, blocking, streaming or
+        /// through main's `delegate`, and creates nothing.
+        #[tokio::test]
+        async fn delegating_to_your_own_panel_is_unsupported() {
+            let mut p = panels();
+            let worker = p.worker;
+            let blocking = send(Some(worker), message("me", None), false);
+            assert_eq!(
+                code(p.now(Some(worker), blocking)),
+                ErrorCode::UnsupportedOperation
+            );
+            let A2aCall::SendMessage { request, .. } =
+                send(Some(worker), message("me", None), true)
+            else {
+                unreachable!()
+            };
+            let streaming = A2aCall::SendMessage {
+                request,
+                stream: true,
+            };
+            assert_eq!(
+                code(p.now(Some(worker), streaming)),
+                ErrorCode::UnsupportedOperation
+            );
+            p.mux.main_panel_id = Some(p.main);
+            let main = p.main.to_string();
+            let delegate = crate::mcp::protocol::ControlRequest::from_call(
+                "delegate",
+                &serde_json::json!({"panel": main, "text": "me"}),
+            )
+            .unwrap();
+            assert_eq!(
+                code(p.mux.execute_control(delegate)),
+                ErrorCode::UnsupportedOperation
+            );
+            assert_eq!(p.mux.tasks.all().count(), 0, "nothing created");
+            p.mux.shutdown();
         }
 
         /// `returnImmediately` answers with the submitted task at once.
