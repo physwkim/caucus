@@ -2208,7 +2208,9 @@ caucus task update <id> --state working|input-required|auth-required|completed|f
 이 명령은 `caucus signal note`와 같은 통로로 간다: `CAUCUS_SOCK`의 signal 소켓에 한 줄
 `{"session_id","panel_id","ts","report":<task_update params>}`(`signal::TaskReportSignal`)을 쓴다. 서브호스트
 패널의 `CAUCUS_SOCK`은 그 호스트 daemon의 소켓이고, daemon은 다른 신호처럼 번호를 붙여 main에 넘긴다 —
-호스트가 어디든 보고 경로는 하나다. 신호처럼 그 패널이 도는 호스트를 거쳐 온 줄만 받는다. 명령은 줄을
+호스트가 어디든 보고 경로는 하나다. 신호처럼 그 패널이 도는 호스트를 거쳐 온 줄만 받는다. 이 신호와
+명령이 없는 이전 caucus의 daemon은 보고를 조용히 버리므로, 링크 프로토콜 버전을 4로 올렸다
+(`host::proto::PROTO_VERSION`) — 버전이 다른 호스트는 링크 때 거부되고 그 호스트의 caucus를 올려야 한다. 명령은 줄을
 쓴 뒤 서버가 연결을 닫을 때까지(최대 2초) 기다린다. 서버는 줄을 큐에 넣은 뒤에야 닫으므로, 턴 안에서
 쓴 보고는 그 턴의 Stop 신호보다 먼저 같은 큐에 있고 리마인더 판정이 그것을 본다. 판정 결과는 기다리지
 않으므로 caucus는 거부된 보고를 그 패널에 `[task <id> from caucus] your report was refused: <이유>`
