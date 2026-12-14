@@ -30,10 +30,10 @@ use crate::pty::PtyCommand;
 use crate::session::id::{PanelId, SessionId};
 
 /// Bumped on any incompatible frame change; a daemon refuses a client
-/// speaking another version instead of misreading its frames. 4: a daemon
-/// forwards task-report signals, which a daemon of 3 drops as malformed,
-/// and its host's `caucus` has `caucus task update`.
-pub const PROTO_VERSION: u32 = 4;
+/// speaking another version instead of misreading its frames. 5: a signal
+/// names what started its claude as `no_claude` or `{claude: pid}`, where a
+/// build of 4 may send a bare pid, which fails the whole signal.
+pub const PROTO_VERSION: u32 = 5;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's
