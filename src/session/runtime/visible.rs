@@ -1,7 +1,8 @@
 //! Make text from agents and users safe to type into a panel
 //! (`docs/design.md` §13.7): every control character but newline and tab,
-//! DEL, the C1 controls, and the invisible and bidi format characters are
-//! written as `\u{..}`, so the reader sees what was sent and none of it acts;
+//! DEL, the C1 controls, every format character (Unicode Cf: the invisible
+//! and bidi ones) and the line and paragraph separators are written as
+//! `\u{..}`, so the reader sees what was sent and none of it acts;
 //! and an envelope opener (`[task` in any case, after any whitespace) is
 //! written `\[task`, so only caucus starts a `[task …]` line, whatever path
 //! the text takes to the panel.
@@ -13,8 +14,29 @@ fn coded(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
         '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' => true,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => true,
-        '\u{feff}' => true,
+        // General categories Cf, Zl and Zp as of Unicode 15.0: one rule, not
+        // a list of the ones known to be abused.
+        '\u{ad}'
+        | '\u{600}'..='\u{605}'
+        | '\u{61c}'
+        | '\u{6dd}'
+        | '\u{70f}'
+        | '\u{890}'..='\u{891}'
+        | '\u{8e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}' => true,
         _ => false,
     }
 }
@@ -54,7 +76,8 @@ mod tests {
     use super::*;
 
     /// One case per class: kept, C0, DEL, C1, zero-width, bidi embedding,
-    /// bidi isolate, BOM.
+    /// bidi isolate, BOM, and the rest of Cf, Zl and Zp: Arabic letter mark,
+    /// word joiner, soft hyphen, line separator, tag characters.
     #[test]
     fn codes_controls_and_format_characters_only() {
         assert!(matches!(visible("plain\ttext\nnext"), Cow::Borrowed(_)));
@@ -65,6 +88,11 @@ mod tests {
         assert_eq!(visible("abc\u{202e}fed"), "abc\\u{202e}fed");
         assert_eq!(visible("\u{2066}i\u{2069}"), "\\u{2066}i\\u{2069}");
         assert_eq!(visible("\u{feff}bom"), "\\u{feff}bom");
+        assert_eq!(visible("a\u{61c}b"), "a\\u{61c}b");
+        assert_eq!(visible("a\u{2060}b"), "a\\u{2060}b");
+        assert_eq!(visible("a\u{ad}b"), "a\\u{ad}b");
+        assert_eq!(visible("a\u{2028}b\u{2029}"), "a\\u{2028}b\\u{2029}");
+        assert_eq!(visible("\u{e0041}\u{e007f}"), "\\u{e0041}\\u{e007f}");
         assert_eq!(visible("é 한글 ✓"), "é 한글 ✓");
     }
 
