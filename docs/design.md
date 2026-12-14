@@ -1100,7 +1100,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   `pid`는 hook env의 `CLAUDE_PID`, `started_by`는 그 claude가 태어날 때 받은 env
   (Linux `/proc/<pid>/environ`, macOS `sysctl(KERN_PROCARGS2)`)가 말하는 것이다 —
   다른 claude의 `CLAUDE_PID`가 있으면 `claude: <pid>`, 없으면(자기 pid뿐이어도)
-  `no_claude`, env를 읽지 못하면 비어 있다. hook이 도는 동안 claude는 살아 있으므로
+  `no_claude`, env를 읽지 못했거나 env가 비었으면 비어 있다 — 빈 env는 증거가
+  아니다. hook이 도는 동안 claude는 살아 있으므로
   post 시점에 읽는다. codex notify는 `claude`를 싣지 않는다.
 - 패널의 agent는 `CLAUDE_PID` 없이 태어난다 — PTY spawn이 지운다
   (`OUTER_AGENT_VARS`, 로컬과 sub-host daemon 모두 `LocalPty::spawn`). caucus를
@@ -1112,7 +1113,7 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
     manifest·lane event 스트림·round 어디에도 닿지 않는다.
   - `Panel`: `started_by`가 `no_claude`. 패널의 신호다.
   - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
-    읽지 못했다. main과 똑같이 다룬다 — 턴 신호는 패널의 것으로 세고,
+    읽지 못했거나 비어 있었다. main과 똑같이 다룬다 — 턴 신호는 패널의 것으로 세고,
     `SessionStart`는 대화를 옮기지 않는다(main의 `handle_lifecycle` 그대로).
 - **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
   자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
