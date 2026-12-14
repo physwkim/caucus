@@ -1579,11 +1579,13 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
 - `id`는 필수 문자열이고 reply에 그대로 돌아온다. 콜로 읽히지 않는 줄이면 `id`를
   최대한 건져서, 못 건지면 `null`로 답한다.
 - `result.type`: `ok` / `panel`(`text`) / `spawned`(`panel`) / `panels`(`panels`) /
-  `subscribed`(`session_id`, `seq`, `panels`).
+  `subscribed`(`session_id`, `seq`, `panels`) / `a2a`(`response`).
+- A2A 메서드(`SendMessage` …)와 `task_update`는 같은 줄에 `caller`·`serviceParams`를 더 싣는다 — §13.4.
 - `error.code`: `invalid_request`(JSON 아님·한도 초과·`id` 없음·모르는 method·잘못된
   params — 아무것도 실행 안 됨), `failed`(실행했고 실패), `unavailable`(멀티플렉서
   종료 중이라 답 없음), `events_lost`(아래 구독이 링보다 뒤처짐),
-  `condition_failed`(조건부 `send_keys`가 거부됨 — `state`·`role`을 함께 싣는다).
+  `condition_failed`(조건부 `send_keys`가 거부됨 — `state`·`role`을 함께 싣는다). A2A 오류 코드
+  (`task_not_found` …)는 §13.4.
 
 **조건부 `send_keys`.** `if_state`(상태 이름 배열, 비면 안 됨)·`if_role`(문자열) 중
 하나라도 주면 그 패널이 `list_panels`의 `state`·`role`로 조건을 만족할 때만 쓴다.
@@ -1876,6 +1878,24 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   보이게 해, poll 안에서 일어나는 백로그 급여(`note_prompt_delivered` 재진입)가 같은 패널에
   두 번째 watch를 무장하지 못하게 한다. 사라진(gone) 패널은 `retire_gone_round_panels`가 조용히
   watch를 버려 영원히 남지 않게 한다.
+
+### Invariant I-11: Task 상태는 caucus 하나가 쓴다
+- **Owner**: `a2a::store::TaskStore` — `Multiplexer`가 하나만 갖는다(§13).
+- **MUST**: Task 생성·상태 전이·메시지 추가·Artifact 추가·패널 id 이전은 `TaskStore` 메서드로만
+  한다. 메서드는 디스크에 먼저 쓰고, 성공한 뒤에만 메모리를 바꾸며, 바뀐 것을 A2A
+  `StreamResponse` 목록으로 돌려준다. 그 목록을 이벤트 피드에 내고 전달·task watch를 무장하는
+  것은 `Multiplexer::apply_task_delta` 하나다.
+- **MUST NOT**: 끝난 Task(COMPLETED·FAILED·CANCELED·REJECTED)를 바꾸지 않는다. 맡은 패널이 아닌
+  주체의 상태 보고, 맡긴 쪽·사용자가 아닌 주체의 취소·이어지는 메시지를 받지 않는다. 패널의
+  화면이나 마지막 메시지를 Task 결과로 쓰지 않는다.
+- **Enforcement**: 저장소 항목은 `Open`/`Closed` 두 타입이고 상태를 바꾸는 메서드는 `Open`에만
+  있다. 끝난 상태로 가는 전이는 `Open`을 소비해 `Closed`를 만든다 — `Closed`에는 바꾸는 메서드가
+  없다. 맡은 패널의 보고 타입(`Report`)에는 SUBMITTED·CANCELED가 없다: SUBMITTED는 생성자만,
+  CANCELED는 `cancel`만 만든다. 필드는 `a2a::store` 밖에서 private이고 밖으로는 A2A `Task` 복사본만
+  나간다.
+- **Tests**: 합법 전이 전부와 불법 전이(끝난 Task에 보고·메시지·취소, 다른 패널의 보고, 맡은
+  패널의 취소) 거부; 디스크 쓰기 실패 시 상태 불변; 다시 읽은 저장소에서 같은 전이가 같은 답.
+
 ### 스코프 안에 들어 있는 것 (v0 + v1)
 - caucus 멀티플렉서 TUI — 풀스크린, 패널별 PTY(`portable-pty`), `vte` 기반 grid, `ratatui` 렌더
 - 패널 동적 spawn / kill + 레이아웃 reflow
@@ -1903,3 +1923,220 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
 - **범용 멀티플렉서(tmux / zellij)의 대체가 아님.** 일반 터미널 멀티플렉싱이 필요하면 그쪽을 그대로 씀.
 - **dmux의 대체가 아님.** dmux의 "사람이 멀티 agent 병렬 운영" 모델이 필요하면 dmux 그대로 씀.
 
+
+---
+
+## 13. A2A — 패널 사이의 일 맡기기 (Agent2Agent v1.0)
+
+패널끼리 일을 맡기고 진행 상태와 결과를 돌려받는 정본 경로는 A2A Task다(A2A v1.0.1 사양,
+`specification/a2a.proto`). caucus가 Task 저장·상태 전이·전달의 단일 owner다(I-11). 패널의 화면이나
+마지막 메시지는 Task 결과가 아니다 — 결과는 맡은 패널이 보고한 Artifact다. 키 입력(`send_keys`)은
+깨우기 알림과 사람의 관찰·개입에 남는다.
+
+### 13.1 데이터 모델 (caucus가 쓰는 A2A)
+
+JSON은 ProtoJSON이다: camelCase 필드, enum은 proto 이름 문자열(`TASK_STATE_WORKING`), 타임스탬프는
+UTC ISO 8601 밀리초(`2026-12-14T09:00:00.000Z`).
+
+- **Task** `{id, contextId, status, artifacts?, history?}`. `id`·`contextId`는 caucus가 만든 UUID v4다
+  (OS 난수 122비트 — 추측할 수 없다). 새 Task의 메시지에 `contextId`가 있으면 그대로 쓴다. `taskId`와
+  그 Task의 것이 아닌 `contextId`를 함께 주면 거부한다(§3.4.3). `metadata`는 쓰지 않는다.
+- **TaskStatus** `{state, message?, timestamp}`. `message`는 맡은 패널이 보고한 한 줄(질문, 실패
+  이유, 진행 상황)이고 `role: ROLE_AGENT`다.
+- **TaskState**. 열린 상태: `SUBMITTED`·`WORKING`·`INPUT_REQUIRED`·`AUTH_REQUIRED`. 끝난 상태:
+  `COMPLETED`·`FAILED`·`CANCELED`·`REJECTED`. `UNSPECIFIED`는 쓰지 않는다.
+- **Message** `{messageId, role, parts, taskId?, contextId?, referenceTaskIds?}`. 맡긴 쪽 메시지는
+  `ROLE_USER`만 받는다. `history`에는 맡긴 쪽 메시지와 맡은 패널의 상태 메시지가 순서대로 남는다.
+- **Part**. 메시지는 `text`, `data`(JSON 값), `url`을 받는다. 패널은 터미널이라 `raw` 바이트는 넣을
+  수 없다(`content_type_not_supported`). Artifact의 Part는 `text`이고, 파일에서 왔으면 `filename`과
+  `mediaType`이 붙는다.
+- **Artifact** `{artifactId, name?, parts}`. `artifactId`는 caucus가 만든다.
+
+### 13.2 상태 전이와 호출자
+
+```
+SUBMITTED ──► WORKING ⇄ INPUT_REQUIRED / AUTH_REQUIRED          (맡은 패널이 보고)
+열린 상태 ──► COMPLETED / FAILED / REJECTED                     (맡은 패널이 보고)
+INPUT_REQUIRED ──► WORKING                                      (맡긴 쪽·사용자의 답장)
+열린 상태 ──► CANCELED                                          (맡긴 쪽·사용자)
+열린 상태 ──► FAILED                                            (caucus: 맡은 패널이 kill됨)
+```
+
+| 주체 | 연산 | 결과 |
+|---|---|---|
+| 누구든 | 새 Task (`SendMessage`, `taskId` 없음) | SUBMITTED. 호출자가 맡긴 쪽(delegator)이 된다. 자기 자신에게는 못 맡긴다 |
+| 맡은 패널 | `task_update` | 열린 상태에서 WORKING·INPUT_REQUIRED·AUTH_REQUIRED·COMPLETED·FAILED·REJECTED로. 같은 열린 상태를 다시 보고하면 진행 메시지다 |
+| 맡긴 쪽·사용자 | 이어지는 메시지 (`SendMessage`, `taskId`) | INPUT_REQUIRED는 WORKING으로. 다른 열린 상태는 그대로 두고 메시지만 전달 |
+| 맡긴 쪽·사용자 | `CancelTask` | CANCELED |
+| caucus | 맡은 패널을 kill | FAILED, 상태 메시지 "assignee panel was killed" |
+
+끝난 상태는 최종이고, 불법 전이는 API 모양이 막는다(I-11의 `Open`/`Closed`, `Report`).
+
+**호출자.** 제어 소켓에서 호출자는 주장이다 — 신호 소켓의 `CAUCUS_PANEL_ID`와 같은 신뢰 수준이고,
+경계는 소켓에 닿을 수 있느냐다. 콜 줄의 `caller`(패널 id)가 있으면 그 패널, 없으면 사용자다.
+
+**정착(settle).** 중단 상태(INPUT_REQUIRED·AUTH_REQUIRED)와 끝난 상태를 정착이라 한다 — 맡긴 쪽이
+무언가 하거나 알아야 하는 상태로, blocking `SendMessage`가 돌아오는 상태(§3.2.2)와 같다.
+
+### 13.3 저장
+
+Task마다 `<session_root>/tasks/<task id>.json` 하나: A2A Task에 caucus 필드(`tenant` = 맡은 패널,
+`delegator` = 패널 id 또는 `user`, 전달·리마인더 표시)를 더한 것이다. 바꿀 때마다 임시 파일 +
+rename으로 먼저 쓰고 성공한 뒤에만 메모리를 바꾼다 — 쓰기가 실패하면 그 호출은 `failed`로 답하고
+상태는 그대로다. `caucus resume`은 이 디렉터리를 읽어 Task를 되살린다.
+
+패널 id는 resume과 `restart_panel`에서 바뀐다. session record의 패널 항목에 이전 패널 id를 남기고,
+resume은 패널을 다시 띄운 뒤 Task의 `tenant`·`delegator`를 새 id로 옮긴다. `restart_panel`도 같다.
+kill된 패널에 맡겨진 열린 Task는 FAILED가 된다 — 맡긴 쪽이 영원히 기다리지 않게. 패널이 `Exited`가
+된 것만으로는 바꾸지 않는다: `restart_panel`이 되살릴 수 있다.
+
+### 13.4 바인딩: 제어 소켓 위의 A2A
+
+custom binding이고 URI는 `urn:caucus:a2a:control-socket:v1`이다(§5.8). TCP는 열지 않는다. §9 JSON-RPC
+바인딩(HTTP + SSE)이 아니라, 그 메서드 이름과 데이터 모델을 제어 소켓의 줄 단위 JSON(§10.3)에 올린
+것이다: 연결당 콜 하나, reply 한 줄, 스트림 메서드는 reply 뒤에 이벤트 줄. 디코딩은 다른 제어 콜과 같은
+`ControlRequest::from_call` 한 곳이다.
+
+```
+→ {"id":"g1","method":"SendMessage","caller":"<panel id>","serviceParams":{"A2A-Version":"1.0"},
+   "params":{"tenant":"<맡을 panel id>",
+             "message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"text":"…"}]},
+             "configuration":{"returnImmediately":true}}}
+← {"id":"g1","result":{"type":"a2a","response":{"task":{"id":"…","contextId":"…",
+     "status":{"state":"TASK_STATE_SUBMITTED","timestamp":"…"}}}}}
+← {"id":"g1","error":{"code":"task_not_found","message":"…"}}
+```
+
+- `caller` — 호출 주체 패널 id, 없으면 사용자. A2A 메서드와 `task_update`만 읽는다.
+- `serviceParams` — §3.2.6 서비스 파라미터, 키는 대소문자를 가리지 않는다. A2A 메서드에는
+  `A2A-Version`이 필수이고 `1.0`만 받는다. 비어 있으면 0.3으로 읽어야 하므로(§3.6.2)
+  `version_not_supported`다.
+- `params` — 그 메서드의 A2A 요청 메시지 그대로. `tenant`는 대상 패널 id다.
+- `result` — `{"type":"a2a","response":<그 메서드의 A2A 응답 메시지>}`.
+
+| 메서드 | params → response | 동작 |
+|---|---|---|
+| `SendMessage` | `SendMessageRequest` → `SendMessageResponse` (`{"task":…}`) | `message.taskId`가 없으면 새 Task(`tenant` 필수), 있으면 이어지는 메시지. `returnImmediately`가 false(기본)면 Task가 정착할 때까지 reply를 붙잡는다. `historyLength` 적용 |
+| `SendStreamingMessage` | 같은 요청 → 첫 줄 `StreamResponse{task}` | 이후 `SubscribeToTask`와 같은 스트림 |
+| `GetTask` | `GetTaskRequest` → `Task` | `tenant`를 주면 맡은 패널과 같아야 한다 |
+| `ListTasks` | `ListTasksRequest` → `ListTasksResponse` | `tenant` = 맡은 패널 필터, `contextId`·`status`·`statusTimestampAfter` 필터. 상태 시각 내림차순, `pageSize` 1–100(기본 50), 커서 `pageToken`(마지막 페이지면 `nextPageToken: ""`), `includeArtifacts` 기본 false(그때 `artifacts` 필드 없음) |
+| `CancelTask` | `CancelTaskRequest` → `Task` | 맡긴 쪽·사용자만. 끝난 Task면 `task_not_cancelable` |
+| `SubscribeToTask` | `SubscribeToTaskRequest` → 첫 줄 `StreamResponse{task}` | 이후 `{"id":…,"event":<StreamResponse>}` 줄(`statusUpdate`·`artifactUpdate`). 끝난 상태의 `statusUpdate` 뒤에 연결을 닫는다. 끝난 Task면 `unsupported_operation` |
+| `GetAgentCard` | `{"tenant":…}` → `AgentCard` | 이 바인딩의 발견 방법(well-known URI 대신, §8.2). A2A 코어 메서드가 아니다 |
+| `GetExtendedAgentCard` | | `unsupported_operation` (`extendedAgentCard: false`) |
+| push 설정 4종 | | `push_notification_not_supported` |
+
+스트림은 패널 이벤트와 같은 링(`EVENT_RING`)을 쓰고, 뒤처지면 `events_lost` 한 줄 뒤 닫힌다.
+
+**맡은 패널의 보고 — `task_update` (A2A 밖).** A2A에는 서버 안의 에이전트가 자기 Task 상태를 쓰는
+연산이 없다. caucus에서는 이것이 맡은 패널의 몫이다:
+
+```
+→ {"id":"u1","method":"task_update","caller":"<맡은 panel id>",
+   "params":{"task":"<id>","state":"TASK_STATE_COMPLETED","text":"한 줄 상태",
+             "artifacts":[{"name":"report.md",
+               "parts":[{"text":"…","filename":"report.md","mediaType":"text/markdown"}]}]}}
+← {"id":"u1","result":{"type":"a2a","response":<Task>}}
+```
+
+`state`는 WORKING·INPUT_REQUIRED·AUTH_REQUIRED·COMPLETED·FAILED·REJECTED 중 하나다. `caller`가 그
+Task의 맡은 패널이 아니면 `permission_denied`. `caucus task update`(13.7)가 쓰고, 패널의 도구 통로인
+게이트는 그 패널 id로 보낸다.
+
+**오류 매핑** (§5.4):
+
+| A2A 오류 | `error.code` |
+|---|---|
+| TaskNotFoundError | `task_not_found` |
+| TaskNotCancelableError | `task_not_cancelable` |
+| PushNotificationNotSupportedError | `push_notification_not_supported` |
+| UnsupportedOperationError (끝난 Task에 메시지·구독, 확장 카드) | `unsupported_operation` |
+| ContentTypeNotSupportedError (`raw` part) | `content_type_not_supported` |
+| VersionNotSupportedError | `version_not_supported` |
+| 권한 오류 (맡은 패널이 아닌 보고, 맡긴 쪽·사용자가 아닌 취소·답장) | `permission_denied` |
+| JSON-RPC -32600 / -32601 / -32602 (모르는 메서드, 잘못된 params, 없는 `tenant` 패널) | `invalid_request` |
+| JSON-RPC -32603 (Task 파일 쓰기 실패) | `failed` |
+
+InvalidAgentResponseError·ExtendedAgentCardNotConfiguredError·ExtensionSupportRequiredError는 caucus가
+내지 않는다.
+
+### 13.5 Agent Card
+
+패널마다 하나이고 `GetAgentCard {tenant}`로 읽는다:
+
+```json
+{"name":"worker-1","description":"worker: <role description>","version":"<caucus 버전>",
+ "supportedInterfaces":[{"url":"unix:///tmp/caucus-…-ctl.sock",
+   "protocolBinding":"urn:caucus:a2a:control-socket:v1","tenant":"<panel id>","protocolVersion":"1.0"}],
+ "capabilities":{"streaming":true,"pushNotifications":false,"extendedAgentCard":false},
+ "defaultInputModes":["text/plain","application/json"],"defaultOutputModes":["text/plain"],
+ "skills":[{"id":"worker","name":"worker","description":"<role description>","tags":["worker"]}]}
+```
+
+`skills`는 roles.toml에서 그 역할의 `skills`(`[[roles.<r>.skills]]` — `id`·`name`·`description`·
+`tags`·`examples`)이고, 없으면 역할 이름 하나짜리 기본 skill이다. 실행 중에 등록하는 API는 없다 —
+skills는 역할 정의와 함께 roles.toml에 둔다.
+
+### 13.6 이벤트 (`subscribe_events`)
+
+Task가 바뀌면 그 순간 `subscribe_events` 피드에 한 줄이 나간다. 패널 행과 같은 `seq` 수열이지만, 행처럼
+최신값으로 합치지 않고 변화마다 하나다:
+
+```
+← {"id":"s1","event":{"type":"task","seq":12,"tenant":"<맡은 panel>","by":"<panel id>|user|caucus",
+    "update":{"task":{…}}}}                                              새 Task (history 포함)
+← {…"update":{"message":{…}}}                                            이어지는 메시지
+← {…"update":{"statusUpdate":{"taskId":"…","contextId":"…","status":{…}}}}
+← {…"update":{"artifactUpdate":{"taskId":"…","contextId":"…","artifact":{…},"lastChunk":true}}}
+```
+
+`update`는 A2A `StreamResponse`이고 `by`는 그 변화를 일으킨 주체다(`caucus`는 kill 처리). 디스크에
+쓰인 변화만 나간다. 구독 전 변화는 재생하지 않는다: 다시 붙는 구독자는 먼저 구독하고 그다음
+`ListTasks{statusTimestampAfter}`로 놓친 Task를 읽는다.
+
+리마인더(13.7)는 상태 전이가 아니므로 맡은 패널의 lane event `task_reminded {task}`로 남는다
+(`subscribe_lane_events`).
+
+### 13.7 전달과 깨우기
+
+**envelope.** 새 Task, 이어지는 메시지, 취소는 맡은 패널에 `[task <id> from <보낸 쪽 role | user>]
+<text>`로 들어간다. text는 Part를 이어 붙인 것이다(`data`는 JSON, `url`은 `<url>`). 본문 안의
+`[task `는 `\[task `로 바꾼다 — envelope 모양을 caucus 하나가 정하므로 escape도 caucus가 하고, 보내는
+쪽은 escape하지 않는다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
+거부되고 다음 tick에 다시 시도한다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다.
+
+envelope은 패널 watch(§4)를 무장하지 않는다. 그 일의 결과는 Task로 돌아오므로, 같은 턴의 화면
+텍스트까지 main에 배달하면 같은 일이 두 번, 다른 모양으로 보고된다. 턴·`Working`·미결 프롬프트
+회계(I-9)는 다른 프롬프트와 같다.
+
+**계약.** sub-agent 시스템 프롬프트에 task contract(`role::prompt::SUBAGENT_TASK_CONTRACT`)가 question
+contract와 같은 자리에 붙는다: `[task …]` 메시지를 받으면 아래 명령으로 보고하고, 마지막 메시지는
+결과가 아니다.
+
+```
+caucus task update <id> --state working|input-required|auth-required|completed|failed|rejected
+    [--text <한 줄>] [--artifact <텍스트>]... [--artifact-file <경로>]...
+```
+
+호출 패널은 `CAUCUS_PANEL_ID`, 소켓은 `CAUCUS_SESSION_ID`의 제어 소켓이다(`caucus ctl`과 같은 해석).
+`--artifact-file`은 파일 내용을 UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
+제어 소켓은 caucus가 도는 머신에만 있으므로 서브호스트 패널은 이 명령을 쓸 수 없다.
+
+**리마인더.** 패널의 턴이 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
+Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 끝낸 것이다 — 리마인더 envelope 하나를
+보내고 `task_reminded`를 기록한다. Task마다 지시(새 Task 또는 이어지는 메시지) 하나에 한 번뿐이다.
+caucus는 결과를 지어내지 않는다.
+
+**맡긴 쪽에게.** main이 맡긴 Task는 패널 watch와 같은 세 경로 — idle push, `collect_workers` pull,
+hook-reply(§7.6) — 로 정착할 때마다 정확히 한 번 배달된다. 배달이 곧 task watch 제거다(I-10과 같은
+구조). task watch는 Task가 생길 때, 그리고 정착했다가 열린 비정착 상태로 돌아올 때(답장으로
+WORKING, AUTH_REQUIRED에서 WORKING 보고) 무장된다. 배달 보고는 Task 상태, 상태 메시지, Artifact(각
+1 KiB teaser, 전체는 `task_get`)이고 패널 화면이 아니다. 다른 패널이 맡긴 Task의 정착은 그 패널에
+envelope(`[task <id> from <맡은 패널 role>] <상태>: …`)으로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다.
+
+**main의 MCP 도구.** `delegate(panel, text)`, `task_reply(task, text)`, `task_cancel(task)`,
+`task_get(task)`, `task_list(state?, panel?)`. 앞의 셋은 호출자가 main이고 `returnImmediately: true`인
+A2A 연산과 같은 경로를 탄다.
+
+`register_round`는 이 트리에 없다 — `d81b888`이 라운드 도구를 패널 단위 watch로 바꿨다. 그 자리는 위
+task watch가 맡는다: 등록 없이 맡기는 순간 무장된다. 기존 패널 watch는 그대로다.
