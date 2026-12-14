@@ -671,10 +671,14 @@ id(§7.11) — 프롬프트 텍스트를 담은 `user` 기록과 턴에 흡수�
 attachment의 marker 줄에서. 하나도 없거나 읽지 못했으면 필드가 없다.
 
 `fired_ns`: hook이 발화한 때, 그 머신의 monotonic clock(`signal::mono_ns`) 나노초 —
-`caucus signal post`가 무엇을 읽기 전에 찍는다. 같은 머신의 값끼리만 비교된다.
-서브호스트의 신호는 daemon이 보낼 때의 나이(`DaemonFrame::Signal.age_ns`, 링크 프로토콜
-8)를 함께 보내고, main의 링크가 받는 순간 자기 clock으로 옮겨 이 필드를 덮어쓴다. 오차는
-링크 지연이다. 구버전 poster의 줄에는 없다. lifecycle·unbound 신호도 같은 필드를 싣는다.
+`caucus signal post`가 무엇을 읽기 전에 찍는다. 그 머신에서만 비교하고, 시각을 다른
+머신으로 옮기지 않는다. 패널이 도는 머신의 PTY writer는 `\r`을 실은 쓰기마다 그 쓰기가
+끝난 입력 offset(spawn부터 센 바이트)과 쓴 시각을 같은 clock으로 찍어 두고
+(`pty::EnterLog`), 신호가 오면 그 머신이 `fired_ns` 전에 쓴 마지막 Enter의 offset을
+답한다(`entered`). 로컬 패널은 main이 `ingest_signal`에서, 서브호스트 패널은 그 daemon이
+신호를 받을 때 정해 `DaemonFrame::Signal.entered`(링크 프로토콜 9)로 보낸다. main은
+offset만 비교한다. 패널을 모르는 unbound 신호는 서브호스트에서 `entered`가 없다. 구버전
+poster의 줄에는 `fired_ns`가 없다. lifecycle·unbound 신호도 같은 필드를 싣는다.
 
 `transcript_path`는 hook payload의 동명 필드에서 `TurnSignal::now`가 승격한
 값 — agent의 대화 전체가 담긴 JSONL 경로다. main worker는 `list_panels`로
@@ -1017,11 +1021,11 @@ fallback 경로에서만 나는 지연이라 수용한다.
    - `HOOK_CLOSED_LOCAL_COMMANDS`(`/compact`·`/clear`) — 턴을 열지 않는다.
      패널은 두 모드 가운데 하나이고 spawn 뒤 바뀌지 않는다. **Hook 모드**(caucus가
      띄운 claude, §7.11)에서는 그것을 제출한 `\r`부터 lane이 커맨드를 돈다고 표시한다
-     (`Lane::command`, 시작 시각). 끝은 넷 가운데 먼저 오는 것이다: 그 `\r` 뒤에
-     발화한 그 claude의 아무 hook(자기 lifecycle hook, 제출, Stop — `Event::Hook`의
-     `fired`가 시작 시각보다 늦은 것), 쓰인 Esc나 Ctrl-C, `COMMAND_LIMIT`(10분).
-     `\r` 전에 발화해 늦게 온 hook(앞 턴의 Stop)이나 발화 시각을 모르는 hook은
-     끝내지 않는다. 실패하거나 취소된 `/compact`처럼 자기 hook이 끝내 오지 않아도
+     (`Lane::command`, 시작 시각과 그 `\r`이 끝난 입력 offset). 끝은 넷 가운데 먼저
+     오는 것이다: 그 `\r` 뒤에 발화한 그 claude의 아무 hook(자기 lifecycle hook, 제출,
+     Stop — 패널이 도는 머신이 그 `\r`을 쓴 뒤 발화했다고 답한 것, `Event::Hook`의
+     `entered`가 그 offset 이상), 쓰인 Esc나 Ctrl-C, `COMMAND_LIMIT`(10분). `\r` 전에
+     발화해 늦게 온 hook(앞 턴의 Stop)이나 그 머신이 답하지 못한 hook은 끝내지 않는다. 실패하거나 취소된 `/compact`처럼 자기 hook이 끝내 오지 않아도
      표시는 남지 않는다. **Screen 모드**(codex와 그 밖의 CLI)
      에서는 커맨드를 추적하지 않고, 어떤 hook도 턴을 닫지 않는다. 묘비는 어디에도 없다.
    - `HOOKLESS_LOCAL_COMMANDS`(`/model`·`/status`·`/cost`·`/help`·`/config`

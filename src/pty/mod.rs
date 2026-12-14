@@ -29,11 +29,12 @@
 //! never resumes reading eventually makes `write` report `WriterFull` instead
 //! of growing memory without limit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -143,6 +144,40 @@ pub enum PtyError {
     WriterFull,
 }
 
+/// When the writes that hold a `\r` reached a PTY, on this machine's
+/// monotonic clock ([`crate::signal::mono_ns`]): the machine a panel runs on
+/// tells by them whether a hook fired after an Enter, comparing times only
+/// of its own.
+#[derive(Debug, Default)]
+pub(crate) struct EnterLog {
+    /// The latest such writes, oldest first: the input offset past each and
+    /// when it was written.
+    recent: VecDeque<(u64, u64)>,
+    /// The newest one `recent` let go.
+    dropped: Option<(u64, u64)>,
+}
+
+impl EnterLog {
+    const KEPT: usize = 64;
+
+    fn record(&mut self, end: u64, at: u64) {
+        if self.recent.len() == Self::KEPT {
+            self.dropped = self.recent.pop_front();
+        }
+        self.recent.push_back((end, at));
+    }
+
+    /// The input offset past the last Enter written before `fired`: `0`
+    /// when none was, `None` when that is older than the log keeps.
+    pub(crate) fn before(&self, fired: u64) -> Option<u64> {
+        let last = self.recent.iter().rev().chain(&self.dropped);
+        match last.into_iter().find(|&&(_, at)| at < fired) {
+            Some(&(end, _)) => Some(end),
+            None => self.dropped.is_none().then_some(0),
+        }
+    }
+}
+
 /// One pseudo-terminal owning a child agent process (`docs/design.md` §9.1,
 /// Invariant I-5).
 pub struct LocalPty {
@@ -164,8 +199,13 @@ pub struct LocalPty {
     /// so a child that stops draining its stdin cannot grow this queue without
     /// limit; `write` `try_send`s and reports [`PtyError::WriterFull`] rather
     /// than blocking the event loop when it is full. `None` after `kill` (the
-    /// drop ends the writer thread).
-    writer_tx: Option<SyncSender<Vec<u8>>>,
+    /// drop ends the writer thread). Each chunk goes with the input offset
+    /// past it.
+    writer_tx: Option<SyncSender<(Vec<u8>, u64)>>,
+    /// The input offset past the last byte queued, counted from the spawn.
+    input_end: u64,
+    /// The Enters the writer thread wrote, as it wrote them.
+    enters: Arc<Mutex<EnterLog>>,
     /// Receiving end of the reader thread's channel; `read` drains it.
     /// `None` after `kill` drops it: dropping the receiver makes a reader thread
     /// parked in `send` on a full channel observe `Err` and exit, so the join in
@@ -269,13 +309,21 @@ impl LocalPty {
         // Ends when the Sender is dropped (`kill`) or a write fails (child gone
         // / PTY closed) — at which point a write blocked on a non-reading child
         // unwinds via the broken-pipe error and the thread exits.
-        let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(Self::WRITER_CHANNEL_BOUND);
+        let (writer_tx, writer_rx) =
+            mpsc::sync_channel::<(Vec<u8>, u64)>(Self::WRITER_CHANNEL_BOUND);
+        let enters = Arc::new(Mutex::new(EnterLog::default()));
+        let log = Arc::clone(&enters);
         let writer_thread = std::thread::Builder::new()
             .name("caucus-pty-writer".to_string())
             .spawn(move || {
-                while let Ok(chunk) = writer_rx.recv() {
+                while let Ok((chunk, end)) = writer_rx.recv() {
                     if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
                         break;
+                    }
+                    if chunk.contains(&b'\r')
+                        && let Ok(mut log) = log.lock()
+                    {
+                        log.record(end, crate::signal::mono_ns());
                     }
                 }
             })
@@ -286,6 +334,8 @@ impl LocalPty {
             master: Some(pair.master),
             child,
             writer_tx: Some(writer_tx),
+            input_end: 0,
+            enters,
             rx: Some(rx),
             reader: Some(reader),
             writer: Some(writer_thread),
@@ -329,16 +379,36 @@ impl LocalPty {
     /// [`PtyError::WriterFull`] when the bounded queue is full because the child
     /// has stopped draining its stdin (transient — the caller may retry).
     pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), PtyError> {
+        self.write_at(self.input_end, bytes)
+    }
+
+    /// [`LocalPty::write`] of `bytes` that start at input offset `start`, as
+    /// a sub-host daemon counts its main's input.
+    pub(crate) fn write_at(&mut self, start: u64, bytes: &[u8]) -> Result<(), PtyError> {
+        let end = start + bytes.len() as u64;
         match &self.writer_tx {
             // `try_send` keeps this non-blocking: a wedged child fills the queue
             // but never stalls the event loop. `Full` is transient back-pressure;
             // `Disconnected` means the writer thread is gone (panel dead).
-            Some(tx) => tx.try_send(bytes.to_vec()).map_err(|e| match e {
+            Some(tx) => tx.try_send((bytes.to_vec(), end)).map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => PtyError::WriterFull,
                 mpsc::TrySendError::Disconnected(_) => PtyError::WriterClosed,
-            }),
-            None => Err(PtyError::WriterClosed),
+            })?,
+            None => return Err(PtyError::WriterClosed),
         }
+        self.input_end = end;
+        Ok(())
+    }
+
+    /// The input offset past the last byte queued.
+    pub(crate) fn input_end(&self) -> u64 {
+        self.input_end
+    }
+
+    /// The input offset past the last Enter this machine wrote before a hook
+    /// fired at `fired_ns` on its clock ([`EnterLog::before`]).
+    pub(crate) fn entered_before(&self, fired_ns: u64) -> Option<u64> {
+        self.enters.lock().ok()?.before(fired_ns)
     }
 
     /// Whether the child agent process is still running.
@@ -537,6 +607,24 @@ impl Pty {
         }
     }
 
+    /// The input offset past the last byte written, counted from the spawn
+    /// as the machine the panel runs on counts it.
+    pub(crate) fn input_end(&self) -> u64 {
+        match self {
+            Pty::Local(local) => local.input_end(),
+            Pty::Remote(remote) => remote.input_end(),
+        }
+    }
+
+    /// [`LocalPty::entered_before`] of a panel on this machine. A sub-host's
+    /// is told by its host with the signal, never worked out here.
+    pub(crate) fn entered_before(&self, fired_ns: u64) -> Option<u64> {
+        match self {
+            Pty::Local(local) => local.entered_before(fired_ns),
+            Pty::Remote(_) => None,
+        }
+    }
+
     pub(crate) fn is_alive(&mut self) -> bool {
         match self {
             Pty::Local(local) => local.is_alive(),
@@ -570,6 +658,25 @@ impl Pty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The log answers with the offset past the last Enter written strictly
+    /// before the fire time: none yet is offset 0, and a time older than
+    /// the Enters it still keeps is not known.
+    #[test]
+    fn an_enter_log_answers_by_the_last_enter_before_the_fire() {
+        let mut log = EnterLog::default();
+        assert_eq!(log.before(5), Some(0));
+        log.record(10, 100);
+        log.record(20, 200);
+        assert_eq!(log.before(100), Some(0));
+        assert_eq!(log.before(150), Some(10));
+        assert_eq!(log.before(201), Some(20));
+        for n in 0..EnterLog::KEPT as u64 - 1 {
+            log.record(30 + n, 300 + n);
+        }
+        assert_eq!(log.before(150), Some(10), "the one let go still answers");
+        assert_eq!(log.before(50), None, "older than the log keeps");
+    }
     use std::time::{Duration, Instant};
 
     #[test]

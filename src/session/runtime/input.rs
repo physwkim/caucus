@@ -419,7 +419,7 @@ impl Multiplexer {
 
         let hooked = self.hook_mode(signal.panel_id);
         if hooked {
-            self.hook_came(signal.panel_id, &[], signal.fired_ns);
+            self.hook_came(signal.panel_id, &[], signal.entered);
         }
 
         // A Stop fired while the session still has backgrounded work in flight
@@ -635,7 +635,7 @@ impl Multiplexer {
     /// `compact` a compaction also emits — already handled above) is an agent
     /// (re)launch, not a local-command completion — ignored.
     pub fn handle_lifecycle(&mut self, sig: LifecycleSignal) {
-        self.hook_came(sig.panel_id, &[], sig.fired_ns);
+        self.hook_came(sig.panel_id, &[], sig.entered);
         match sig.kind {
             LifecycleKind::PostCompact {
                 trigger: CompactTrigger::Manual,
@@ -671,7 +671,7 @@ impl Multiplexer {
         panel_id: PanelId,
         prompt_id: Option<String>,
         sends: &[SendId],
-        fired_ns: Option<u64>,
+        entered: Option<u64>,
     ) {
         let Some(working) = self
             .panels
@@ -684,7 +684,7 @@ impl Multiplexer {
         if !self.hook_mode(panel_id) {
             return;
         }
-        self.hook_came(panel_id, sends, fired_ns);
+        self.hook_came(panel_id, sends, entered);
         let sent = self.sends.enter(panel_id, sends);
         let prior = self.hooked_turns.remove(&panel_id);
         let interrupted = working
@@ -1423,12 +1423,8 @@ mod tests {
 
     fn lifecycle(mux: &mut Multiplexer, id: PanelId, kind: LifecycleKind) {
         let session = mux.session.id;
-        mux.handle_lifecycle(LifecycleSignal::now(
-            session,
-            id,
-            kind,
-            serde_json::Value::Null,
-        ));
+        let signal = LifecycleSignal::now(session, id, kind, serde_json::Value::Null);
+        mux.ingest_signal(crate::signal::SignalEvent::Lifecycle(signal), None, None);
     }
 
     /// One case per boundary of the background-work predicate — the field is
@@ -1610,6 +1606,7 @@ mod tests {
         McpToolSurface::send_keys(&mut mux, id, "/compact", true).unwrap();
         mux.enters_due();
         mux.poll_pending_submits();
+        mux.enters_written(id);
         assert!(mux.command_of(id).is_some());
         assert_eq!(
             panel_state(&mux, id),
@@ -1767,6 +1764,18 @@ mod tests {
         /// it runs.
         pub(crate) fn command_of(&self, panel: PanelId) -> Option<Instant> {
             self.lanes.get(&panel).and_then(lane::Lane::command)
+        }
+
+        /// Wait until this machine has written `panel`'s input through the
+        /// Enter queued last, which a hook firing later is judged after.
+        pub(crate) fn enters_written(&self, panel: PanelId) {
+            let pty = &self.panels.iter().find(|p| p.id == panel).unwrap().pty;
+            let end = pty.input_end();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pty.entered_before(crate::signal::mono_ns()) != Some(end) {
+                assert!(Instant::now() < deadline, "the Enter was never written");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
 
         /// Backdate `panel`'s running prompt-effect clock past its window.

@@ -147,7 +147,7 @@ impl Multiplexer {
         }
         if let LifecycleKind::PromptSubmit { prompt_id, sends } = sig.kind {
             if owner == SignalOwner::Panel {
-                self.handle_prompt_submit(sig.panel_id, prompt_id, &sends, sig.fired_ns);
+                self.handle_prompt_submit(sig.panel_id, prompt_id, &sends, sig.entered);
             } else {
                 debug!(
                     panel = %sig.panel_id,
@@ -201,6 +201,10 @@ impl Multiplexer {
             claude: None,
             sends_taken: sig.sends_taken,
             fired_ns: sig.fired_ns,
+            entered: match source {
+                None => self.entered_here(panel_id, sig.fired_ns),
+                Some(_) => sig.entered,
+            },
             raw_hook_payload: sig.raw_hook_payload,
         };
         self.handle_signal_with_reply(bound, if wants_reply { reply } else { None });

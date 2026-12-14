@@ -108,11 +108,17 @@ pub struct TurnSignal {
     /// not be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends_taken: Vec<SendId>,
-    /// When the hook fired, on this machine's monotonic clock ([`mono_ns`]):
-    /// stamped by `caucus signal post` before it reads anything, and rebased
-    /// onto main's clock for a sub-host's signal. `None` from an older poster.
+    /// When the hook fired, on the monotonic clock of the machine it ran on
+    /// ([`mono_ns`]): stamped by `caucus signal post` before it reads
+    /// anything, and compared only there. `None` from an older poster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fired_ns: Option<u64>,
+    /// The panel's input offset past the last Enter written before the hook
+    /// fired, as the machine the panel runs on told it from `fired_ns`
+    /// (`Pty::entered_before`). Set by caucus as the signal comes in; `None`
+    /// when that machine could not tell.
+    #[serde(skip)]
+    pub entered: Option<u64>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -140,6 +146,7 @@ impl TurnSignal {
             claude: None,
             sends_taken: Vec::new(),
             fired_ns: Some(mono_ns()),
+            entered: None,
             raw_hook_payload,
         }
     }
@@ -310,6 +317,9 @@ pub struct LifecycleSignal {
     /// When the hook fired ([`TurnSignal::fired_ns`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fired_ns: Option<u64>,
+    /// [`TurnSignal::entered`].
+    #[serde(skip)]
+    pub entered: Option<u64>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -329,6 +339,7 @@ impl LifecycleSignal {
             kind,
             claude: None,
             fired_ns: Some(mono_ns()),
+            entered: None,
             raw_hook_payload,
         }
     }
@@ -373,12 +384,12 @@ impl SignalEvent {
         }
     }
 
-    /// Restamp its fire time onto another machine's clock.
-    pub fn set_fired_ns(&mut self, fired_ns: Option<u64>) {
+    /// Its panel's answer to its hook ([`TurnSignal::entered`]).
+    pub fn set_entered(&mut self, entered: Option<u64>) {
         match self {
-            Self::Turn(s) => s.fired_ns = fired_ns,
-            Self::Unbound(s) => s.fired_ns = fired_ns,
-            Self::Lifecycle(s) => s.fired_ns = fired_ns,
+            Self::Turn(s) => s.entered = entered,
+            Self::Unbound(s) => s.entered = entered,
+            Self::Lifecycle(s) => s.entered = entered,
             Self::Note(_) | Self::TaskReport(_) => {}
         }
     }
@@ -442,6 +453,10 @@ pub struct UnboundSignal {
     /// When the hook fired ([`TurnSignal::fired_ns`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fired_ns: Option<u64>,
+    /// [`TurnSignal::entered`]. A sub-host cannot tell it: the panel is not
+    /// known there.
+    #[serde(skip)]
+    pub entered: Option<u64>,
     /// The raw Claude hook payload, retained verbatim — and re-used by
     /// `record_turn_completed` to heal the manifest's conversation id.
     pub raw_hook_payload: serde_json::Value,
@@ -471,6 +486,7 @@ impl UnboundSignal {
             last_message,
             sends_taken: Vec::new(),
             fired_ns: Some(mono_ns()),
+            entered: None,
             raw_hook_payload,
         }
     }

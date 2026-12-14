@@ -63,7 +63,9 @@
 //! (`/compact`, `/clear`) caucus submits runs from the `\r` that submits it
 //! until the first of: a hook of its claude that fired after that `\r`
 //! ([`Event::Hook`]: its own, a submit, a Stop), a written Esc or Ctrl-C, or
-//! [`COMMAND_LIMIT`]. A hook whose fire time is unknown ends none. A hookless
+//! [`COMMAND_LIMIT`]. Whether a hook fired after that `\r` is told by the
+//! machine the panel runs on, as an input offset; a hook it could not tell
+//! of ends none. A hookless
 //! command runs while its picker or dialog is on screen.
 //!
 //! **Submits.** A `\r` that submits a line the user typed or recalled opens
@@ -167,6 +169,9 @@ pub(crate) enum Presence {
 #[derive(Debug, Clone)]
 pub(crate) struct View {
     pub(crate) panel: PanelId,
+    /// The input offset past the last byte written to the panel, counted
+    /// from its spawn as the machine it runs on counts it.
+    pub(crate) written: u64,
     pub(crate) presence: Presence,
     /// The panel is `spawning`.
     pub(crate) starting: bool,
@@ -265,11 +270,12 @@ pub(crate) enum Event {
         text: String,
     },
     /// A hook of the panel's claude came: a submit naming the marked sends
-    /// it took (`submitted`), a Stop, or a lifecycle hook. Its claude is
-    /// past a local command caucus submitted before the hook `fired`.
+    /// it took (`submitted`), a Stop, or a lifecycle hook. It fired once the
+    /// input up to `entered` was written, as the machine the panel runs on
+    /// told it; its claude is past a local command whose `\r` that covers.
     Hook {
         submitted: Vec<SendId>,
-        fired: Option<Instant>,
+        entered: Option<u64>,
     },
     Tick,
     /// A write to the panel failed.
@@ -378,9 +384,17 @@ pub(crate) struct Lane {
     line: Line,
     /// Accepted inputs not yet written, in the order they came.
     queue: VecDeque<Queued>,
-    /// When the hook-closed local command caucus submitted to a claude
-    /// started, while it runs.
-    command: Option<Instant>,
+    /// The hook-closed local command caucus submitted to a claude, while it
+    /// runs.
+    command: Option<Command>,
+}
+
+/// A local command caucus submitted: when its `\r` was written, and the
+/// input offset past it.
+#[derive(Debug, Clone, Copy)]
+struct Command {
+    since: Instant,
+    end: u64,
 }
 
 /// What the input line holds besides an owed paste.
@@ -480,11 +494,18 @@ fn key_effect(bytes: &[u8]) -> KeyEffect {
 
 #[derive(Default)]
 struct Out {
+    /// The input offset past the writes so far.
+    end: u64,
     writes: Vec<Write>,
     answers: Vec<(InputId, Answer)>,
 }
 
 impl Out {
+    /// The input offset past a write of `len` bytes made next.
+    fn end_of(&self, len: usize) -> u64 {
+        self.end + len as u64
+    }
+
     fn write(
         &mut self,
         bytes: Vec<u8>,
@@ -492,6 +513,7 @@ impl Out {
         notes: Vec<Note>,
         done: Vec<(InputId, Answer)>,
     ) {
+        self.end += bytes.len() as u64;
         self.writes.push(Write {
             bytes,
             input,
@@ -512,7 +534,10 @@ pub(crate) fn step(
     now: Instant,
     view: &View,
 ) -> (Lane, Vec<Write>, Vec<(InputId, Answer)>) {
-    let mut out = Out::default();
+    let mut out = Out {
+        end: view.written,
+        ..Out::default()
+    };
     let lost = match &event {
         Event::Broken { error } => Some(format!("send_keys: panel {}: {error}", view.panel)),
         Event::Shutdown => Some("caucus multiplexer is shutting down".to_owned()),
@@ -525,7 +550,7 @@ pub(crate) fn step(
         lane.lose_all(&reason, &mut out);
         return (lane, out.writes, out.answers);
     }
-    lane.command.take_if(|since| now >= *since + COMMAND_LIMIT);
+    lane.command.take_if(|c| now >= c.since + COMMAND_LIMIT);
     match event {
         Event::Send(send) => {
             if send.now_only && !lane.clear_ahead() {
@@ -563,7 +588,7 @@ pub(crate) fn step(
         }
         Event::User { bytes } => lane.write_key(None, bytes, now, view, &mut out),
         Event::Paste { text } => lane.user_paste(&text, now, view, &mut out),
-        Event::Hook { submitted, fired } => lane.hook(&submitted, fired, &mut out),
+        Event::Hook { submitted, entered } => lane.hook(&submitted, entered, &mut out),
         Event::Tick | Event::Broken { .. } | Event::Shutdown => {}
     }
     lane.advance(now, view, &mut out);
@@ -714,7 +739,8 @@ impl Lane {
         if text.is_empty() {
             if enter {
                 let mut done = Vec::new();
-                let notes = self.submit_line(kind, now, view, &mut done);
+                let end = out.end_of(1);
+                let notes = self.submit_line(kind, now, end, view, &mut done);
                 done.push((id, Answer::Submitted));
                 out.write(b"\r".to_vec(), Some(id), notes, done);
             } else {
@@ -773,7 +799,8 @@ impl Lane {
             }
             let mut bytes = line.into_bytes();
             bytes.push(b'\r');
-            let submit = self.submit(local, None, marker, now, view);
+            let end = out.end_of(bytes.len());
+            let submit = self.submit(local, None, marker, now, end, view);
             out.write(
                 bytes,
                 Some(id),
@@ -787,7 +814,8 @@ impl Lane {
         if !owed.on_chooser {
             self.line = Line::Empty;
         }
-        let submit = self.submit(owed.local, None, owed.send, now, view);
+        let end = out.end_of(1);
+        let submit = self.submit(owed.local, None, owed.send, now, end, view);
         out.write(
             b"\r".to_vec(),
             Some(owed.id),
@@ -815,6 +843,7 @@ impl Lane {
         &mut self,
         kind: Submission,
         now: Instant,
+        end: u64,
         view: &View,
         done: &mut Vec<(InputId, Answer)>,
     ) -> Vec<Note> {
@@ -827,27 +856,28 @@ impl Lane {
         let line = std::mem::take(&mut self.line);
         if let Some(owed) = self.owed.take_if(|owed| !owed.on_chooser) {
             done.push((owed.id, Answer::Submitted));
-            return vec![self.submit(owed.local, None, owed.send, now, view)];
+            return vec![self.submit(owed.local, None, owed.send, now, end, view)];
         }
         match line {
             Line::Empty => Vec::new(),
-            Line::User => vec![self.submit(false, Some(kind), None, now, view)],
+            Line::User => vec![self.submit(false, Some(kind), None, now, end, view)],
         }
     }
 
     /// The note of a `\r` that submits the line, taking the marked text
-    /// `send`; it runs the local command the line is when `local`, which a
-    /// claude's hooks end.
+    /// `send`, its write ending at input offset `end`; it runs the local
+    /// command the line is when `local`, which a claude's hooks end.
     fn submit(
         &mut self,
         local: bool,
         opens: Option<Submission>,
         send: Option<SendId>,
         now: Instant,
+        end: u64,
         view: &View,
     ) -> Note {
         if local && view.claude {
-            self.command = Some(now);
+            self.command = Some(Command { since: now, end });
         }
         Note::Submit {
             opens,
@@ -867,7 +897,10 @@ impl Lane {
         let mut done = Vec::new();
         let notes = match key_effect(&bytes) {
             KeyEffect::Interrupt => self.interrupt(view, &mut done),
-            KeyEffect::Submit => self.submit_line(Submission::Work, now, view, &mut done),
+            KeyEffect::Submit => {
+                let end = out.end_of(bytes.len());
+                self.submit_line(Submission::Work, now, end, view, &mut done)
+            }
             KeyEffect::Escape => {
                 self.command = None;
                 self.user_takes_line(view, &mut done)
@@ -946,11 +979,11 @@ impl Lane {
     /// A hook of the panel's claude came: the local command caucus submitted
     /// is over, and a submit naming the marker of the paste whose Enter is
     /// owed took that paste, by another key.
-    fn hook(&mut self, submitted: &[SendId], fired: Option<Instant>, out: &mut Out) {
+    fn hook(&mut self, submitted: &[SendId], entered: Option<u64>, out: &mut Out) {
         // A Stop of the turn before a command, late, fired before its `\r`.
         if self
             .command
-            .is_some_and(|since| fired.is_some_and(|fired| fired > since))
+            .is_some_and(|c| entered.is_some_and(|entered| entered >= c.end))
         {
             self.command = None;
         }
@@ -968,7 +1001,7 @@ impl Lane {
 impl Lane {
     /// When the local command caucus submitted started, while it runs.
     pub(crate) fn command(&self) -> Option<Instant> {
-        self.command
+        self.command.map(|c| c.since)
     }
 
     /// Make an owed Enter due `by` ago.
@@ -1056,6 +1089,7 @@ mod tests {
         fn view() -> View {
             View {
                 panel: PanelId::new(),
+                written: 0,
                 presence: Presence::Live,
                 starting: false,
                 bracketed: true,
@@ -1418,7 +1452,7 @@ mod tests {
             let (t0, v) = (Instant::now(), view());
             let hook = Event::Hook {
                 submitted: Vec::new(),
-                fired: Some(t0 + Duration::from_millis(1)),
+                entered: Some(1),
             };
             let esc = Event::User { bytes: vec![0x1b] };
             let ctrl_c = Event::Key {
@@ -1450,24 +1484,29 @@ mod tests {
             assert_eq!(lane.command(), None);
         }
 
-        /// A hook ends a running command only if it fired after the
-        /// command's `\r`: one fired before it (a late Stop of the turn
-        /// before) or at an unknown time leaves it running.
+        /// A hook ends a running command only if the machine the panel
+        /// runs on had written the command's `\r` when it fired: one fired
+        /// before it (a late Stop of the turn before) or at a point it could
+        /// not tell leaves it running.
         #[test]
         fn a_hook_fired_before_a_commands_enter_leaves_it_running() {
-            let (t0, v) = (Instant::now(), view());
-            let hook = |fired| Event::Hook {
-                submitted: Vec::new(),
-                fired,
+            let t0 = Instant::now();
+            let v = View {
+                written: 100,
+                ..view()
             };
-            let before = t0.checked_sub(Duration::from_millis(1));
-            for fired in [before, None, Some(t0)] {
-                let (lane, _, _) = go(running(t0, &v), hook(fired), t0, &v);
-                assert_eq!(lane.command(), Some(t0), "{fired:?}");
+            let hook = |entered| Event::Hook {
+                submitted: Vec::new(),
+                entered,
+            };
+            for entered in [Some(0), Some(100), None] {
+                let (lane, _, _) = go(running(t0, &v), hook(entered), t0, &v);
+                assert_eq!(lane.command(), Some(t0), "{entered:?}");
             }
-            let after = Some(t0 + Duration::from_millis(1));
-            let (lane, _, _) = go(running(t0, &v), hook(after), t0, &v);
-            assert_eq!(lane.command(), None);
+            for entered in [Some(101), Some(150)] {
+                let (lane, _, _) = go(running(t0, &v), hook(entered), t0, &v);
+                assert_eq!(lane.command(), None, "{entered:?}");
+            }
         }
 
         /// A claude's `/compact` runs from its own `\r`, before any hook of

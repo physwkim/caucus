@@ -490,12 +490,12 @@ impl SignalLog {
             if !client.has_room() {
                 return false;
             }
-            let (line, fired_ns) = &self.lines[(self.sent - self.base) as usize];
+            let (line, entered) = &self.lines[(self.sent - self.base) as usize];
             client.send_now(&DaemonFrame::Signal {
                 panel,
                 seq: self.sent,
                 line: line.clone(),
-                age_ns: fired_ns.map(|fired| crate::signal::mono_ns().saturating_sub(fired)),
+                entered: *entered,
             });
             self.sent += 1;
         }
@@ -637,7 +637,7 @@ impl DPanel {
         let skip = self.input_next.saturating_sub(offset) as usize;
         self.input_next = end;
         if let Some(pty) = self.pty.as_mut()
-            && let Err(err) = pty.write(&data[skip..])
+            && let Err(err) = pty.write_at(offset + skip as u64, &data[skip..])
         {
             warn!(panel = %id, error = %err, "input to a sub-host panel was dropped");
         }
@@ -1095,20 +1095,26 @@ impl Daemon {
     }
 
     /// Route a signal posted on this host to the connections of its session.
+    /// A hook's goes with whether it fired after the panel's last Enter,
+    /// told here, where both were stamped.
     fn on_signal(&mut self, event: &SignalEvent) {
-        let line = match serde_json::to_string(event) {
-            Ok(line) => (line, event.fired_ns()),
-            Err(err) => {
-                warn!(error = %err, "signal does not re-serialise");
-                return;
-            }
-        };
         let target = match event {
             SignalEvent::Turn(s) => Some((s.session_id, s.panel_id)),
             SignalEvent::Note(n) => Some((n.session_id, n.panel_id)),
             SignalEvent::Lifecycle(l) => Some((l.session_id, l.panel_id)),
             SignalEvent::TaskReport(r) => Some((r.session_id, r.panel_id)),
             SignalEvent::Unbound(_) => None,
+        };
+        let entered = target
+            .and_then(|(_, panel)| self.panels.get(&panel)?.pty.as_ref())
+            .zip(event.fired_ns())
+            .and_then(|(pty, fired)| pty.entered_before(fired));
+        let line = match serde_json::to_string(event) {
+            Ok(line) => (line, entered),
+            Err(err) => {
+                warn!(error = %err, "signal does not re-serialise");
+                return;
+            }
         };
         match target {
             Some((session, panel)) => {
@@ -1459,16 +1465,12 @@ mod tests {
                 .all(|f| matches!(f, DaemonFrame::Output { .. }))
         );
         let DaemonFrame::Signal {
-            panel,
-            seq,
-            line,
-            age_ns,
+            panel, seq, line, ..
         } = &rest[3]
         else {
             panic!("expected the signal last, got {:?}", rest[3]);
         };
         assert_eq!((*panel, *seq), (Some(id), 0));
-        assert!(age_ns.is_some_and(|age| age < 60_000_000_000), "{age_ns:?}");
         assert!(matches!(
             crate::signal::server::ingest(line).unwrap(),
             SignalEvent::Turn(sig) if sig.panel_id == id

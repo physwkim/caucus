@@ -630,11 +630,13 @@ impl Multiplexer {
                 p.grid().bracketed_paste(),
                 p.grid().generation(),
                 p.role.clone(),
+                p.pty.input_end(),
             )
         });
-        let Some((state, bracketed, generation, role)) = found else {
+        let Some((state, bracketed, generation, role, written)) = found else {
             return View {
                 panel,
+                written: 0,
                 presence: Presence::Missing,
                 starting: false,
                 bracketed: false,
@@ -656,6 +658,7 @@ impl Multiplexer {
             .map_or_else(String::new, |s| s.as_str().to_owned());
         View {
             panel,
+            written,
             presence: if state == PanelState::Exited {
                 Presence::Exited
             } else {
@@ -799,28 +802,26 @@ impl Multiplexer {
         self.lanes.get(&panel).is_some_and(Lane::owes_enter)
     }
 
-    /// A hook of `panel`'s claude came, fired at `fired_ns` on this
-    /// machine's monotonic clock, a submit naming the marked sends
-    /// `submitted`: its lane learns whether the claude is past a local
-    /// command caucus submitted before the hook fired, and which owed paste
-    /// another key submitted ([`Event::Hook`]). Only a Hook-mode panel's
-    /// hooks reach it.
-    pub(super) fn hook_came(
-        &mut self,
-        panel: PanelId,
-        submitted: &[SendId],
-        fired_ns: Option<u64>,
-    ) {
+    /// The input offset past the last Enter this machine wrote to `panel`
+    /// before a hook of its fired at `fired_ns`, on this machine's clock.
+    pub(super) fn entered_here(&self, panel: PanelId, fired_ns: Option<u64>) -> Option<u64> {
+        let p = self.panels.iter().find(|p| p.id == panel)?;
+        p.pty.entered_before(fired_ns?)
+    }
+
+    /// A hook of `panel`'s claude came, a submit naming the marked sends
+    /// `submitted`, fired once the panel's input up to `entered` was written
+    /// ([`crate::signal::TurnSignal::entered`]): its lane learns whether the
+    /// claude is past a local command caucus submitted before the hook
+    /// fired, and which owed paste another key submitted ([`Event::Hook`]).
+    /// Only a Hook-mode panel's hooks reach it.
+    pub(super) fn hook_came(&mut self, panel: PanelId, submitted: &[SendId], entered: Option<u64>) {
         if self.hook_mode(panel) && self.lanes.contains_key(&panel) {
-            let fired = fired_ns.and_then(|fired| {
-                let age = crate::signal::mono_ns().saturating_sub(fired);
-                Instant::now().checked_sub(std::time::Duration::from_nanos(age))
-            });
             self.feed(
                 panel,
                 Event::Hook {
                     submitted: submitted.to_vec(),
-                    fired,
+                    entered,
                 },
             );
         }
@@ -1789,7 +1790,7 @@ mod tests {
             serde_json::Value::Null,
         );
         signal.sends_taken = taken.to_vec();
-        mux.handle_signal(signal);
+        mux.ingest_signal(crate::signal::SignalEvent::Turn(signal), None, None);
     }
 
     /// An agent panel whose claude's submit hook has reported a first,
@@ -2903,9 +2904,12 @@ mod tests {
 
     /// A Stop that fired before a `/compact`'s `\r`, the previous turn's
     /// arriving late, leaves the command running: slash commands are still
-    /// refused. Its own `PostCompact`, fired after the `\r`, ends it.
+    /// refused. Its own `PostCompact`, fired after the `\r`, ends it. Both
+    /// are judged where the panel runs, against when its `\r` was written
+    /// there.
     #[tokio::test]
     async fn a_stop_fired_before_a_commands_enter_leaves_it_running() {
+        use crate::signal::SignalEvent;
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = hooked_worker(&mut mux);
@@ -2914,6 +2918,7 @@ mod tests {
         enters_due(&mut mux);
         mux.poll_pending_submits();
         assert_eq!(compact.try_recv(), Ok(ControlResponse::Ok));
+        mux.enters_written(id);
 
         let mut stop = crate::signal::TurnSignal::now(
             mux.session.id,
@@ -2923,7 +2928,7 @@ mod tests {
             serde_json::Value::Null,
         );
         stop.fired_ns = Some(late);
-        mux.handle_signal(stop);
+        mux.ingest_signal(SignalEvent::Turn(stop), None, None);
         assert!(mux.command_of(id).is_some(), "ended by a late Stop");
         let mut clear = send(&mut mux, id, "/clear", true);
         assert!(matches!(
@@ -2931,14 +2936,15 @@ mod tests {
             Ok(ControlResponse::Refused { .. })
         ));
 
-        mux.handle_lifecycle(crate::signal::LifecycleSignal::now(
+        let compacted = crate::signal::LifecycleSignal::now(
             mux.session.id,
             id,
             crate::signal::LifecycleKind::PostCompact {
                 trigger: crate::signal::CompactTrigger::Manual,
             },
             serde_json::Value::Null,
-        ));
+        );
+        mux.ingest_signal(SignalEvent::Lifecycle(compacted), None, None);
         assert!(mux.command_of(id).is_none());
         mux.shutdown();
     }
@@ -2955,6 +2961,7 @@ mod tests {
         enters_due(&mut mux);
         mux.poll_pending_submits();
         assert_eq!(compact.try_recv(), Ok(ControlResponse::Ok));
+        mux.enters_written(id);
         assert!(mux.command_of(id).is_some());
         let mut refused = send(&mut mux, id, "/clear", true);
         assert!(matches!(

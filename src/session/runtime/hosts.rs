@@ -512,12 +512,12 @@ impl Multiplexer {
         for RemoteSignal {
             host,
             line,
-            fired_ns,
+            entered,
         } in batch
         {
             match crate::signal::server::ingest(&line) {
                 Ok(mut event) => {
-                    event.set_fired_ns(fired_ns);
+                    event.set_entered(entered);
                     self.ingest_signal(event, None, Some(&host));
                 }
                 Err(err) => warn!(%host, error = %err, "unreadable sub-host signal"),
@@ -531,7 +531,7 @@ impl Multiplexer {
     /// after its output only on its own host's path.
     pub fn ingest_signal(
         &mut self,
-        event: SignalEvent,
+        mut event: SignalEvent,
         reply: Option<tokio::sync::oneshot::Sender<StopDirective>>,
         source: Option<&str>,
     ) {
@@ -549,6 +549,12 @@ impl Multiplexer {
                 warn!(%panel, source = source.unwrap_or("local"), "signal from a host the panel does not run on; dropped");
             }
             return;
+        }
+        // This machine's own hook: it tells here what a sub-host tells there.
+        if source.is_none()
+            && let Some(panel) = panel
+        {
+            event.set_entered(self.entered_here(panel, event.fired_ns()));
         }
         match event {
             SignalEvent::Turn(signal) => self.handle_bound_signal(signal, reply),

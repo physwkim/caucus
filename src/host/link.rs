@@ -137,14 +137,14 @@ fn detail(last_error: &Option<String>) -> String {
 }
 
 /// A turn-signal line a panel on `host` posted, as the daemon parsed it.
-/// It parses like a line from the local signal socket. `fired_ns` is when
-/// its hook fired on this machine's monotonic clock, rebased from the age
-/// the host sent; the line's own stamp is the host's clock.
+/// It parses like a line from the local signal socket. `entered` is the
+/// host's answer for its hook ([`crate::signal::TurnSignal::entered`]); the
+/// line's own fire time is the host's clock and is not read here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSignal {
     pub host: String,
     pub line: String,
-    pub fired_ns: Option<u64>,
+    pub entered: Option<u64>,
 }
 
 /// A connection to one sub-host daemon, kept alive across drops. Cheap to
@@ -427,6 +427,12 @@ impl HostLink {
                 mpsc::error::TrySendError::Full(_) => PtyError::WriterFull,
                 mpsc::error::TrySendError::Closed(_) => PtyError::WriterClosed,
             })
+    }
+
+    /// The offset past `panel`'s last input byte, counted from its spawn.
+    fn input_end(&self, panel: PanelId) -> u64 {
+        let state = self.inner.lock();
+        state.panels.get(&panel).map_or(0, LinkPanel::input_end)
     }
 
     /// Send `bytes` as `panel`'s next input, kept to re-send after a drop.
@@ -728,9 +734,8 @@ impl Inner {
                 panel,
                 seq,
                 line,
-                age_ns,
+                entered,
             } => {
-                let fired_ns = age_ns.map(|age| crate::signal::mono_ns().saturating_sub(age));
                 let fresh = {
                     let mut state = self.lock();
                     let next = match panel {
@@ -751,7 +756,7 @@ impl Inner {
                     let _ = signals.send(RemoteSignal {
                         host: self.name.clone(),
                         line,
-                        fired_ns,
+                        entered,
                     });
                 }
                 {
@@ -1249,6 +1254,11 @@ impl RemotePty {
             return Err(PtyError::WriterClosed);
         }
         self.link.input(self.panel, bytes)
+    }
+
+    /// The offset past the panel's last input byte, as its host counts it.
+    pub(crate) fn input_end(&self) -> u64 {
+        self.link.input_end(self.panel)
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {

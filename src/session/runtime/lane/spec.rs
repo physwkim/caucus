@@ -195,11 +195,13 @@ impl Model {
         }
     }
 
+    /// One step; `fired` is when a hook `event` fired.
     fn step(
         &mut self,
         event: Event,
         now: Instant,
         view: &View,
+        fired: Option<Instant>,
     ) -> (Vec<MWrite>, Vec<(InputId, Kind)>) {
         let mut writes = Vec::new();
         let mut answers = Vec::new();
@@ -296,7 +298,7 @@ impl Model {
                     done,
                 });
             }
-            Event::Hook { submitted, fired } => {
+            Event::Hook { submitted, .. } => {
                 if self
                     .command
                     .is_some_and(|since| fired.is_some_and(|fired| fired > since))
@@ -610,8 +612,8 @@ enum Gen {
     /// A hook: a submit naming the owed send (0), naming an earlier paste,
     /// late (1), or naming another send (2); or a hook naming none, a Stop
     /// or a lifecycle hook (3). Any hook may never come. It fired `ago` an
-    /// index of [`FIRED_AGO_MS`] before it came, or at an unknown time:
-    /// before or after a `\r` written meanwhile.
+    /// index of [`FIRED_AGO_MS`] before it came, or at a point its host
+    /// cannot tell: before or after a `\r` written meanwhile.
     Hook {
         which: u8,
         ago: Option<usize>,
@@ -706,6 +708,8 @@ struct Seen<'a> {
     accepted: Option<InputId>,
     /// The lane's local command before the step and after it.
     command: (Option<Instant>, Option<Instant>),
+    /// When a hook event fired.
+    fired: Option<Instant>,
 }
 
 /// A send's text, as written.
@@ -795,6 +799,7 @@ impl Checker {
             answers,
             accepted,
             command: (command_before, command_after),
+            fired,
         } = *seen;
         // A local command runs until a hook of its claude, a written Esc or
         // Ctrl-C, its time limit, or its panel going.
@@ -803,9 +808,11 @@ impl Checker {
             Event::Broken { .. } | Event::Shutdown => None,
             Event::Interrupt { .. } => None,
             // Only a hook fired after the command's `\r` ends it.
-            Event::Hook {
-                fired: Some(fired), ..
-            } if command_before.is_some_and(|since| *fired > since) => None,
+            Event::Hook { .. }
+                if fired.is_some_and(|fired| command_before.is_some_and(|since| fired > since)) =>
+            {
+                None
+            }
             _ => command_before.filter(|since| now < *since + COMMAND_LIMIT),
         };
         // Whether any write submitted the line yet in this step, and whether
@@ -1138,6 +1145,10 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
     let (mut started, mut exited) = (false, false);
     let mut lane = Lane::default();
     let mut model = Model::default();
+    // The panel's host: the input offset past what the lane wrote, and the
+    // offset past each write holding a `\r`, with when it was written.
+    let mut written: u64 = 0;
+    let mut enters: Vec<(u64, Instant)> = Vec::new();
     let mut next_id: InputId = 0;
     let mut checker = Checker {
         claude,
@@ -1166,6 +1177,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         };
         let view = View {
             panel,
+            written,
             presence: if exited {
                 Presence::Exited
             } else {
@@ -1185,6 +1197,12 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         let mut id = || {
             next_id += 1;
             next_id
+        };
+        let fired = match step_gen.event {
+            Gen::Hook { ago, .. } => {
+                ago.and_then(|ago| now.checked_sub(Duration::from_millis(FIRED_AGO_MS[ago])))
+            }
+            _ => None,
         };
         let event = match &step_gen.event {
             Gen::Send {
@@ -1219,7 +1237,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
             Gen::Paste { text } => Event::Paste {
                 text: PASTES[*text].to_owned(),
             },
-            Gen::Hook { which, ago } => {
+            Gen::Hook { which, .. } => {
                 let marker = match which {
                     0 => model.enter.as_ref().and_then(|e| e.marker),
                     1 => checker
@@ -1232,8 +1250,13 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
                 };
                 Event::Hook {
                     submitted: marker.into_iter().collect(),
-                    fired: ago
-                        .and_then(|ago| now.checked_sub(Duration::from_millis(FIRED_AGO_MS[ago]))),
+                    entered: fired.map(|fired| {
+                        enters
+                            .iter()
+                            .rev()
+                            .find(|&&(_, at)| at < fired)
+                            .map_or(0, |&(end, _)| end)
+                    }),
                 }
             }
         };
@@ -1257,7 +1280,13 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         let command_before = lane.command();
         let (next, writes, answers) = step(lane, event.clone(), now, &view);
         lane = next;
-        let (model_writes, mut model_answers) = model.step(event.clone(), now, &view);
+        for write in &writes {
+            written += write.bytes.len() as u64;
+            if write.bytes.contains(&b'\r') {
+                enters.push((written, now));
+            }
+        }
+        let (model_writes, mut model_answers) = model.step(event.clone(), now, &view, fired);
         prop_assert_eq!(normalize(&checker, &writes, &event), model_writes);
         let mut lane_answers: Vec<_> = answers.iter().map(|(id, a)| (*id, kind(a))).collect();
         lane_answers.sort();
@@ -1276,11 +1305,13 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
             answers: &answers,
             accepted,
             command: (command_before, lane.command()),
+            fired,
         };
         checker.check(&seen, &model)?;
     }
     let view = View {
         panel,
+        written,
         presence: Presence::Live,
         starting: false,
         bracketed: true,
@@ -1304,6 +1335,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         answers: &answers,
         accepted: None,
         command: (command, lane.command()),
+        fired: None,
     };
     checker.check(&seen, &Model::default())?;
     for id in checker.inputs.keys() {
