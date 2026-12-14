@@ -1204,10 +1204,18 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
 
 - **턴을 여는 것**: caucus send의 paste(지금처럼 — watch와 조건부 send가 "send가
-  곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. send가
-  보낸 텍스트를 담은 제출은 그 send의 것이다(`sent_prompts`, 포함 관계로 묶는다 —
-  긴 paste는 `<pasted_content>`로 감싸이지만 본문은 그대로다). 그 send의 턴이
-  Enter 전에 Stop으로 닫혔으면 제출이 같은 종류로 다시 연다.
+  곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. 제출은
+  그것과 같은 send에 묶인다(`bind_submit`) — 한 제출에 send 하나, 한 send에 제출
+  하나. 같음은 포함이 아니라 claude가 고쳐 쓴 뒤의 동일함이다: claude는 탭을 공백
+  넷으로, CRLF를 LF로 바꾸고, 끝을 trim하고, 긴 paste를 위치에 따라 줄바꿈이 다른
+  `<pasted_content>` 태그로 감싸고, 한 Enter로 제출된 paste들을 구분자 없이 잇는다
+  (2.1.346 실측). 그래서 양쪽에서 그 태그와 공백을 모두 지운 꼴로 비교한다. 후보는
+  Enter가 쓰인 send(`sent_prompts`, 쓴 순서)가 먼저, 다음이 아직 Enter를 빚진 paste다.
+  claude는 쓴 순서로 입력을 받으므로 묶인 것보다 먼저 쓴 send는 버린다. 텍스트 없는
+  제출은 Enter가 쓰인 send 중 가장 오래된 것에 묶인다. send의 턴이 Enter 전에 Stop으로 닫혔으면 제출이
+  같은 종류로 다시 연다. 턴을 잃은 send는 묶일 제출이 없다: 빚진 Enter의 paste는
+  그 Enter와 함께 있어 Enter를 포기하거나(`HELD_ENTER_TIMEOUT`) 부팅으로 버리면 함께
+  사라지고, Enter가 쓰인 send는 lost-turn reconcile이 버린다.
 - **턴을 닫는 것**: Stop. 다음 턴이 따르면 `Working`을 유지하고 capture turn을
   다시 연다. 따르는 조건은 둘 중 하나다: transcript가 큐에 남은 항목을 보이거나
   (`queued_prompts > 0`), 멈춘 턴의 id를 실은 제출이 transcript가 그 턴 안에 보인
@@ -1221,8 +1229,8 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   수는 같은 id의 Stop에만 쓰인다.
 - **`\r`은 아무것도 세지 않는다**: 빚진 Enter는 전달만 한다. 키 경로·
   `select_option`·send의 `\r` 어디서도 `note_cr_written`이 세거나 정산하지
-  않는다. 빚진 Enter가 걸린 paste를 모두 담은 제출이 오면 다른 키가 그것을
-  제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음).
+  않는다. 빚진 Enter가 걸린 paste와 같은 제출이 오면 다른 키가 그것을 제출한
+  것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음).
 - 로컬 커맨드의 lifecycle close는 턴도 상태도 건드리지 않는다 — claude가 그
   커맨드에 턴을 열지 않았다. hook-reply 배달이 이은 턴은 다음 Stop이 닫는다.
 

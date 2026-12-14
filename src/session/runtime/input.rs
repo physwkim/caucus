@@ -151,9 +151,9 @@ impl LostTurnProbe {
     }
 }
 
-/// A prompt caucus pasted into a submit-hooked panel
-/// ([`Multiplexer::handle_prompt_submit`]): its text as claude takes it, and
-/// what its turn was opened as.
+/// Pastes a written Enter submitted on a submit-hooked panel, in
+/// [`submitted_form`], and what their turn was opened as, until their
+/// submit binds them ([`Multiplexer::bind_submit`]).
 pub(super) struct SentPrompt {
     pub(super) text: String,
     pub(super) kind: Submission,
@@ -165,14 +165,34 @@ pub(super) struct HookedTurn {
     submits: u32,
 }
 
-/// `text` as claude's submit hook carries it: line ends as `\n`, an ESC as
-/// the paste writes it, the ends trimmed.
+/// `text` reduced to what survives claude's rewriting of a submitted
+/// prompt, so a paste and the submit that carries it compare equal. Claude
+/// turns a tab into four spaces and CRLF into LF, trims the end, and wraps a
+/// long paste in `<pasted_content>` tags with newlines that vary with its
+/// place: whitespace and those tags go. An ESC reads as the paste writes it.
 pub(super) fn submitted_form(text: &str) -> String {
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\x1b', super::mcp::PASTE_ESC)
-        .trim()
-        .to_string()
+    let mut form = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let tag = ["<pasted_content", "</pasted_content"]
+            .iter()
+            .filter_map(|tag| rest.find(tag))
+            .min();
+        let (kept, tail) = rest.split_at(tag.unwrap_or(rest.len()));
+        for c in kept.chars().filter(|c| !c.is_whitespace()) {
+            match c {
+                '\x1b' => form.push_str(super::mcp::PASTE_ESC),
+                c => form.push(c),
+            }
+        }
+        match tail.find('>') {
+            Some(end) => rest = &tail[end + 1..],
+            None => {
+                form.extend(tail.chars().filter(|c| !c.is_whitespace()));
+                return form;
+            }
+        }
+    }
 }
 
 /// What a submitted line is, for [`Multiplexer::open_turn`].
@@ -700,10 +720,7 @@ impl Multiplexer {
         if first {
             self.outstanding_prompts.remove(&panel_id);
         }
-        if let Some(prompt) = prompt {
-            self.settle_submitted_enter(panel_id, prompt);
-        }
-        let sent = self.take_sent_prompts(panel_id, prompt);
+        let sent = self.bind_submit(panel_id, prompt);
         let prior = self.hooked_turns.remove(&panel_id);
         let mut interrupted = false;
         if let Some(prompt_id) = prompt_id {
@@ -745,28 +762,6 @@ impl Multiplexer {
             .prompts_taken
             .map_or(0, |taken| submitted.saturating_sub(taken));
         signal.queued_prompts.is_some_and(|queued| queued > 0) || still_queued > 0
-    }
-
-    /// Take the prompts caucus sent `panel` that the submitted `prompt`
-    /// carries (every one when its text did not come), and what their turn
-    /// was opened as; `None` when it carries none.
-    fn take_sent_prompts(&mut self, panel: PanelId, prompt: Option<&str>) -> Option<Submission> {
-        let sent = self.sent_prompts.get_mut(&panel)?;
-        let mut kind = None;
-        sent.retain(|s| {
-            let carried = prompt.is_none_or(|prompt| prompt.contains(&s.text));
-            if carried {
-                kind = Some(match kind {
-                    Some(Submission::Work) => Submission::Work,
-                    _ => s.kind,
-                });
-            }
-            !carried
-        });
-        if sent.is_empty() {
-            self.sent_prompts.remove(&panel);
-        }
-        kind
     }
 
     /// Move the panel to the conversation its own `SessionStart` from
@@ -936,6 +931,7 @@ impl Multiplexer {
         self.lost_turn_probe.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);
+        self.sent_prompts.remove(&panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };

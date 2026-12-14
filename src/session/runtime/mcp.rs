@@ -1,4 +1,4 @@
-use super::input::Submission;
+use super::input::{SentPrompt, Submission, submitted_form};
 use super::spawn_async::Site;
 use super::*;
 use crate::agent::derive_state::DerivedState;
@@ -573,15 +573,38 @@ enum SubmitStage {
     /// those pastes was an unconditional send's, the Enter is that send's and
     /// is written when due, whatever the conditions of the others. `prompt`:
     /// the line it submits is a prompt, not a local command, so the `\r`
-    /// that submits it counts one ([`Multiplexer::note_cr_written`]). `lines`:
-    /// those pastes as claude's submit hook carries them.
+    /// that submits it counts one ([`Multiplexer::note_cr_written`]).
     Enter {
         due: Instant,
         waiters: Vec<SendWaiter>,
         unconditional: bool,
         prompt: bool,
-        lines: Vec<String>,
+        pasted: Pasted,
     },
+}
+
+/// The pastes an owed Enter would submit, in [`submitted_form`], which
+/// their submit binds ([`Multiplexer::bind_submit`]), and what their turn
+/// was opened as when one is a prompt to a submit-hooked panel.
+#[derive(Default)]
+struct Pasted {
+    form: String,
+    sent: Option<Submission>,
+}
+
+impl Pasted {
+    /// These pastes and then `later`, which one Enter submits as one prompt.
+    fn then(self, later: Pasted) -> Pasted {
+        let sent = match (self.sent, later.sent) {
+            (Some(Submission::Work), _) | (_, Some(Submission::Work)) => Some(Submission::Work),
+            (kind, None) | (None, kind) => kind,
+            (Some(kind), Some(_)) => Some(kind),
+        };
+        Pasted {
+            form: self.form + &later.form,
+            sent,
+        }
+    }
 }
 
 impl SubmitStage {
@@ -826,53 +849,88 @@ impl Multiplexer {
         // written; an Enter given up leaves the turn to
         // [`Multiplexer::poll_lost_turns`].
         let prompt = self.classify_line(panel, text);
-        if prompt {
-            self.note_sent_prompt(panel, text, kind);
-        }
+        let form = submitted_form(text);
+        let sent = (prompt
+            && self.submit_hooked.contains(&panel)
+            && !form.is_empty()
+            && !form.starts_with('!'))
+        .then_some(kind);
+        let pasted = Pasted { form, sent };
         if plan.defer_submit {
             // A bracketed paste's submitting `\r` was held out of the burst —
             // it must land as a discrete keypress once the agent has ingested
             // the paste, or it is swallowed during the `[Pasted text #N]`
             // commit. The hold scales with the paste size (the commit it races
             // is larger for a bigger paste), so the paste is threaded through.
-            self.enqueue_submit(panel, text, waiter, prompt);
+            self.enqueue_submit(panel, text.len(), pasted, waiter, prompt);
             if prompt {
                 self.open_turn(panel, kind);
             }
             return Ok(None);
         }
         self.note_cr_written(panel, prompt);
+        self.note_submitted(panel, pasted);
         if prompt {
             self.open_turn(panel, kind);
         }
         Ok(waiter)
     }
 
-    /// Remember the prompt `text` pasted into a submit-hooked `panel`, whose
-    /// turn opens as `kind`, for the submit hook that carries it. A `!` shell
-    /// line fires none.
-    fn note_sent_prompt(&mut self, panel: PanelId, text: &str, kind: Submission) {
-        let text = super::input::submitted_form(text);
-        if !self.submit_hooked.contains(&panel) || text.is_empty() || text.starts_with('!') {
-            return;
+    /// Bind the `prompt` claude took on `panel` to the input caucus wrote
+    /// there that it is, oldest first: the pastes an Enter submitted, or
+    /// those an owed Enter would, which another key then submitted, so the
+    /// Enter is settled and its sends answered. Claude takes input in the
+    /// order it was written, so every older one is dropped. A prompt that
+    /// came without its text binds the oldest an Enter submitted. Returns
+    /// what the bound pastes' turn was opened as.
+    pub(super) fn bind_submit(
+        &mut self,
+        panel: PanelId,
+        prompt: Option<&str>,
+    ) -> Option<Submission> {
+        let form = prompt.map(submitted_form);
+        if let Some(sent) = self.sent_prompts.get_mut(&panel)
+            && let Some(at) = sent
+                .iter()
+                .position(|s| form.as_ref().is_none_or(|form| *form == s.text))
+        {
+            let bound = sent.drain(..=at).next_back().map(|s| s.kind);
+            if sent.is_empty() {
+                self.sent_prompts.remove(&panel);
+            }
+            return bound;
         }
-        self.sent_prompts
-            .entry(panel)
-            .or_default()
-            .push(super::input::SentPrompt { text, kind });
+        let form = form?;
+        let at = self.pending_submits.iter().position(|s| {
+            s.panel == panel
+                && matches!(&s.stage, SubmitStage::Enter { pasted, .. } if pasted.form == form)
+        })?;
+        let SubmitStage::Enter {
+            waiters, pasted, ..
+        } = self.pending_submits.remove(at).stage
+        else {
+            unreachable!("position matched an Enter");
+        };
+        for waiter in waiters {
+            waiter.answer(ControlResponse::Ok);
+        }
+        self.sent_prompts.remove(&panel);
+        pasted.sent
     }
 
-    /// Settle the Enter `panel` owes when claude took a `prompt` carrying
-    /// every paste it would submit: some other key submitted them, so its
-    /// sends are answered and it is not written.
-    pub(super) fn settle_submitted_enter(&mut self, panel: PanelId, prompt: &str) {
-        let submitted = self.pending_submits.iter().any(|s| {
-            s.panel == panel
-                && matches!(&s.stage, SubmitStage::Enter { lines, .. }
-                    if !lines.is_empty() && lines.iter().all(|line| prompt.contains(line)))
-        });
-        if submitted {
-            self.settle_owed_enter(panel);
+    /// Leave the `pasted` input an Enter just submitted on `panel` for its
+    /// submit to bind ([`Self::bind_submit`]).
+    fn note_submitted(&mut self, panel: PanelId, pasted: Pasted) {
+        if let Some(kind) = pasted.sent
+            && self.submit_hooked.contains(&panel)
+        {
+            self.sent_prompts
+                .entry(panel)
+                .or_default()
+                .push(SentPrompt {
+                    text: pasted.form,
+                    kind,
+                });
         }
     }
 
@@ -908,39 +966,38 @@ impl Multiplexer {
     fn enqueue_submit(
         &mut self,
         panel: PanelId,
-        paste: &str,
+        paste_len: usize,
+        pasted: Pasted,
         waiter: Option<SendWaiter>,
         prompt: bool,
     ) {
-        let due = Instant::now() + submit_delay_for(paste.len());
+        let due = Instant::now() + submit_delay_for(paste_len);
         let unconditional = waiter.is_none();
-        let line = super::input::submitted_form(paste);
         match self.pending_submits.iter_mut().find(|s| s.panel == panel) {
             Some(s) => {
-                let (mut waiters, merged_unconditional, merged_prompt, mut lines) =
-                    match &mut s.stage {
-                        SubmitStage::Enter {
-                            waiters,
-                            unconditional,
-                            prompt,
-                            lines,
-                            ..
-                        } => (
-                            std::mem::take(waiters),
-                            *unconditional,
-                            *prompt,
-                            std::mem::take(lines),
-                        ),
-                        SubmitStage::Booting(_) => (Vec::new(), false, false, Vec::new()),
-                    };
+                let (mut waiters, merged_unconditional, merged_prompt, before) = match &mut s.stage
+                {
+                    SubmitStage::Enter {
+                        waiters,
+                        unconditional,
+                        prompt,
+                        pasted,
+                        ..
+                    } => (
+                        std::mem::take(waiters),
+                        *unconditional,
+                        *prompt,
+                        std::mem::take(pasted),
+                    ),
+                    SubmitStage::Booting(_) => (Vec::new(), false, false, Pasted::default()),
+                };
                 waiters.extend(waiter);
-                lines.extend((!line.is_empty()).then_some(line));
                 s.stage = SubmitStage::Enter {
                     due,
                     waiters,
                     unconditional: unconditional || merged_unconditional,
                     prompt: prompt || merged_prompt,
-                    lines,
+                    pasted: before.then(pasted),
                 };
             }
             None => self.pending_submits.push(PendingSubmit {
@@ -950,7 +1007,7 @@ impl Multiplexer {
                     waiters: waiter.into_iter().collect(),
                     unconditional,
                     prompt,
-                    lines: (!line.is_empty()).then_some(line).into_iter().collect(),
+                    pasted,
                 },
             }),
         }
@@ -1029,7 +1086,7 @@ impl Multiplexer {
                     waiters,
                     unconditional,
                     prompt,
-                    lines,
+                    pasted,
                 } => {
                     still_pending.extend(self.write_enter(
                         panel,
@@ -1037,7 +1094,7 @@ impl Multiplexer {
                         waiters,
                         unconditional,
                         prompt,
-                        lines,
+                        pasted,
                     ));
                 }
                 stage => still_pending.push(PendingSubmit { panel, stage }),
@@ -1055,7 +1112,9 @@ impl Multiplexer {
     /// required state rather than left for the next send to submit with its
     /// own. A held Enter holds only for callers still waiting, and only for
     /// [`HELD_ENTER_TIMEOUT`]: then it is given up, its text left unsubmitted.
-    /// An Enter that submits an unconditional send is never held.
+    /// An Enter that submits an unconditional send is never held. A written
+    /// Enter leaves its pastes for their submit to bind; one given up, or
+    /// dropped, takes them with it.
     fn write_enter(
         &mut self,
         panel: PanelId,
@@ -1063,7 +1122,7 @@ impl Multiplexer {
         mut waiters: Vec<SendWaiter>,
         unconditional: bool,
         prompt: bool,
-        lines: Vec<String>,
+        pasted: Pasted,
     ) -> Option<PendingSubmit> {
         let held = |mux: &mut Self, waiters: &[SendWaiter]| {
             waiters.iter().any(|w| w.still_met(mux, panel, "").is_err())
@@ -1082,7 +1141,7 @@ impl Multiplexer {
                             waiters,
                             unconditional,
                             prompt,
-                            lines,
+                            pasted,
                         },
                     });
                 }
@@ -1105,6 +1164,7 @@ impl Multiplexer {
         let response = match written {
             Ok(()) => {
                 self.note_cr_written(panel, prompt);
+                self.note_submitted(panel, pasted);
                 ControlResponse::Ok
             }
             Err(e) => {
@@ -1220,7 +1280,7 @@ mod tests {
                     waiters: Vec::new(),
                     unconditional: true,
                     prompt: true,
-                    lines: Vec::new(),
+                    pasted: Pasted::default(),
                 },
             }
         }
@@ -1359,11 +1419,11 @@ mod tests {
         let mut mux = mux(&tmp);
         let panel = PanelId::new();
 
-        mux.enqueue_submit(panel, "", None, true);
+        mux.enqueue_submit(panel, 0, Pasted::default(), None, true);
         let first_due = mux.pending_submits[0].due();
         assert_eq!(mux.pending_submits.len(), 1);
 
-        mux.enqueue_submit(panel, "", None, true);
+        mux.enqueue_submit(panel, 0, Pasted::default(), None, true);
         assert_eq!(mux.pending_submits.len(), 1, "same panel must not stack");
         assert!(
             mux.pending_submits[0].due() >= first_due,
@@ -1699,22 +1759,32 @@ mod tests {
     /// Turn bracketed paste on, as a TUI agent does, so a send's Enter is held
     /// back.
     fn bracket(mux: &mut Multiplexer, id: PanelId) {
+        bracket_mode(mux, id, true);
+    }
+
+    fn bracket_mode(mux: &mut Multiplexer, id: PanelId, on: bool) {
+        let mode: &[u8] = if on {
+            b"\x1b[?2004h\n"
+        } else {
+            b"\x1b[?2004l\n"
+        };
         mux.panels
             .iter_mut()
             .find(|p| p.id == id)
             .unwrap()
-            .write_input(b"\x1b[?2004h\n")
+            .write_input(mode)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !mux
+        while mux
             .panels
             .iter()
             .find(|p| p.id == id)
             .unwrap()
             .grid()
             .bracketed_paste()
+            != on
         {
-            assert!(Instant::now() < deadline, "bracketed paste never came on");
+            assert!(Instant::now() < deadline, "bracketed paste never switched");
             mux.pump_all();
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2066,13 +2136,18 @@ mod tests {
     // ── panels on their submit hook ──
 
     /// The panel's own claude took `prompt` on `id` into the turn `prompt_id`.
-    fn submitted(mux: &mut Multiplexer, id: PanelId, prompt_id: &str, prompt: &str) {
+    fn submitted<'a>(
+        mux: &mut Multiplexer,
+        id: PanelId,
+        prompt_id: &str,
+        prompt: impl Into<Option<&'a str>>,
+    ) {
         let mut signal = crate::signal::LifecycleSignal::now(
             mux.session.id,
             id,
             crate::signal::LifecycleKind::PromptSubmit {
                 prompt_id: Some(prompt_id.to_string()),
-                prompt: Some(prompt.to_string()),
+                prompt: prompt.into().map(str::to_string),
             },
             serde_json::Value::Null,
         );
@@ -2323,10 +2398,11 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A submit carrying the paste an Enter is owed for means another key
+    /// A submit that is the paste an Enter is owed for means another key
     /// submitted it: the Enter is settled, its send answered, and not written.
+    /// One that also holds text typed after it is not that paste.
     #[tokio::test]
-    async fn a_submit_carrying_an_owed_paste_settles_its_enter() {
+    async fn a_submit_equal_to_an_owed_paste_settles_its_enter() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = hooked_panel(&mut mux);
@@ -2335,8 +2411,199 @@ mod tests {
         assert!(mux.submit_pending(id));
 
         submitted(&mut mux, id, "p1", "pasted\nand typed");
+        assert!(mux.submit_pending(id));
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        submitted(&mut mux, id, "p2", "pasted");
         assert!(!mux.submit_pending(id));
         assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
+        mux.shutdown();
+    }
+
+    /// Send `text` to `id` as a task envelope and write its Enter.
+    fn entered(mux: &mut Multiplexer, id: PanelId, text: &str) {
+        let (tx, _rx) = oneshot::channel();
+        let either = when(&["idle", "working"], None);
+        mux.begin_send_if(id, text, true, either, tx, Submission::TaskEnvelope);
+        enters_due(mux);
+        mux.poll_pending_submits();
+        assert!(!mux.submit_pending(id));
+    }
+
+    /// Stop `id`'s turn, then let claude take `prompt`: whether the turn it
+    /// opens is a task envelope's, so the submit bound a send of [`entered`].
+    fn opens_as_sent<'a>(
+        mux: &mut Multiplexer,
+        id: PanelId,
+        prompt_id: &str,
+        prompt: impl Into<Option<&'a str>>,
+    ) -> bool {
+        stopped(mux, id, 0);
+        assert_eq!(state_of(mux, id), PanelState::Idle);
+        submitted(mux, id, prompt_id, prompt);
+        assert_eq!(state_of(mux, id), PanelState::Working);
+        !mux.worker_watched(id)
+    }
+
+    fn hooked_worker(mux: &mut Multiplexer) -> PanelId {
+        let id = hooked_panel(mux);
+        mux.main_panel_id = Some(agent_panel(mux));
+        id
+    }
+
+    /// A submit binds one send: of two it could be, the oldest, and not an
+    /// owed paste it holds besides. One without its text could be any.
+    #[tokio::test]
+    async fn a_submit_binds_one_send() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        entered(&mut mux, id, "go");
+        entered(&mut mux, id, "go");
+        assert!(opens_as_sent(&mut mux, id, "p1", "go"));
+        assert!(opens_as_sent(&mut mux, id, "p2", "go"));
+
+        entered(&mut mux, id, "one");
+        entered(&mut mux, id, "two");
+        assert!(opens_as_sent(&mut mux, id, "p3", None));
+        assert!(opens_as_sent(&mut mux, id, "p4", "two"));
+
+        entered(&mut mux, id, "run tests");
+        let (tx, mut rx) = oneshot::channel();
+        let either = when(&["idle", "working"], None);
+        mux.begin_send_if(id, "tests", true, either, tx, Submission::TaskEnvelope);
+        submitted(&mut mux, id, "p5", "run tests");
+        assert!(mux.submit_pending(id));
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        mux.shutdown();
+    }
+
+    /// Claude takes input in the order it was written: a submit of a later
+    /// send leaves the earlier ones for no submit.
+    #[tokio::test]
+    async fn a_submit_drops_the_sends_written_before_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        entered(&mut mux, id, "first");
+        entered(&mut mux, id, "second");
+        assert!(opens_as_sent(&mut mux, id, "p1", "second"));
+        assert!(!opens_as_sent(&mut mux, id, "p2", "first"));
+        mux.shutdown();
+    }
+
+    /// A paste binds the submit claude makes of it, as claude rewrites it:
+    /// tabs as spaces, CRLF as LF, the end trimmed, a long paste wrapped in
+    /// tags, an ESC as the paste writes it, and pastes one Enter submits run
+    /// together (each pair measured on claude 2.1.346).
+    #[tokio::test]
+    async fn a_paste_binds_the_submit_claude_makes_of_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        let long: String = (0..60).map(|n| format!("pi line {n}\n")).collect();
+        let wrapped = format!(
+            "Reply with exactly: omicron\n\n<pasted_content id=\"c52e\">\n{}\n</pasted_content id=\"c52e\">",
+            long.trim_end()
+        );
+        let cases: [(&[&str], &str); 5] = [
+            (
+                &["Reply\twith  x\r\nsecond  \n"],
+                "Reply    with  x\nsecond",
+            ),
+            (&["   lead"], "   lead"),
+            (&["Reply with exactly: omicron", &long], &wrapped),
+            (&["key \x1b[A"], "key \u{241b}[A"),
+            (
+                &["and also: kappa", "Reply with exactly: iota"],
+                "and also: kappaReply with exactly: iota",
+            ),
+        ];
+        for (n, (pastes, prompt)) in cases.into_iter().enumerate() {
+            let waiters: Vec<_> = pastes
+                .iter()
+                .map(|paste| {
+                    let (tx, rx) = oneshot::channel();
+                    mux.begin_send_keys_if(id, paste, true, when(&["idle", "working"], None), tx);
+                    rx
+                })
+                .collect();
+            assert!(mux.submit_pending(id), "case {n}");
+            submitted(&mut mux, id, &format!("p{n}"), prompt);
+            assert!(!mux.submit_pending(id), "case {n}");
+            for mut rx in waiters {
+                assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok), "case {n}");
+            }
+        }
+        mux.shutdown();
+    }
+
+    /// A send whose turn was reconciled as lost binds no later submit.
+    #[tokio::test]
+    async fn a_reconciled_turn_takes_its_sends() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        entered(&mut mux, id, "lost");
+        pump_for(&mut mux, Duration::from_millis(200));
+        mux.poll_lost_turns();
+        mux.lost_turn_probe
+            .get_mut(&id)
+            .unwrap()
+            .age_out_quiescence();
+        mux.age_out_prompt_effect(id);
+        mux.poll_lost_turns();
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+
+        submitted(&mut mux, id, "p1", "lost");
+        assert!(mux.worker_watched(id), "the submit bound the lost send");
+        mux.shutdown();
+    }
+
+    /// A paste whose Enter was given up binds no later submit.
+    #[tokio::test]
+    async fn a_given_up_enter_takes_its_paste() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        let (tx, mut rx) = oneshot::channel();
+        let either = when(&["idle", "working"], None);
+        mux.begin_send_if(id, "held", true, either, tx, Submission::TaskEnvelope);
+        show_menu(&mut mux, id);
+        mux.held_enters_overdue();
+        mux.poll_pending_submits();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ControlResponse::Unsubmitted { .. })
+        ));
+
+        assert!(!opens_as_sent(&mut mux, id, "p1", "held"));
+        mux.shutdown();
+    }
+
+    /// A paste whose Enter was dropped when the agent went back to booting
+    /// binds no later submit.
+    #[tokio::test]
+    async fn a_dropped_enter_takes_its_paste() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        let (tx, _rx) = oneshot::channel();
+        let either = when(&["idle", "working"], None);
+        mux.begin_send_if(id, "unseen", true, either, tx, Submission::TaskEnvelope);
+        bracket_mode(&mut mux, id, false);
+        mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Spawning;
+        McpToolSurface::send_keys(&mut mux, id, "held", true).unwrap();
+        assert!(matches!(
+            mux.pending_submits
+                .iter()
+                .find(|s| s.panel == id)
+                .map(|s| &s.stage),
+            Some(SubmitStage::Booting(_))
+        ));
+
+        submitted(&mut mux, id, "p1", "unseen");
+        assert!(mux.worker_watched(id), "the submit bound the dropped paste");
         mux.shutdown();
     }
 
