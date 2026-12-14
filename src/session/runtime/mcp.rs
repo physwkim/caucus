@@ -702,7 +702,7 @@ impl Multiplexer {
                             let p = self.panels.iter().find(|p| p.id == panel);
                             p.map_or(0, |p| p.capture().total_turns())
                         });
-                        if turn.is_some() || opened.watch {
+                        if turn.is_some() || opened.watch.is_some() {
                             let watch = opened.watch;
                             self.pasted_turn
                                 .insert(panel, super::input::PastedTurn { turn, watch });
@@ -1671,7 +1671,7 @@ mod tests {
         bracket(&mut mux, id);
         for watched in [false, true] {
             if watched {
-                assert!(mux.arm_worker_watch(id));
+                assert!(mux.arm_worker_watch(id).is_some());
             }
             let (tx, _rx) = oneshot::channel();
             mux.begin_send_keys(id, "pasted", true, None, tx);
@@ -1704,6 +1704,34 @@ mod tests {
         take_line(&mut mux, id);
         assert!(!mux.worker_watched(id), "the taken paste's watch stayed");
         assert_eq!(state_of(&mux, id), PanelState::Working);
+        mux.shutdown();
+    }
+
+    /// A taken paste disarms only the watch it armed: once main has
+    /// configured that watch it is main's, and stays with its options.
+    #[tokio::test]
+    async fn a_taken_paste_leaves_a_watch_main_configured() {
+        use crate::mcp::ReadPanelMode;
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        mux.main_panel_id = Some(PanelId::new());
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let panel = mux.panels.iter_mut().find(|p| p.id == id).unwrap();
+        panel.begin_turn();
+        panel.state = PanelState::Working;
+
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_keys(id, "pasted", true, None, tx);
+        assert!(mux.worker_watched(id), "the paste armed it");
+        let mode = Some(ReadPanelMode::SinceLastTurn);
+        mux.queue_tasks(id, Vec::new(), mode, None, None);
+        take_line(&mut mux, id);
+        assert!(
+            mux.worker_watched(id),
+            "main's watch went with the taken paste"
+        );
+        assert_eq!(mux.watches[0].read_mode, ReadPanelMode::SinceLastTurn);
         mux.shutdown();
     }
 

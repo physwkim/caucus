@@ -1236,7 +1236,8 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
   눌렀든 그 send의 Enter다. 다른 키나 paste(Alt-Enter, Ctrl-J, 화살표, Forward Delete,
   Esc까지 모두)는 줄을 통째로 사용자에게 넘긴다: send는 `Unsubmitted`로 답하고, lane은
   `Note::Dropped`를 내어 그 marker 기록을 지우고 그 paste가 연 턴을 닫고, 그 paste가
-  무장한 watch를 거둔다. Ctrl-C는 줄을
+  무장한 watch를 거둔다 — 그 watch만, id로(`WatchId`): main이 그 뒤 `queue_tasks`로
+  설정한 watch는 새 id를 받아 main의 것이 되므로 남는다. Ctrl-C는 줄을
   지우고 send를 `Interrupted`로 답하며 같은 note를 낸다. 선택 메뉴가 떠 있는 동안의
   키는 메뉴에 답하고 줄은 그대로 둔다. Enter 없는 send는 쓴 글을 사용자에게 넘긴다.
   키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다. 사용자가 친 글 위에는 붙인다: send는

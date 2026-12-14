@@ -156,8 +156,8 @@ impl LostTurnProbe {
 pub(super) struct Opened {
     /// The panel went `Working` by it.
     pub(super) working: bool,
-    /// It armed the panel's watch.
-    pub(super) watch: bool,
+    /// The panel's watch it armed.
+    pub(super) watch: Option<super::rounds::WatchId>,
 }
 
 /// What a paste whose Enter is owed opened ([`Multiplexer::pasted_turn`]).
@@ -166,8 +166,8 @@ pub(super) struct PastedTurn {
     /// The panel's capture count once the turn it opened was open; `None`
     /// when the panel was working already.
     pub(super) turn: Option<usize>,
-    /// It armed the panel's watch.
-    pub(super) watch: bool,
+    /// The panel's watch it armed.
+    pub(super) watch: Option<super::rounds::WatchId>,
 }
 
 /// What a submitted line is, for [`Multiplexer::open_turn`].
@@ -1081,7 +1081,9 @@ impl Multiplexer {
         // same work twice.
         Opened {
             working: opened,
-            watch: kind == Submission::Work && self.arm_worker_watch(panel_id),
+            watch: (kind == Submission::Work)
+                .then(|| self.arm_worker_watch(panel_id))
+                .flatten(),
         }
     }
 
@@ -1093,8 +1095,8 @@ impl Multiplexer {
         let Some(pasted) = self.pasted_turn.remove(&panel_id) else {
             return;
         };
-        if pasted.watch {
-            self.disarm_worker_watch(panel_id);
+        if let Some(watch) = pasted.watch {
+            self.disarm_worker_watch(watch);
         }
         let Some(turns) = pasted.turn else {
             return;

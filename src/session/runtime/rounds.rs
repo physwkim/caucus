@@ -369,6 +369,9 @@ fn label_contains_kw(label: &str, keyword: &str) -> bool {
 /// settles, and delivering it *removes* its watch — which is what makes
 /// exactly-once (Invariant I-10) hold by construction rather than by ledger.
 pub(super) struct WorkerWatch {
+    /// Who armed it, as the one who may disarm it
+    /// ([`Multiplexer::disarm_worker_watch`]).
+    id: WatchId,
     /// The one panel this watch owns, and the whole of its identity — there is
     /// no round, no group, and no handle. caucus arms one
     /// ([`Multiplexer::arm_worker_watch`]) the instant it hands this panel a
@@ -455,6 +458,18 @@ pub(super) struct WorkerWatch {
     /// ([`push_panel_auto_answers`]) so the main worker sees which forks were
     /// resolved on its behalf, without ever being interrupted.
     auto_answers: Vec<AutoAnswerRecord>,
+}
+
+/// One arming of a [`WorkerWatch`]: a paste whose line the user takes
+/// disarms only the watch it armed, never one main configured since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WatchId(u64);
+
+impl WatchId {
+    fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 impl WorkerWatch {
@@ -587,6 +602,9 @@ impl Multiplexer {
                 "caucus has no main panel to deliver to, so it cannot watch a worker",
             );
         };
+        // Configured, it is main's: the paste that armed it no longer may
+        // disarm it.
+        w.id = WatchId::next();
         w.backlog.extend(tasks);
         if let Some(mode) = read_mode {
             w.read_mode = mode;
@@ -637,12 +655,12 @@ impl Multiplexer {
     /// removes the watch, and this fresh prompt arms a new one. That re-arm is
     /// what makes the loop continuous — main hears about task 2 the same way it
     /// heard about task 1, without registering anything in between.
-    pub(super) fn arm_worker_watch(&mut self, panel: PanelId) -> bool {
-        let Some(main) = self.main_panel_id else {
-            return false;
-        };
+    ///
+    /// Answers the watch it armed.
+    pub(super) fn arm_worker_watch(&mut self, panel: PanelId) -> Option<WatchId> {
+        let main = self.main_panel_id?;
         if panel == main || self.worker_watched(panel) {
-            return false;
+            return None;
         }
         let budget = Duration::from_secs(
             self.config
@@ -656,7 +674,9 @@ impl Multiplexer {
             .find(|p| p.id == panel)
             .map(|p| p.grid().generation())
             .unwrap_or_default();
+        let id = WatchId::next();
         self.watches.push(WorkerWatch {
+            id,
             panel,
             settled: None,
             backlog: VecDeque::new(),
@@ -670,16 +690,16 @@ impl Multiplexer {
             auto_answers: Vec::new(),
         });
         self.persist_watches();
-        true
+        Some(id)
     }
 
-    /// Drop the watch [`Multiplexer::arm_worker_watch`] armed for a prompt
-    /// that was never submitted, unless it has since taken work of its own:
-    /// a backlog to feed, or a settled turn.
-    pub(super) fn disarm_worker_watch(&mut self, panel: PanelId) {
+    /// Drop watch `id`, which [`Multiplexer::arm_worker_watch`] armed for a
+    /// prompt that was never submitted, unless it has since taken work of its
+    /// own: a backlog to feed, or a settled turn.
+    pub(super) fn disarm_worker_watch(&mut self, id: WatchId) {
         let before = self.watches.len();
         self.watches
-            .retain(|w| w.panel != panel || w.settled.is_some() || !w.backlog.is_empty());
+            .retain(|w| w.id != id || w.settled.is_some() || !w.backlog.is_empty());
         if self.watches.len() != before {
             self.persist_watches();
         }
@@ -2408,6 +2428,7 @@ mod tests {
         // live path builds.
         let settled = (!captured.is_empty()).then_some(Settled::In(PanelState::Idle));
         WorkerWatch {
+            id: WatchId::next(),
             panel,
             settled,
             backlog,
@@ -2514,7 +2535,7 @@ mod tests {
         let root = mux.session.root_dir.clone();
         crate::agent::manifest::record_prompt_delivered(&mut manifest, &root).unwrap();
         mux.manifests.insert(codex, manifest);
-        assert!(mux.arm_worker_watch(codex));
+        assert!(mux.arm_worker_watch(codex).is_some());
 
         mux.handle_signal(TurnSignal::now(
             mux.session.id,
