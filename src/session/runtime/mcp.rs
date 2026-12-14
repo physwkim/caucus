@@ -2914,9 +2914,9 @@ mod tests {
         mux.shutdown();
     }
 
-    /// Finding 1: on a hooked panel a `/compact` whose own hook never comes
-    /// ends at the next hook of its claude, here its Stop, and slash
-    /// commands are written to it again.
+    /// On a hooked panel a `/compact` whose own hook never comes ends at the
+    /// next hook of its claude, here its Stop, and slash commands are written
+    /// to it again.
     #[tokio::test]
     async fn a_hooked_command_whose_hook_never_comes_ends_at_the_next_hook() {
         let tmp = TempDir::new().unwrap();

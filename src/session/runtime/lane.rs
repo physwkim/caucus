@@ -1382,9 +1382,9 @@ mod tests {
             assert!(lane.is_empty());
         }
 
-        /// Finding 1: a claude's local command whose own hook never
-        /// comes still ends, by a later hook of its claude, a written Esc or
-        /// Ctrl-C, or its time limit, and slash commands go through again.
+        /// A claude's local command whose own hook never comes still ends,
+        /// by a later hook of its claude, a written Esc or Ctrl-C, or its
+        /// time limit, and slash commands go through again.
         #[test]
         fn a_claudes_command_without_its_hook_still_ends() {
             let (t0, v) = (Instant::now(), view());
@@ -1600,9 +1600,9 @@ mod tests {
             );
         }
 
-        /// Finding 6: a send waits while the user is typing into its panel,
-        /// whatever the panel, and is written once they stop; a send that
-        /// cannot wait is refused.
+        /// A send waits while the user is typing into its panel, whatever the
+        /// panel, and is written once they stop; a send that cannot wait is
+        /// refused.
         #[test]
         fn a_send_waits_while_the_user_types_into_its_panel() {
             let (t0, mut v) = (Instant::now(), view());

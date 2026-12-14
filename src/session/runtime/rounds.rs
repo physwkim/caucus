@@ -4870,8 +4870,8 @@ mod tests {
         mux.shutdown();
     }
 
-    /// Finding 6: a notice to a panel other than main is held while the user
-    /// types into that panel, as main's is, and delivered once they stop.
+    /// A notice to a panel other than main is held while the user types into
+    /// that panel, as main's is, and delivered once they stop.
     #[tokio::test]
     async fn a_notice_to_a_worker_waits_while_the_user_types_into_it() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
