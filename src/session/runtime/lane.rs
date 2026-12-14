@@ -61,7 +61,8 @@
 //! screen: caucus's own text, or anything the user typed or recalled since
 //! the last submit. A bare Enter on a line known to be empty counts nothing.
 //! Of keys only a bare `\r` submits: an ESC-prefixed one (Alt-Enter), Ctrl-J
-//! and `\n` add a line to the input.
+//! and `\n` add a line to the input. A user paste the agent takes without
+//! paste mode is keys: each `\r` in it submits the line before it.
 //!
 //! **Time limits.** A send waiting for its agent to start is timed out
 //! [`START_LIMIT`] after it was accepted. Once the agent has started, only
@@ -448,6 +449,29 @@ enum KeyEffect {
     Edit,
     /// Moves, scrolls or escapes without changing the line.
     Move,
+}
+
+/// Whether a key the user types submits the input line.
+pub(crate) fn submits(bytes: &[u8]) -> bool {
+    matches!(key_effect(bytes), KeyEffect::Submit)
+}
+
+/// A paste as the keys a terminal without paste mode takes it as: each
+/// `\r` alone, and the runs between.
+fn keys(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut keys = Vec::new();
+    for run in bytes.split_inclusive(|&b| b == b'\r') {
+        match run.split_last() {
+            Some((b'\r', text)) => {
+                if !text.is_empty() {
+                    keys.push(text);
+                }
+                keys.push(&b"\r"[..]);
+            }
+            _ => keys.push(run),
+        }
+    }
+    keys
 }
 
 fn key_effect(bytes: &[u8]) -> KeyEffect {
@@ -898,8 +922,9 @@ impl Lane {
             text.into()
         };
         if !view.bracketed {
-            // Without paste mode its newlines are keys.
-            self.write_key(None, text.as_bytes().to_vec(), view, out);
+            for key in keys(text.as_bytes()) {
+                self.write_key(None, key.to_vec(), view, out);
+            }
             return;
         }
         if !text.is_empty() {
@@ -1316,6 +1341,32 @@ mod tests {
                 marks_local(&writes),
                 "not marked by the Enter that submits it"
             );
+        }
+
+        /// Without paste mode a user paste is keys: each `\r` in it submits
+        /// the line before it, and counts it.
+        #[test]
+        fn an_unbracketed_user_paste_submits_at_each_cr() {
+            let (t0, mut v) = (Instant::now(), view());
+            (v.bracketed, v.claude) = (false, false);
+            let paste = Event::Paste {
+                text: "run the tests\rand report\r".into(),
+            };
+            let (lane, writes, _) = go(Lane::default(), paste, t0, &v);
+            let keys: Vec<_> = writes
+                .iter()
+                .map(|w| (w.bytes.clone(), counts(w)))
+                .collect();
+            assert_eq!(
+                keys,
+                [
+                    (b"run the tests".to_vec(), false),
+                    (b"\r".to_vec(), true),
+                    (b"and report".to_vec(), false),
+                    (b"\r".to_vec(), true),
+                ]
+            );
+            assert!(lane.is_empty());
         }
 
         /// An envelope queued behind an Enter is checked for readiness when

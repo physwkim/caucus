@@ -1244,6 +1244,9 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   포기함)는 broadcast를 부른 패널에 `[caucus]` notice로 알린다(`PanelNotice::Undelivered`).
   부른 패널은 호출 줄의 `caller`다: `mcp-serve --caller <panel>`이 자기 호출마다 찍는다.
   caller가 없으면(사용자의 `caucus ctl`) 로그에 남기고, main에 기본으로 보내지 않는다.
+- **사용자 paste는 paste mode가 꺼져 있으면 키다**: 에이전트가 bracketed paste를 켜지
+  않은 패널에 사용자가 붙여 넣은 글은 `\r`마다 끊어 키로 쓴다 — `\r` 하나는 그 앞 줄의
+  제출, 나머지는 편집. 키 하나의 `\r` 규칙(`lane::submits`)과 같은 판정이다.
 - **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
   id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 다른 키가 그것을
   제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음) — 패널을 hook에 올리는

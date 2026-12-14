@@ -262,14 +262,22 @@ impl Model {
                 } else {
                     text
                 };
-                self.key(
-                    None,
-                    text.as_bytes(),
-                    What::Paste,
-                    view,
-                    &mut writes,
-                    &mut answers,
-                )
+                // Keys: each `\r` alone, and the text between.
+                let mut run = Vec::new();
+                for &byte in text.as_bytes() {
+                    if byte != b'\r' {
+                        run.push(byte);
+                        continue;
+                    }
+                    if !run.is_empty() {
+                        let typed = std::mem::take(&mut run);
+                        self.key(None, &typed, What::Paste, view, &mut writes, &mut answers);
+                    }
+                    self.key(None, b"\r", What::Paste, view, &mut writes, &mut answers);
+                }
+                if !run.is_empty() {
+                    self.key(None, &run, What::Paste, view, &mut writes, &mut answers);
+                }
             }
             Event::Paste { text } => {
                 if !text.is_empty() {
@@ -543,6 +551,17 @@ const TEXTS: &[&str] = &[
     "two\nlines",
     "esc \x1b[201~ inside",
 ];
+/// What the user pastes: keys without paste mode, so `\r` submits.
+const PASTES: &[&str] = &[
+    "",
+    "fix it",
+    "two\nlines",
+    "go\r",
+    "first\rsecond\r",
+    "\r",
+    "/compact\r",
+    "esc \x1b[201~ inside",
+];
 const KEYS: &[&[u8]] = &[
     b"\r", b"a", b"\x03", b"\x1b[A", b"\x1b[5~", b"\x1b", b"\n", b"\x1b\r", b"\x7f",
 ];
@@ -600,6 +619,8 @@ struct GenStep {
     start: bool,
     idle: bool,
     local: bool,
+    /// Paste mode off for this step, even on a claude.
+    plain: bool,
     chooser: bool,
     ready: bool,
     exit: bool,
@@ -626,7 +647,7 @@ fn gen_event() -> impl Strategy<Value = Gen> {
         1 => Just(Gen::Interrupt),
         1 => Just(Gen::Pick),
         2 => (0..KEYS.len()).prop_map(|key| Gen::User { key }),
-        1 => (0..TEXTS.len()).prop_map(|text| Gen::Paste { text }),
+        2 => (0..PASTES.len()).prop_map(|text| Gen::Paste { text }),
         1 => (0u8..3).prop_map(Gen::Hook),
         4 => Just(Gen::Tick),
     ]
@@ -639,17 +660,19 @@ fn gen_step() -> impl Strategy<Value = GenStep> {
         prop::bool::weighted(0.3),
         prop::bool::weighted(0.5),
         prop::bool::weighted(0.2),
+        prop::bool::weighted(0.15),
         prop::bool::weighted(0.25),
         prop::bool::weighted(0.7),
         prop::bool::weighted(0.02),
     )
         .prop_map(
-            |(advance, event, start, idle, local, chooser, ready, exit)| GenStep {
+            |(advance, event, start, idle, local, plain, chooser, ready, exit)| GenStep {
                 advance,
                 event,
                 start,
                 idle,
                 local,
+                plain,
                 chooser,
                 ready,
                 exit,
@@ -999,7 +1022,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
                 Presence::Live
             },
             starting: !started,
-            bracketed: started && (claude || paste_mode),
+            bracketed: started && (claude || paste_mode) && !step_gen.plain,
             claude,
             idle: started && step_gen.idle,
             local_command: step_gen.local,
@@ -1044,7 +1067,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
                 bytes: KEYS[*key].to_vec(),
             },
             Gen::Paste { text } => Event::Paste {
-                text: TEXTS[*text].to_owned(),
+                text: PASTES[*text].to_owned(),
             },
             Gen::Hook(which) => {
                 let marker = match which {

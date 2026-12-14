@@ -177,7 +177,7 @@ impl Multiplexer {
         self.view_epoch = self.view_epoch.wrapping_add(1);
         match self.focus.route(key) {
             InputAction::ToPanel { panel, bytes } => {
-                let submit = bytes.contains(&b'\r') || bytes.contains(&b'\n');
+                let submit = super::lane::submits(&bytes);
                 // A non-submit keystroke to the main panel means the user may
                 // be composing an un-submitted line: open the compose hold so a
                 // round delivery never lands mid-line (see `poll_worker_watches`
