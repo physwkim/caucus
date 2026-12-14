@@ -23,6 +23,7 @@ pub mod render;
 pub mod role;
 pub mod session;
 pub mod signal;
+pub mod task_cli;
 pub mod term;
 pub mod tui;
 pub mod worktree;

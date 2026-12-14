@@ -1538,6 +1538,10 @@ caucus signal post --sock <s> --session <id> --panel <id> --kind stop
 caucus signal note [--kind progress|artifact|question] <body>
                                     # sub-agent가 턴 중에 호출 (§7.5). sock/session/
                                     # panel은 CAUCUS_* env에서 기본값
+caucus task update <id> --state <state> [--text <line>] [--artifact <text>]... [--artifact-file <path>]...
+                                    # 맡은 A2A Task를 보고 (§13.7). 제어 소켓의
+                                    # task_update를 CAUCUS_PANEL_ID로 부른다.
+                                    # 거부되면 2, 소켓에 못 닿으면 3
 
 caucus mcp-serve --control-sock <p> # main worker용 stdio MCP 서버
                                     # (main worker의 Claude Code가 spawn, 내부용)

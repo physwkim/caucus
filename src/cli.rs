@@ -112,6 +112,9 @@ pub enum Command {
     /// Inspect role definitions.
     #[command(subcommand)]
     Role(RoleCommand),
+    /// Report on an A2A task caucus handed this panel.
+    #[command(subcommand)]
+    Task(TaskCommand),
     /// Sub-host side of remote panels. Run by a main caucus over `ssh`, not
     /// by a human.
     #[command(subcommand)]
@@ -178,6 +181,68 @@ pub enum Command {
 pub enum OutputFormat {
     Text,
     Json,
+}
+
+/// `caucus task ...` — a panel's side of the A2A tasks it is handed
+/// (`docs/design.md` §13.7).
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Report a task's state, with a one-line status and artifacts. Run by
+    /// the panel's agent from its own shell: the panel and session come
+    /// from the `CAUCUS_*` env caucus injects, so the agent just runs
+    /// `caucus task update <id> --state completed --text "…"`. Exits 2 when
+    /// caucus refuses the report, 3 when its control socket cannot be
+    /// reached.
+    Update {
+        /// The task id, from the `[task <id> from …]` message.
+        task: String,
+        /// The state to report.
+        #[arg(long, value_enum)]
+        state: TaskStateArg,
+        /// One line on where the task stands — the answer, the question, the
+        /// reason.
+        #[arg(long)]
+        text: Option<String>,
+        /// A text artifact; repeat for more.
+        #[arg(long = "artifact")]
+        artifacts: Vec<String>,
+        /// A UTF-8 file sent as a text artifact; repeat for more.
+        #[arg(long = "artifact-file")]
+        artifact_files: Vec<PathBuf>,
+        /// Control socket path; overrides `--session`.
+        #[arg(long)]
+        sock: Option<PathBuf>,
+        /// Session whose control socket to call (`CAUCUS_SESSION_ID`).
+        #[arg(long, env = "CAUCUS_SESSION_ID")]
+        session: Option<String>,
+        /// The reporting panel (`CAUCUS_PANEL_ID`).
+        #[arg(long, env = "CAUCUS_PANEL_ID")]
+        panel: String,
+    },
+}
+
+/// The states an assignee reports (`caucus task update --state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TaskStateArg {
+    Working,
+    InputRequired,
+    AuthRequired,
+    Completed,
+    Failed,
+    Rejected,
+}
+
+impl From<TaskStateArg> for crate::a2a::model::TaskState {
+    fn from(s: TaskStateArg) -> Self {
+        match s {
+            TaskStateArg::Working => Self::Working,
+            TaskStateArg::InputRequired => Self::InputRequired,
+            TaskStateArg::AuthRequired => Self::AuthRequired,
+            TaskStateArg::Completed => Self::Completed,
+            TaskStateArg::Failed => Self::Failed,
+            TaskStateArg::Rejected => Self::Rejected,
+        }
+    }
 }
 
 /// `caucus signal ...` — the turn-signal hook client.
@@ -418,6 +483,27 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::Task(TaskCommand::Update {
+            task,
+            state,
+            text,
+            artifacts,
+            artifact_files,
+            sock,
+            session,
+            panel,
+        })) => run_task_update(
+            crate::task_cli::Update {
+                task,
+                state: state.into(),
+                text,
+                artifacts,
+                files: artifact_files,
+            },
+            sock,
+            session,
+            panel,
+        ),
         Some(Command::McpServe { control_sock }) => run_mcp_serve(&control_sock),
         Some(Command::Ctl {
             sock,
@@ -443,6 +529,51 @@ fn run_mcp_serve(control_sock: &std::path::Path) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `caucus task update <id> --state … [--text …] [--artifact …]… [--artifact-file …]…`.
+fn run_task_update(
+    update: crate::task_cli::Update,
+    sock: Option<PathBuf>,
+    session: Option<String>,
+    panel: String,
+) -> Result<ExitCode> {
+    let Some(sock) = control_sock(sock, session, "caucus task update") else {
+        return Ok(ExitCode::from(EXIT_USER_ERROR));
+    };
+    match crate::task_cli::run(&sock, &panel, &update) {
+        Ok(task) => {
+            println!("task {} is {}", task.id, task.status.state.words());
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(crate::task_cli::Failure::Refused(message)) => {
+            eprintln!("caucus task update: {message}");
+            Ok(ExitCode::from(EXIT_USER_ERROR))
+        }
+        Err(crate::task_cli::Failure::Unreachable(message)) => {
+            eprintln!("caucus task update: {message}");
+            Ok(ExitCode::from(EXIT_ENV_ERROR))
+        }
+    }
+}
+
+/// The control socket `--sock` names, or else `--session`'s; `None` (with
+/// the reason printed under `command`) when neither is usable.
+fn control_sock(sock: Option<PathBuf>, session: Option<String>, command: &str) -> Option<PathBuf> {
+    match (sock, session) {
+        (Some(sock), _) => Some(sock),
+        (None, Some(session)) => match SessionId::from_str(&session) {
+            Ok(session) => Some(crate::session::runtime::control_socket_path(session)),
+            Err(err) => {
+                eprintln!("{command}: invalid --session id '{session}': {err}");
+                None
+            }
+        },
+        (None, None) => {
+            eprintln!("{command}: pass --sock or --session (or set CAUCUS_SESSION_ID)");
+            None
+        }
+    }
+}
+
 /// `caucus ctl [--sock P | --session ID] [--id ID] [--caller PANEL] <method> [params]`.
 fn run_ctl(
     sock: Option<PathBuf>,
@@ -452,19 +583,8 @@ fn run_ctl(
     method: String,
     params: Option<String>,
 ) -> Result<ExitCode> {
-    let sock = match (sock, session) {
-        (Some(sock), _) => sock,
-        (None, Some(session)) => match SessionId::from_str(&session) {
-            Ok(session) => crate::session::runtime::control_socket_path(session),
-            Err(err) => {
-                eprintln!("caucus ctl: invalid --session id '{session}': {err}");
-                return Ok(ExitCode::from(EXIT_USER_ERROR));
-            }
-        },
-        (None, None) => {
-            eprintln!("caucus ctl: pass --sock or --session (or set CAUCUS_SESSION_ID)");
-            return Ok(ExitCode::from(EXIT_USER_ERROR));
-        }
+    let Some(sock) = control_sock(sock, session, "caucus ctl") else {
+        return Ok(ExitCode::from(EXIT_USER_ERROR));
     };
     let params = match params.as_deref().map(serde_json::from_str) {
         None => serde_json::Value::Null,
@@ -939,6 +1059,59 @@ mod tests {
     /// identity flag alongside `--discover` conflicts, and omitting both
     /// `--discover` and the identity flags is an error — the clap wiring the
     /// dispatch's `expect`s rely on.
+    /// `task update` reads the kebab-case state, repeats artifacts in order,
+    /// and takes the panel from the command line (or `CAUCUS_PANEL_ID`).
+    #[test]
+    fn task_update_parses_state_and_repeated_artifacts() {
+        let cli = Cli::try_parse_from([
+            "caucus",
+            "task",
+            "update",
+            "t-1",
+            "--state",
+            "input-required",
+            "--text",
+            "which branch?",
+            "--artifact",
+            "a",
+            "--artifact",
+            "b",
+            "--artifact-file",
+            "r.md",
+            "--panel",
+            "p",
+            "--sock",
+            "/tmp/c.sock",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Task(TaskCommand::Update {
+                task,
+                state,
+                text,
+                artifacts,
+                artifact_files,
+                panel,
+                ..
+            })) => {
+                assert_eq!(task, "t-1");
+                assert_eq!(state, TaskStateArg::InputRequired);
+                assert_eq!(text.as_deref(), Some("which branch?"));
+                assert_eq!(artifacts, ["a", "b"]);
+                assert_eq!(artifact_files, [PathBuf::from("r.md")]);
+                assert_eq!(panel, "p");
+            }
+            other => panic!("expected task update, got {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "caucus", "task", "update", "t", "--state", "canceled", "--panel", "p"
+            ])
+            .is_err(),
+            "an assignee cannot report canceled"
+        );
+    }
+
     #[test]
     fn signal_post_discover_parses_and_excludes_identity_flags() {
         let cli = Cli::try_parse_from(["caucus", "signal", "post", "--discover", "--kind", "stop"])
