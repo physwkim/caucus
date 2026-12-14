@@ -44,7 +44,8 @@
 //! | (copy mode) `y` / `Enter` | copy the selection (OSC 52) and exit    |
 //! | (copy mode) `Esc`         | cancel copy mode                        |
 //! | (pager open) `Esc` / `q`  | exit the scrollback pager               |
-//! | scroll wheel up / down    | a `PageUp` / `PageDown` keypress — no mapping of its own |
+//! | scroll wheel up           | open the scrollback pager (never sent to a panel) |
+//! | (pager open) wheel up / down | `PgUp` / `PgDn`                      |
 //! | `Ctrl-A` then `Ctrl-A`    | send a literal `Ctrl-A` to the panel    |
 //! | any other key             | forwarded to the focused panel's PTY    |
 //! | `Ctrl-C`                  | forwarded to the focused panel (§0 #11) |
@@ -376,6 +377,38 @@ impl FocusRouter {
     /// unrecognised key after the prefix is dropped (the prefix is consumed
     /// either way). Otherwise the key is encoded to terminal bytes and
     /// forwarded to the focused panel.
+    /// A wheel notch, up or down. The wheel is caucus's own and never
+    /// reaches a panel, so it never takes a panel's input line: while the
+    /// close prompt or the pager holds input it is that modal's `PageUp` /
+    /// `PageDown`; in the live view a notch up opens the pager on the focused
+    /// panel, as tmux's opens copy mode, and a notch down does nothing.
+    pub fn route_wheel(&self, up: bool) -> Option<CaucusCommand> {
+        let code = if up {
+            KeyCode::PageUp
+        } else {
+            KeyCode::PageDown
+        };
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        if self.confirm_open {
+            return confirm_command(&key);
+        }
+        if self.scroll_open {
+            return self.pager_command(&key);
+        }
+        (up && self.focused.is_some()).then_some(CaucusCommand::EnterScroll)
+    }
+
+    /// What `key` does in the open pager, by its sub-mode.
+    fn pager_command(&self, key: &KeyEvent) -> Option<CaucusCommand> {
+        if self.scroll_searching {
+            search_input_command(key)
+        } else if self.scroll_copying {
+            copy_input_command(key)
+        } else {
+            scroll_command(key)
+        }
+    }
+
     pub fn route(&mut self, key: KeyEvent) -> InputAction {
         // The close-panel confirm prompt is modal and takes precedence over
         // everything (including the prefix): `y` confirms, `n`/`Esc`/`Ctrl-C`
@@ -392,14 +425,10 @@ impl FocusRouter {
         // the read-only transcript overlay, which passes input through). Its `/`
         // search sub-mode reroutes keystrokes to the query input line.
         if self.scroll_open {
-            let cmd = if self.scroll_searching {
-                search_input_command(&key)
-            } else if self.scroll_copying {
-                copy_input_command(&key)
-            } else {
-                scroll_command(&key)
-            };
-            return cmd.map(InputAction::Caucus).unwrap_or(InputAction::Ignore);
+            return self
+                .pager_command(&key)
+                .map(InputAction::Caucus)
+                .unwrap_or(InputAction::Ignore);
         }
         if self.prefix_armed {
             self.prefix_armed = false;

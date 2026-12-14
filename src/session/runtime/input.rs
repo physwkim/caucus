@@ -241,26 +241,21 @@ impl Multiplexer {
         );
     }
 
-    /// Apply a mouse event (`docs/design.md` §1). The wheel has no mapping of
-    /// its own: a notch up/down *is* a `PageUp`/`PageDown` keypress, routed
-    /// through the ordinary key path ([`Multiplexer::handle_key`]). Delivered to
-    /// the event loop only when mouse capture is on (`[settings] mouse`).
-    ///
-    /// So in the live view the wheel pages the focused agent's own scrollback —
-    /// the panel program handles `PageUp`/`PageDown` and redraws, so the content
-    /// the user scrolled to is what they see. Caucus's frozen pager is opened
-    /// deliberately (`Ctrl-A [`) and never by a wheel notch; while it *is* open
-    /// the wheel pages it, because that is what the key does there. Every modal
-    /// gate (close-confirm capture, pager capture) comes free from the key
-    /// router. Clicks, drags, and moves have no key equivalent and are ignored.
+    /// Apply a mouse event (`docs/design.md` §1): only a wheel notch does
+    /// anything, as [`crate::input::FocusRouter::route_wheel`] says. The wheel
+    /// never reaches a panel, so it never takes a send's input line. Delivered
+    /// to the event loop only when mouse capture is on (`[settings] mouse`).
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
-        let code = match mouse.kind {
-            MouseEventKind::ScrollUp => KeyCode::PageUp,
-            MouseEventKind::ScrollDown => KeyCode::PageDown,
+        use crossterm::event::MouseEventKind;
+        let up = match mouse.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
             _ => return,
         };
-        self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        if let Some(cmd) = self.focus.route_wheel(up) {
+            self.view_epoch = self.view_epoch.wrapping_add(1);
+            self.apply_command(cmd);
+        }
     }
 
     /// Whether the reserved prefix key is armed (for a status hint).
@@ -2780,70 +2775,6 @@ mod tests {
             16,
             "the confirm modal swallows the wheel"
         );
-    }
-
-    /// From the live view the wheel does NOT open caucus's frozen pager: it
-    /// forwards `PageUp`/`PageDown` to the focused panel so the agent's own
-    /// scrollback moves and stays visible. With nothing focused it is a no-op.
-    #[tokio::test]
-    async fn mouse_wheel_forwards_page_keys_to_the_focused_panel() {
-        use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
-        let at = |kind| MouseEvent {
-            kind,
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        };
-
-        let tmp = TempDir::new().unwrap();
-        let mut mux = mux(&tmp);
-        // Nothing focused → the wheel has nowhere to go (no panic, no pager).
-        mux.handle_mouse(at(MouseEventKind::ScrollUp));
-        assert!(mux.scroll_state().is_none());
-
-        // Focus a `cat` panel: it echoes whatever is written to its PTY, so the
-        // wheel's bytes come back on the panel's own output. An open capture
-        // turn is what records them (`OutputCapture::push` only fills an open
-        // turn), so start one before scrolling.
-        let panel = push_cat_panel(&mut mux, PanelState::Idle);
-        mux.focus.set_focus(Some(panel));
-        mux.panels
-            .iter_mut()
-            .find(|p| p.id == panel)
-            .unwrap()
-            .begin_turn();
-        mux.handle_mouse(at(MouseEventKind::ScrollUp));
-        mux.handle_mouse(at(MouseEventKind::ScrollDown));
-        assert!(
-            mux.scroll_state().is_none(),
-            "the wheel must not open the frozen pager from the live view"
-        );
-
-        // Drain the echo and look for the xterm PageUp / PageDown sequences, in
-        // order. The `[5~` / `[6~` tails are matched rather than the full
-        // `ESC [ 5 ~`, so the assertion holds whether the tty echoes the ESC
-        // byte literally or as `^[` (ECHOCTL).
-        let mut echo = Vec::new();
-        for _ in 0..200 {
-            let p = mux.panels.iter_mut().find(|p| p.id == panel).unwrap();
-            p.pump().unwrap();
-            echo = p.capture().since_last_turn().to_vec();
-            if echo.windows(3).any(|w| w == b"[6~") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let pos_up = echo
-            .windows(3)
-            .position(|w| w == b"[5~")
-            .expect("wheel up must forward the PageUp sequence to the panel");
-        let pos_down = echo
-            .windows(3)
-            .position(|w| w == b"[6~")
-            .expect("wheel down must forward the PageDown sequence to the panel");
-        assert!(pos_up < pos_down, "the wheel keys arrive in the order sent");
-
-        mux.shutdown();
     }
 
     /// A prompt delivered to a *non-main* panel (the usual MCP `send_keys`

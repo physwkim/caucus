@@ -120,7 +120,7 @@ table below shows the default; substitute your prefix for `Ctrl-A`.
 | `Ctrl-A` then `t`             | toggle the transcript overlay            |
 | `Esc` (overlay open)          | hide the transcript overlay              |
 | `Ctrl-A` then `[`             | open the scrollback pager (focused panel) |
-| scroll wheel                  | `PageUp` / `PageDown` — sent to the focused panel, or paged in the pager (mouse capture on) |
+| scroll wheel                  | up opens the scrollback pager; in the pager, `PgUp` / `PgDn` (mouse capture on) |
 | `Ctrl-A` then `Ctrl-A`        | send a literal `Ctrl-A` to the panel     |
 
 The layout modes cycled by `Ctrl-A Space` are **Tiled**, **EvenHorizontal**,
@@ -144,11 +144,11 @@ the selection, then `y`/`Enter` copies it to your clipboard (via OSC 52),
 keys drive scrolling and none reach the panel's PTY — and shows a frozen
 snapshot (the panel keeps running; new output appears after you exit).
 
-The **scroll wheel** (with mouse capture on — the default; the `mouse` setting)
-has no binding of its own: a notch up/down is a `PageUp`/`PageDown` keypress. In
-the live view that goes to the focused panel, so the wheel scrolls the agent's
-own pager and you see what you scrolled to; while the caucus pager is open it
-pages the pager, exactly as the key does.
+The **scroll wheel** (with mouse capture on; the `mouse` setting) belongs to
+caucus and never reaches a panel, so it never disturbs a line caucus is typing.
+In the live view a notch up opens the scrollback pager on the focused panel, as
+tmux's wheel opens copy mode; a notch down does nothing. While the pager is open
+the wheel pages it.
 
 ## MCP tools
 

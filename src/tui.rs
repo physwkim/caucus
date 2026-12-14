@@ -288,7 +288,7 @@ impl TerminalGuard {
     /// newline — see [`Multiplexer::handle_paste`]).
     ///
     /// When `mouse` is set (`[settings] mouse = true`; off by default), also
-    /// capture the mouse so the scroll wheel reaches caucus as `PageUp`/`PageDown`
+    /// capture the mouse so the scroll wheel reaches caucus
     /// ([`Multiplexer::handle_mouse`]). Capture suppresses the terminal's native
     /// drag-to-select, so the default leaves it off to keep native copy working.
     fn enter(mouse: bool) -> Result<Self> {
@@ -761,8 +761,7 @@ async fn event_loop(
             }
             Ok(Ok(Event::Mouse(mouse))) => {
                 // Only delivered when mouse capture is on (`[settings]
-                // mouse`). A wheel notch is routed as a `PageUp`/`PageDown`
-                // keypress — no mapping of its own.
+                // mouse`).
                 mux.handle_mouse(mouse);
             }
             Ok(Ok(Event::Resize(w, h))) => {

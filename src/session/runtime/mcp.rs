@@ -1675,6 +1675,40 @@ mod tests {
         mux.shutdown();
     }
 
+    /// The wheel is caucus's own: in the live view a notch up opens the
+    /// pager and a notch down does nothing, and neither reaches the panel,
+    /// so a send's owed Enter is still owed and submits it.
+    #[tokio::test]
+    async fn the_wheel_opens_the_pager_and_never_takes_a_line() {
+        use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        mux.focus.set_focus(Some(id));
+        let mut sent = send(&mut mux, id, "pasted", true);
+        assert!(mux.submit_pending(id));
+
+        mux.handle_mouse(wheel(MouseEventKind::ScrollDown));
+        assert!(mux.scroll_state().is_none(), "nothing below the live view");
+        mux.handle_mouse(wheel(MouseEventKind::ScrollUp));
+        assert!(mux.scroll_state().is_some(), "a notch up opens the pager");
+        mux.handle_mouse(wheel(MouseEventKind::ScrollUp));
+        assert!(mux.submit_pending(id), "the wheel took the line");
+
+        mux.apply_command(crate::input::CaucusCommand::ExitScroll);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(sent.try_recv(), Ok(ControlResponse::Ok));
+        mux.shutdown();
+    }
+
     /// A bare Enter is a send like any: sent while a paste's Enter is owed,
     /// it waits for that Enter, which answers the paste's send; written then
     /// onto the empty line, it submits nothing.
