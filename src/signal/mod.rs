@@ -18,19 +18,41 @@ use crate::session::id::{PanelId, SendId, SessionId};
 /// What starts the line that ends a text caucus submits to a claude panel:
 /// `[caucus send <id>]`. Claude keeps the line in the submit its hook sees
 /// and in the transcript records of the prompt, so the send is known there
-/// by its id alone.
+/// by its id alone. It counts only at the start of a line, and caucus
+/// writes it nowhere else ([`escape_markers`]).
 const SEND_MARKER: &str = "[caucus send ";
 
-/// `text` ending with the marker line of the send `id`.
+/// `text`, its marker openers escaped, ending with the marker line of the
+/// send `id`.
 pub(crate) fn marked(text: &str, id: SendId) -> String {
-    format!("{text}\n{SEND_MARKER}{id}]")
+    format!("{}\n{SEND_MARKER}{id}]", escape_markers(text))
 }
 
-/// The ids of the send markers in `text`, in order.
+/// `text` with each marker opener in it written `\[caucus send `, as an
+/// envelope opener is, so only caucus starts a marker line.
+pub(crate) fn escape_markers(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(SEND_MARKER) {
+        std::borrow::Cow::Owned(text.replace(SEND_MARKER, &format!("\\{SEND_MARKER}")))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Whether `text` holds a marker opener anywhere, escaped or not.
+pub(crate) fn mentions_sends(text: &str) -> bool {
+    text.contains(SEND_MARKER)
+}
+
+/// The ids of the marker lines in `text`, in order.
 pub(crate) fn send_ids(text: &str) -> Vec<SendId> {
-    text.split(SEND_MARKER)
-        .skip(1)
-        .filter_map(|rest| rest.split_once(']')?.0.parse().ok())
+    text.split('\n')
+        .filter_map(|line| {
+            line.strip_prefix(SEND_MARKER)?
+                .split_once(']')?
+                .0
+                .parse()
+                .ok()
+        })
         .collect()
 }
 

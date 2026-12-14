@@ -1203,8 +1203,9 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   그리고 그때만 caucus는 send에 marker를 달고 기록한다. claude 패널(manifest의
   `agent_cli`가 claude)에 Enter로 제출하는 줄 가운데, 화면에 선택 메뉴·대화상자가
   있을 때 쓴 답(claude는 도구 결과에 남긴다), 로컬 슬래시 커맨드, `!` 셸 줄을 뺀
-  모든 줄이다 — 턴을 도는 슬래시 커맨드도 포함한다. 끝에 marker 줄
-  `[caucus send <id>]`을 단다.
+  모든 줄이다 — 턴을 도는 슬래시 커맨드도 포함한다. marker 줄 `[caucus send <id>]`은
+  줄 맨 앞에 있을 때만 센다. caucus는 claude 패널에 쓰는 글 속의 marker 여는 말을
+  `\[caucus send `로 바꾸므로(`[task`처럼) marker 줄은 caucus가 붙인 것뿐이다.
 - **paste 대기**: 제출하는 줄은 bracketed paste가 켜진 뒤에만 쓴다. 시작 중인
   (`Spawning`) 패널은 모든 agent가, 시작을 지난 claude 패널도 그 모드가 꺼져 있으면
   줄을 차례로 들고 있다 — claude에는 텍스트와 `\r`을 한 번에 쓰지 않는다. 텍스트는

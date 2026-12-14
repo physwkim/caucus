@@ -196,8 +196,8 @@ pub(crate) enum LifecycleHook {
 ///
 /// Reads the hook payload from stdin like [`run`] and lifts the discriminating
 /// field out of it: `trigger` (`manual` / `auto`) for `PostCompact`, `source`
-/// (`startup` / `resume` / `clear` / `compact`) for `SessionStart`, the prompt
-/// and its `prompt_id` for `UserPromptSubmit`. A payload whose field is absent
+/// (`startup` / `resume` / `clear` / `compact`) for `SessionStart`, the send
+/// ids in the prompt and its `prompt_id` for `UserPromptSubmit`. A payload whose field is absent
 /// or (for `trigger`) unknown posts nothing — it does not even open the
 /// socket: with no readable discriminant the runtime could take no decision
 /// from the line, and a hook process must never fail the panel it runs in.
@@ -283,7 +283,7 @@ pub(crate) fn sends_taken(path: &Path) -> Vec<SendId> {
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        if super::send_ids(text).is_empty() {
+        if !super::mentions_sends(text) {
             continue;
         }
         let Ok(record) = serde_json::from_str::<serde_json::Value>(text) else {

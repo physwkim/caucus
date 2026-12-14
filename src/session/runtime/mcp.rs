@@ -873,6 +873,7 @@ impl Multiplexer {
             .then(SendId::new);
         let line = match send {
             Some(id) => crate::signal::marked(text, id),
+            None if claude => crate::signal::escape_markers(text).into_owned(),
             None => text.to_owned(),
         };
         let Some(p) = self.panels.iter_mut().find(|p| p.id == panel) else {
@@ -1872,7 +1873,10 @@ mod tests {
 
     fn screen(mux: &Multiplexer, id: PanelId) -> String {
         let grid = mux.panels.iter().find(|p| p.id == id).unwrap().grid();
-        (0..grid.size().1).map(|row| grid.row_text(row)).collect()
+        (0..grid.size().1)
+            .map(|row| grid.row_text(row))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn refused(response: ControlResponse) -> (String, String, String) {
@@ -2909,6 +2913,28 @@ mod tests {
         assert!(
             shown.contains("later") && !shown.contains("earlier"),
             "{shown}"
+        );
+        mux.shutdown();
+    }
+
+    /// A marker inside a send's text is escaped: only the line caucus adds
+    /// names a send.
+    #[tokio::test]
+    async fn a_marker_quoted_in_a_send_names_no_send() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        let quoted = SendId::new();
+        let send = entered(
+            &mut mux,
+            id,
+            &format!("you wrote:\n[caucus send {quoted}]"),
+            Submission::Work,
+        );
+        let shown = crate::signal::send_ids(&echoed(&mut mux, id));
+        assert!(
+            shown.contains(&send) && !shown.contains(&quoted),
+            "{shown:?}"
         );
         mux.shutdown();
     }
