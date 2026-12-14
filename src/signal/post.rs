@@ -133,9 +133,10 @@ pub(crate) fn run_discover(kind: TurnKind, fired_ns: u64) -> Result<()> {
     Ok(())
 }
 
-/// Run `caucus signal post --discover --kind prompt-submit`: the submit, as
-/// [`run_discover`] posts a Stop, without the prompt's text. It counts for
-/// the panel whose conversation it names, and nothing answers it.
+/// Run `caucus signal post --discover --kind prompt-submit`: the submit,
+/// without the prompt's text, to every socket [`run_discover`] posts a Stop
+/// to. It counts for the panel whose conversation it names; nothing answers
+/// it, so nothing is waited for ([`post_unbound`]).
 pub(crate) fn run_discover_submit(fired_ns: u64) -> Result<()> {
     let mut raw = read_payload()?;
     let Some(LifecycleKind::PromptSubmit { prompt_id, sends }) =
@@ -146,8 +147,34 @@ pub(crate) fn run_discover_submit(fired_ns: u64) -> Result<()> {
     let kind = UnboundKind::PromptSubmit { prompt_id, sends };
     let mut signal = UnboundSignal::now(kind, None, raw);
     signal.fired_ns = Some(fired_ns);
-    broadcast_unbound(&unbound_socks(), &signal);
+    post_unbound(unbound_socks(), &signal, SUBMIT_POST_LIMIT);
     Ok(())
+}
+
+/// Longest an env-less prompt submit holds its claude: the hook fires in
+/// every Claude Code session on the machine, caucus panels or not.
+const SUBMIT_POST_LIMIT: Duration = Duration::from_millis(200);
+
+/// Write `signal` to every socket in `socks` and read nothing back, giving
+/// up after `limit`: the posts run on a thread the process does not wait for
+/// past it, as neither a connect nor a write to a stalled server can be timed.
+fn post_unbound(socks: Vec<std::path::PathBuf>, signal: &UnboundSignal, limit: Duration) {
+    use std::io::Write;
+    let Ok(mut line) = serde_json::to_string(signal) else {
+        return;
+    };
+    line.push('\n');
+    let (done, posted) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for sock in &socks {
+            if let Ok(mut stream) = UnixStream::connect(sock) {
+                let _ = stream.write_all(line.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+        let _ = done.send(());
+    });
+    let _ = posted.recv_timeout(limit);
 }
 
 /// The Claude hook payload on stdin; not JSON reads as `null`.
@@ -1119,6 +1146,54 @@ mod tests {
             ],
             "signal sockets only, sorted; control sockets and strangers excluded"
         );
+    }
+
+    /// An env-less submit waits on no socket: not on a server that takes the
+    /// line and never answers, and not past its limit on one that never even
+    /// takes it.
+    #[test]
+    fn a_submit_post_waits_on_no_socket() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let silent = dir.path().join("caucus-silent.sock");
+        let listener = UnixListener::bind(&silent).unwrap();
+        let (got, line) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut text = String::new();
+            reader.read_line(&mut text).unwrap();
+            got.send(text).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let submit = |payload| {
+            let kind = UnboundKind::PromptSubmit {
+                prompt_id: Some("p1".into()),
+                sends: Vec::new(),
+            };
+            UnboundSignal::now(kind, None, payload)
+        };
+
+        let started = std::time::Instant::now();
+        let signal = submit(serde_json::json!({ "session_id": "conv-x" }));
+        post_unbound(vec![silent], &signal, Duration::from_secs(10));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waited for an answer"
+        );
+        let text = line.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            crate::signal::server::ingest(&text).unwrap(),
+            crate::signal::SignalEvent::Unbound(sig) if sig.kind == signal.kind
+        ));
+
+        let stalled = dir.path().join("caucus-stalled.sock");
+        let _never_accepted = UnixListener::bind(&stalled).unwrap();
+        let big = submit(serde_json::json!({ "pad": "x".repeat(8 << 20) }));
+        let started = std::time::Instant::now();
+        post_unbound(vec![stalled], &big, Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(1), "past its limit");
     }
 
     /// [`broadcast_unbound`] posts to every live socket in the dir, skips a
