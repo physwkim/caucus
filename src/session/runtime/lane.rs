@@ -53,9 +53,12 @@
 //! idle claude that is running no local command and shows no chooser. When
 //! its turn comes and the claude is busy it is refused, never held, so it
 //! never holds up the sends behind it. A hook-closed local command
-//! (`/compact`, `/clear`) runs from the Enter that submits it
-//! ([`Note::Submit`]'s `local`) until its hook arrives or the panel shows its
-//! idle prompt again; a hookless one while its picker or dialog is on screen.
+//! (`/compact`, `/clear`) runs from the `\r` that submits it until one owner
+//! ends it: its hook on a panel whose hooks report its submits
+//! ([`View::hooked`]), a still screen ([`Event::CommandQuiet`]) on any other.
+//! Its hook coming after a still screen ended it closes nothing
+//! ([`Command::Ended`]). A hookless command runs while its picker or dialog
+//! is on screen.
 //!
 //! **Prompt count.** A write counts a prompt ([`Note::Submit`]) only when it
 //! is a `\r` that submits a line known not to be empty, with no chooser on
@@ -163,8 +166,8 @@ pub(crate) struct View {
     pub(crate) claude: bool,
     /// The panel is `idle`.
     pub(crate) idle: bool,
-    /// A local command submitted to it has not finished.
-    pub(crate) local_command: bool,
+    /// Its hooks report its submits: only a hook ends its local command.
+    pub(crate) hooked: bool,
     /// A chooser, prompt or dialog is on screen and takes what is typed.
     pub(crate) chooser: bool,
     /// Its state as `list_panels` reports it.
@@ -254,6 +257,11 @@ pub(crate) enum Event {
     Submitted {
         sends: Vec<SendId>,
     },
+    /// The hook that closes a local command (`/compact`, `/clear`) came.
+    CommandHook,
+    /// The screen held still, since a local command was submitted, long
+    /// enough to say it is not running.
+    CommandQuiet,
     Tick,
     /// A write to the panel failed.
     Broken {
@@ -338,14 +346,11 @@ pub(crate) enum Note {
         opens: bool,
     },
     /// A `\r` that submits the input line: `counts` a prompt, `opens` the
-    /// turn of a line typed rather than sent, `sends` the marked text it
-    /// took; `local` when that line is a local command caucus wrote that a
-    /// hook will close.
+    /// turn of a line typed rather than sent, `sends` the marked text it took.
     Submit {
         counts: bool,
         opens: Option<Submission>,
         sends: Vec<SendId>,
-        local: bool,
     },
     /// Keys that answer the chooser on screen.
     Answer,
@@ -361,6 +366,18 @@ pub(crate) struct Lane {
     line: Line,
     /// Accepted inputs not yet written, in the order they came.
     queue: VecDeque<Queued>,
+    command: Command,
+}
+
+/// A hook-closed local command caucus submitted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Command {
+    #[default]
+    None,
+    /// Submitted and not ended: slash commands wait for it.
+    Running,
+    /// Ended by a still screen: its hook, if it comes yet, closes nothing.
+    Ended,
 }
 
 /// What the input line holds.
@@ -588,6 +605,12 @@ pub(crate) fn step(
         Event::User { bytes } => lane.write_key(None, bytes, view, &mut out),
         Event::Paste { text } => lane.user_paste(&text, view, &mut out),
         Event::Submitted { sends } => lane.submitted(&sends, &mut out),
+        Event::CommandHook => lane.command = Command::None,
+        Event::CommandQuiet => {
+            if !view.hooked && lane.command == Command::Running {
+                lane.command = Command::Ended;
+            }
+        }
         Event::Tick | Event::Broken { .. } | Event::Shutdown => {}
     }
     lane.advance(now, view, &mut out);
@@ -597,7 +620,15 @@ pub(crate) fn step(
 impl Lane {
     /// Nothing is owed and the line holds nothing caucus tracks.
     pub(crate) fn is_empty(&self) -> bool {
-        self.owed.is_none() && self.line == Line::Empty && self.queue.is_empty()
+        self.owed.is_none()
+            && self.line == Line::Empty
+            && self.queue.is_empty()
+            && self.command == Command::None
+    }
+
+    /// Where the local command caucus submitted stands.
+    pub(crate) fn command(&self) -> Command {
+        self.command
     }
 
     /// Something waits on time or on the panel: a tick may write it.
@@ -698,7 +729,7 @@ impl Lane {
         if view.claude
             && send.enter
             && slash_line(&send.text)
-            && !(view.idle && !view.local_command && !view.chooser)
+            && !(view.idle && self.command != Command::Running && !view.chooser)
         {
             return Decision::Refuse(
                 "is busy, and a slash command is written only to an idle claude".into(),
@@ -798,12 +829,7 @@ impl Lane {
             }
             let mut bytes = line.into_bytes();
             bytes.push(b'\r');
-            let submit = Note::Submit {
-                counts,
-                opens: None,
-                sends,
-                local,
-            };
+            let submit = self.submit(local, counts, None, sends);
             out.write(
                 bytes,
                 Some(id),
@@ -830,12 +856,7 @@ impl Lane {
             sends.extend(self.line_send());
             self.line = Line::Empty;
         }
-        let submit = Note::Submit {
-            counts,
-            opens: None,
-            sends,
-            local: owed.local && !owed.on_chooser,
-        };
+        let submit = self.submit(owed.local && !owed.on_chooser, counts, None, sends);
         out.write(
             b"\r".to_vec(),
             Some(owed.id),
@@ -898,15 +919,12 @@ impl Lane {
                 opens = (left.prompt && !opened).then_some(left.kind);
             }
         }
-        if !counts && sends.is_empty() && opens.is_none() && !local {
+        let nothing = !counts && sends.is_empty() && opens.is_none();
+        let note = self.submit(local, counts, opens, sends);
+        if nothing {
             return Vec::new();
         }
-        vec![Note::Submit {
-            counts,
-            opens,
-            sends,
-            local,
-        }]
+        vec![note]
     }
 
     /// The marker of the caucus text the line holds, which its submit takes.
@@ -915,6 +933,25 @@ impl Lane {
             Line::Empty => None,
             Line::User { edited } => edited.and_then(|e| e.send),
             Line::Left(left) => left.send,
+        }
+    }
+
+    /// The note of a `\r` that submits the line, which runs the local
+    /// command it is when `local`.
+    fn submit(
+        &mut self,
+        local: bool,
+        counts: bool,
+        opens: Option<Submission>,
+        sends: Vec<SendId>,
+    ) -> Note {
+        if local {
+            self.command = Command::Running;
+        }
+        Note::Submit {
+            counts,
+            opens,
+            sends,
         }
     }
 
@@ -1097,7 +1134,6 @@ mod tests {
         assert!(!marks_line("/compact"));
     }
 
-    /// One case per rule a review found broken, each at the transition.
     mod findings {
         use super::*;
 
@@ -1109,7 +1145,7 @@ mod tests {
                 bracketed: true,
                 claude: true,
                 idle: true,
-                local_command: false,
+                hooked: false,
                 chooser: false,
                 state: "idle".into(),
                 role: "worker".into(),
@@ -1275,31 +1311,18 @@ mod tests {
         /// `/clear` is not written into `/compact`.
         #[test]
         fn a_local_command_is_refused_while_another_runs() {
-            let (t0, mut v) = (Instant::now(), view());
+            let (t0, v) = (Instant::now(), view());
             let (lane, _, _) = go(
                 Lane::default(),
                 Event::Send(send(1, "/compact", true)),
                 t0,
                 &v,
             );
-            let (lane, writes, _) = go(lane, Event::Tick, t0 + submit_delay_for(0), &v);
-            assert!(
-                writes[0]
-                    .notes
-                    .iter()
-                    .any(|note| matches!(note, Note::Submit { local: true, .. }))
-            );
-            v.local_command = true;
+            let (lane, _, _) = go(lane, Event::Tick, t0 + submit_delay_for(0), &v);
+            assert_eq!(lane.command(), Command::Running);
             let (_, writes, answers) = go(lane, Event::Send(send(2, "/clear", true)), t0, &v);
             assert!(writes.is_empty());
             assert!(matches!(answers[..], [(2, Answer::Refused { .. })]));
-        }
-
-        fn marks_local(writes: &[Write]) -> bool {
-            writes
-                .iter()
-                .flat_map(|w| &w.notes)
-                .any(|note| matches!(note, Note::Submit { local: true, .. }))
         }
 
         /// Alt-Enter and Ctrl-J add a line to the input: they neither
@@ -1353,22 +1376,23 @@ mod tests {
         #[test]
         fn a_local_command_is_marked_by_the_enter_that_submits_it() {
             let (t0, mut v) = (Instant::now(), view());
-            let (lane, writes, _) = go(
+            let (lane, _, _) = go(
                 Lane::default(),
                 Event::Send(send(1, "/compact", true)),
                 t0,
                 &v,
             );
-            assert!(!marks_local(&writes), "marked at its paste");
+            assert_eq!(lane.command(), Command::None, "marked at its paste");
             v.chooser = true;
             let late = t0 + submit_delay_for(0) + ENTER_HOLD_LIMIT;
-            let (lane, writes, answers) = go(lane, Event::Tick, late, &v);
+            let (lane, _, answers) = go(lane, Event::Tick, late, &v);
             assert!(matches!(answers[..], [(1, Answer::Unsubmitted(_))]));
-            assert!(!marks_local(&writes), "marked with its Enter given up");
+            assert_eq!(lane.command(), Command::None, "marked, its Enter given up");
             v.chooser = false;
-            let (_, writes, _) = go(lane, Event::Send(send(2, "", true)), late, &v);
-            assert!(
-                marks_local(&writes),
+            let (lane, _, _) = go(lane, Event::Send(send(2, "", true)), late, &v);
+            assert_eq!(
+                lane.command(),
+                Command::Running,
                 "not marked by the Enter that submits it"
             );
         }
@@ -1397,6 +1421,39 @@ mod tests {
                 ]
             );
             assert!(lane.is_empty());
+        }
+
+        /// A local command has one owner of its end: the hook on a panel
+        /// whose hooks report its submits, a still screen on any other, and a
+        /// hook after that still screen finds it ended, not running.
+        #[test]
+        fn a_local_command_has_one_owner_of_its_end() {
+            let (t0, mut v) = (Instant::now(), view());
+            let run = |v: &View| {
+                let (lane, _, _) = go(
+                    Lane::default(),
+                    Event::Send(send(1, "/compact", true)),
+                    t0,
+                    v,
+                );
+                let (lane, _, _) = go(lane, Event::Tick, t0 + submit_delay_for(0), v);
+                assert_eq!(lane.command(), Command::Running);
+                lane
+            };
+            v.hooked = true;
+            let (lane, _, _) = go(run(&v), Event::CommandQuiet, t0, &v);
+            assert_eq!(lane.command(), Command::Running, "a hooked panel's screen");
+            let (lane, _, _) = go(lane, Event::CommandHook, t0, &v);
+            assert_eq!(lane.command(), Command::None);
+
+            v.hooked = false;
+            let (lane, _, _) = go(run(&v), Event::CommandQuiet, t0, &v);
+            assert_eq!(lane.command(), Command::Ended);
+            let (lane, writes, _) = go(lane, Event::Send(send(2, "/clear", true)), t0, &v);
+            assert_eq!(writes.len(), 1, "a slash command waits on an ended one");
+            assert_eq!(lane.command(), Command::Ended);
+            let (lane, _, _) = go(lane, Event::CommandHook, t0, &v);
+            assert_eq!(lane.command(), Command::None);
         }
 
         /// Text left with its marker keeps it once the user edits it: the

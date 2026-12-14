@@ -640,7 +640,7 @@ impl Multiplexer {
                 bracketed: false,
                 claude: false,
                 idle: false,
-                local_command: false,
+                hooked: false,
                 chooser: false,
                 state: String::new(),
                 role: String::new(),
@@ -665,7 +665,7 @@ impl Multiplexer {
             bracketed,
             claude: self.marks_sends(panel),
             idle: state == PanelState::Idle,
-            local_command: self.local_commands_without_turn.contains_key(&panel),
+            hooked: self.submit_hooked.contains(&panel),
             chooser,
             state: reported,
             role,
@@ -701,16 +701,9 @@ impl Multiplexer {
                     counts,
                     opens,
                     ref sends,
-                    local,
                 } => {
                     if !sends.is_empty() {
                         self.sends.enter(panel, sends);
-                    }
-                    // A local command opens no turn and fires no Stop; the one
-                    // a hook closes is marked, so that close takes no prompt's
-                    // turn (`close_local_command`).
-                    if local {
-                        self.mark_local_command(panel);
                     }
                     if !hooked {
                         if counts {
@@ -2836,37 +2829,63 @@ mod tests {
         mux.shutdown();
     }
 
-    /// The mark of a running local command ends without its hook once the
-    /// panel's screen shows it over, so later slash commands are written.
+    /// A local command's end has one owner: its hook on a panel whose hooks
+    /// report its submits, a still screen on any other; and the hook coming
+    /// after a still screen ended it closes no prompt's turn.
     #[tokio::test]
-    async fn a_local_command_mark_ends_without_its_hook() {
+    async fn a_hook_after_a_still_screen_ended_its_command_closes_nothing() {
+        use crate::signal::{CompactTrigger, LifecycleKind, LifecycleSignal};
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let id = hooked_worker(&mut mux);
-        let _compact = send(&mut mux, id, "/compact", true);
-        assert!(
-            !mux.local_commands_without_turn.contains_key(&id),
-            "marked at its paste"
-        );
-        enters_due(&mut mux);
-        mux.poll_pending_submits();
-        assert!(mux.local_commands_without_turn.contains_key(&id));
-        let mut refused_now = send(&mut mux, id, "/clear", true);
+        let compacted = |mux: &mut Multiplexer, id: PanelId| {
+            let kind = LifecycleKind::PostCompact {
+                trigger: CompactTrigger::Manual,
+            };
+            let signal = LifecycleSignal::now(mux.session.id, id, kind, serde_json::Value::Null);
+            mux.handle_lifecycle(signal);
+        };
+        let compact = |mux: &mut Multiplexer, id: PanelId| {
+            let reply = send(mux, id, "/compact", true);
+            enters_due(mux);
+            mux.poll_pending_submits();
+            assert_eq!(mux.command_of(id), lane::Command::Running);
+            reply
+        };
+        let still = |mux: &mut Multiplexer, id: PanelId| {
+            pump_for(mux, Duration::from_millis(200));
+            mux.poll_lost_turns();
+            mux.age_out_local_command(id);
+            mux.poll_lost_turns();
+        };
+
+        let hooked = hooked_worker(&mut mux);
+        let _hooked_compact = compact(&mut mux, hooked);
+        still(&mut mux, hooked);
+        assert_eq!(mux.command_of(hooked), lane::Command::Running);
+        compacted(&mut mux, hooked);
+        assert_eq!(mux.command_of(hooked), lane::Command::None);
+
+        let plain = agent_panel(&mut mux);
+        bracket(&mut mux, plain);
+        let _plain_compact = compact(&mut mux, plain);
+        let mut refused_now = send(&mut mux, plain, "/clear", true);
         assert!(matches!(
             refused_now.try_recv(),
             Ok(ControlResponse::Refused { .. })
         ));
-
-        pump_for(&mut mux, Duration::from_millis(200));
-        mux.poll_lost_turns();
-        mux.local_commands_without_turn
-            .get_mut(&id)
-            .unwrap()
-            .age_out_quiescence();
-        mux.poll_lost_turns();
-        assert!(!mux.local_commands_without_turn.contains_key(&id));
-        let _clear = send(&mut mux, id, "/clear", true);
-        assert!(echoed(&mut mux, id).contains("/clear"));
+        still(&mut mux, plain);
+        assert_eq!(mux.command_of(plain), lane::Command::Ended);
+        let _prompt = send(&mut mux, plain, "audit the TLS path", true);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(state_of(&mux, plain), PanelState::Working);
+        compacted(&mut mux, plain);
+        assert_eq!(
+            state_of(&mux, plain),
+            PanelState::Working,
+            "the late hook closed the prompt's turn"
+        );
+        assert_eq!(mux.command_of(plain), lane::Command::None);
         mux.shutdown();
     }
 

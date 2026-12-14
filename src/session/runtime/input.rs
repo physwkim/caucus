@@ -48,6 +48,22 @@ const SCREEN_IDLE_RECONCILE_HOLD: Duration = Duration::from_secs(1);
 /// this is herdr's `agent_prompt_stalled` window, not a model-latency budget.
 const PROMPT_EFFECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the screen of a panel without hooks must hold still, while a
+/// hook-closed local command caucus submitted to it runs, before the
+/// command counts as ended ([`lane::Event::CommandQuiet`]). Longer than
+/// [`LOST_TURN_RECONCILE_QUIESCENCE`]: ending it early lets a slash command
+/// in while it runs.
+const LOCAL_COMMAND_QUIESCENCE: Duration = Duration::from_secs(60);
+
+/// The screen generation a running local command's panel last showed, and
+/// since when: `None` when the screen cannot count as still (its output does
+/// not reach caucus, or it asks something).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Quiet {
+    generation: Option<u64>,
+    since: Instant,
+}
+
 /// What a `Working` panel's screen has shown during its current `Working`
 /// phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,9 +743,10 @@ impl Multiplexer {
     ///
     /// **Only a turn this command itself opened may be closed.** caucus knows
     /// which those are: when the submit path classified the command it opened
-    /// no turn and marked the panel in `local_commands_without_turn`. With the
-    /// marker set this close touches neither the capture turn nor the panel
-    /// state — it consumes the marker and records the fact. Ending a turn here
+    /// no turn and marked it on the panel's lane ([`lane::Lane::command`], still
+    /// marked once a still screen ended it). With the mark set this close
+    /// touches neither the capture turn nor the panel state — it consumes the
+    /// mark and records the fact. Ending a turn here
     /// would end whatever turn is open *now*, which after a prompt arrived
     /// mid-command is that prompt's turn: the panel would flip to `Idle` and
     /// its watch would latch the *previous* turn's output as the new prompt's
@@ -743,8 +760,8 @@ impl Multiplexer {
     fn close_local_command(&mut self, panel_id: PanelId, command: &str) {
         // A submit-hooked panel opened no turn for the command either way: claude
         // submits none for it.
-        let opened_no_turn = self.local_commands_without_turn.remove(&panel_id).is_some()
-            || self.submit_hooked.contains(&panel_id);
+        let opened_no_turn =
+            self.end_local_command(panel_id) || self.submit_hooked.contains(&panel_id);
         // A hand-typed command was counted as a prompt on the way in
         // (`note_prompt_delivered` cannot classify keystrokes), so this close is
         // its boundary and must consume it — otherwise the count never returns
@@ -844,56 +861,54 @@ impl Multiplexer {
         }
     }
 
-    /// Mark `panel` as running a local command caucus just submitted, which a
-    /// hook will close ([`Multiplexer::close_local_command`]).
-    pub(super) fn mark_local_command(&mut self, panel: PanelId) {
-        let Some(generation) = self
-            .panels
-            .iter()
-            .find(|p| p.id == panel)
-            .map(|p| p.grid().generation())
-        else {
-            return;
-        };
-        let now = Instant::now();
-        let probe = LostTurnProbe::new(generation, now, ScreenTrack::AwaitingEffect(now));
-        self.local_commands_without_turn.insert(panel, probe);
+    /// The hook closing a local command on `panel` came: whether it closes
+    /// one caucus submitted, running or ended by its screen. Its lane is the
+    /// mark's one owner ([`lane::Command`]).
+    fn end_local_command(&mut self, panel: PanelId) -> bool {
+        let ours = self
+            .lanes
+            .get(&panel)
+            .is_some_and(|lane| lane.command() != lane::Command::None);
+        if ours {
+            self.feed(panel, lane::Event::CommandHook);
+        }
+        ours
     }
 
-    /// End the mark of a local command whose hook never came, on the
-    /// evidence that ends a lost turn: the panel showed its idle prompt
-    /// [`PROMPT_EFFECT_TIMEOUT`] after the submit with nothing running
-    /// between (it failed at once), held it after it visibly ran, or went
-    /// still.
+    /// Tell a panel's lane its local command has shown a still screen for
+    /// [`LOCAL_COMMAND_QUIESCENCE`]: the end of it on a panel without hooks,
+    /// nothing on one with them ([`lane::Event::CommandQuiet`]).
     fn poll_local_commands(&mut self, now: Instant) {
-        let marked: Vec<(PanelId, Option<u64>)> = self
-            .local_commands_without_turn
-            .keys()
-            .map(|&id| {
-                let panel = self.panels.iter().find(|p| p.id == id);
-                (id, panel.and_then(|p| p.live_generation()))
-            })
+        let running: Vec<PanelId> = self
+            .lanes
+            .iter()
+            .filter(|(_, lane)| lane.command() == lane::Command::Running)
+            .map(|(&panel, _)| panel)
             .collect();
-        for (id, generation) in marked {
-            let Some(generation) = generation else {
-                if let Some(probe) = self.local_commands_without_turn.get_mut(&id) {
-                    probe.hold(now);
-                }
-                continue;
-            };
-            let Some(scan) = self.panel_screen_cached(id, generation) else {
-                continue;
-            };
-            if scan.blocked.is_some() {
-                continue;
-            }
-            let activity = scan.activity;
-            if self
-                .local_commands_without_turn
-                .get_mut(&id)
-                .is_some_and(|probe| probe.observe(generation, activity, now).is_some())
-            {
-                self.local_commands_without_turn.remove(&id);
+        self.local_command_clocks
+            .retain(|panel, _| running.contains(panel));
+        for panel in running {
+            let generation = self
+                .panels
+                .iter()
+                .find(|p| p.id == panel)
+                .and_then(|p| p.live_generation());
+            let seen = generation.filter(|&g| {
+                self.panel_screen_cached(panel, g)
+                    .is_some_and(|scan| scan.blocked.is_none() && !scan.dialog)
+            });
+            let clock = self.local_command_clocks.entry(panel).or_insert(Quiet {
+                generation: seen,
+                since: now,
+            });
+            if seen.is_none() || clock.generation != seen {
+                *clock = Quiet {
+                    generation: seen,
+                    since: now,
+                };
+            } else if now.duration_since(clock.since) >= LOCAL_COMMAND_QUIESCENCE {
+                self.local_command_clocks.remove(&panel);
+                self.feed(panel, lane::Event::CommandQuiet);
             }
         }
     }
@@ -1674,7 +1689,7 @@ mod tests {
 
         // The marker is spent: a *hand-typed* `/compact` later on this panel is
         // unclassifiable, so that one's close does own the turn.
-        assert!(!mux.local_commands_without_turn.contains_key(&id));
+        assert_eq!(mux.command_of(id), lane::Command::None);
         mux.shutdown();
     }
 
@@ -1816,6 +1831,20 @@ mod tests {
                 ScreenTrack::AwaitingEffect(_) => Some(true),
                 _ => None,
             }
+        }
+
+        /// Where `panel`'s lane has the local command caucus submitted.
+        pub(crate) fn command_of(&self, panel: PanelId) -> lane::Command {
+            self.lanes
+                .get(&panel)
+                .map_or(lane::Command::None, lane::Lane::command)
+        }
+
+        /// Backdate `panel`'s local-command clock past its window, as if its
+        /// screen had held still since before now.
+        pub(crate) fn age_out_local_command(&mut self, panel: PanelId) {
+            let clock = self.local_command_clocks.get_mut(&panel).unwrap();
+            clock.since = Instant::now() - LOCAL_COMMAND_QUIESCENCE - Duration::from_secs(1);
         }
 
         /// Backdate `panel`'s running prompt-effect clock past its window.

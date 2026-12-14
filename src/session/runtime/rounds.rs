@@ -2842,7 +2842,7 @@ mod tests {
             "no prompt was delivered, so nothing may be counted",
         );
         assert!(
-            !mux.local_commands_without_turn.contains_key(&worker),
+            mux.command_of(worker) == lane::Command::None,
             "a hookless command has no hook to consume a marker — recording one \
              would later suppress a legitimate hand-typed /compact close",
         );
@@ -2874,7 +2874,7 @@ mod tests {
 
         assert!(mux.watches.is_empty(), "compaction is not a task either");
         assert!(
-            mux.local_commands_without_turn.contains_key(&worker),
+            mux.command_of(worker) == lane::Command::Running,
             "the PostCompact hook that follows needs this marker",
         );
         mux.shutdown();

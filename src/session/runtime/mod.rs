@@ -176,26 +176,11 @@ pub struct Multiplexer {
     /// this tracks prompts caucus answered *for* it under its pre-authorized
     /// [`crate::mcp::protocol::SelectionPolicy`].
     auto_answered: HashMap<PanelId, u64>,
-    /// Panels on which caucus submitted a *local* slash command (`/compact`,
-    /// `/clear`) and, having classified it, deliberately opened **no** capture
-    /// turn for it: set by the Enter that submits it ([`lane::Note::Submit`]'s
-    /// `local`). Consumed by [`Multiplexer::close_local_command`] when the
-    /// command's lifecycle hook fires: with the marker set there is no turn of
-    /// caucus's to close, so the close must touch neither the capture turn nor
-    /// the panel state. Each carries the screen evidence that ends it without
-    /// its hook ([`Multiplexer::poll_lost_turns`]): the panel back on its idle
-    /// prompt.
-    ///
-    /// This is the identity `close_local_command` otherwise lacks. Without it
-    /// the close decides from the *live* state and so cannot tell "the turn I
-    /// opened" from "a prompt that arrived while the command was still
-    /// running" — the second case ends a turn the command never started, flips
-    /// the panel to `Idle`, and lets its watch settle on the *previous* turn's
-    /// output (Invariant I-9's latch, taken from work the new prompt never
-    /// did). A panel *not* in this set typed the command by hand: keystrokes
-    /// arrive byte-by-byte and cannot be classified, so a turn *was* opened for
-    /// it and the hook is the only thing that can close it.
-    local_commands_without_turn: HashMap<PanelId, input::LostTurnProbe>,
+    /// When the screen of a panel running a local command caucus submitted
+    /// last changed ([`lane::Command::Running`]): the evidence that ends the
+    /// command on a panel without hooks ([`Multiplexer::poll_lost_turns`]).
+    /// The command's mark is its lane's; this is only the clock.
+    local_command_clocks: HashMap<PanelId, input::Quiet>,
     /// Prompts caucus delivered to a panel whose own turn has not closed yet.
     ///
     /// A prompt submitted while the panel's turn is already open does not start
@@ -483,7 +468,7 @@ impl Multiplexer {
                 notified_blockers: HashMap::new(),
                 pending_notices: VecDeque::new(),
                 auto_answered: HashMap::new(),
-                local_commands_without_turn: HashMap::new(),
+                local_command_clocks: HashMap::new(),
                 outstanding_prompts: HashMap::new(),
                 submit_hooked: HashSet::new(),
                 hooked_turns: HashMap::new(),
