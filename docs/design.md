@@ -1202,9 +1202,11 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
 - **send는 스스로를 밝힌다**: claude가 `user` 기록에 프롬프트로 남길 줄이면,
   그리고 그때만 caucus는 send에 marker를 달고 기록한다. claude 패널(manifest의
   `agent_cli`가 claude)에 Enter로 제출하는 줄 가운데, 화면에 선택 메뉴·대화상자가
-  있을 때 쓴 답(claude는 도구 결과에 남긴다), 로컬 슬래시 커맨드, `!` 셸 줄을 뺀
-  모든 줄이다 — 턴을 도는 슬래시 커맨드도 포함한다. 답인지는 그 send를 쓰는 순간의
-  화면으로 가른다. marker 줄 `[caucus send <id>]`은
+  있을 때 쓴 답(claude는 도구 결과에 남긴다), 슬래시 커맨드, `!` 셸 줄을 뺀 모든
+  줄이다. 답인지는 그 send를 쓰는 순간의 화면으로 가른다. 슬래시 커맨드는 쉬는
+  claude에만 쓴다(아래 send 큐): 턴 도중이면 claude가 그것을 큐에 넣었다가 Stop 뒤
+  새 `prompt_id`로 돌리므로, 쉬는 패널에 써서 그 자신의 제출이 턴을 열게 한다.
+  어떤 커맨드가 턴을 도는지 목록은 필요 없다. marker 줄 `[caucus send <id>]`은
   줄 맨 앞에 있을 때만 센다. caucus는 claude 패널에 쓰는 글 속의 marker 여는 말을
   `\[caucus send `로 바꾸므로(`[task`처럼) marker 줄은 caucus가 붙인 것뿐이다.
 - **send 큐**(`PanelInput`): 패널마다 큐 하나에 send가 온 순서대로 선다 —
@@ -1213,9 +1215,9 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   판정·marker·답인지를 모두 그 순간의 패널과 화면으로 정한다. 아무것도 미리 붙이지
   않는다. 빚진 Enter는 paste와 그 Enter 사이(`submit_delay_for`, 100ms–2초)에만 있고,
   그동안 다음 send는 기다린다 — 두 send가 한 Enter를 나누지 않고 하나가 다른 것을
-  앞지르지 않는다. 패널이 send를 못 받는 때는 둘이다: 시작 중(`Spawning`, 입력
+  앞지르지 않는다. 패널이 send를 못 받는 때는 셋이다: 시작 중(`Spawning`, 입력
   루프가 아직 없다), bracketed paste가 꺼진 claude에 Enter로 제출하는 줄(claude에는
-  텍스트와 `\r`을 한 번에 쓰지 않는다).
+  텍스트와 `\r`을 한 번에 쓰지 않는다), 쉬지 않는 claude에 쓰는 슬래시 커맨드.
   기다리는 send는 처음 큐에 선 때부터 패널 상태와 상관없이 `HELD_SEND_TIMEOUT`
   (10분)이 지나면 쓰지 않고 에러로 답한다.
 - **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
@@ -1280,7 +1282,8 @@ I-9의 `\r` 카운터 그대로다. env 없는 Stop(§7.8)이 hook 패널로 해
   붙고, 그 기록은 lost-turn reconcile이 버릴 때까지 패널을 `Working`에 둔다. paste와
   Enter 사이에 선택 메뉴가 뜨면 조건 없는 send의 Enter는 그 메뉴를 고른다.
 - 대화가 바뀐 것은 SessionStart hook으로만 안다.
-- 사용자의 paste도 큐에 서므로, 앞에 기다리는 send가 있으면 그것이 쓰일 때까지 화면에 나타나지 않는다. 직접 친 키는 큐를 거치지
+- 사용자의 paste도 큐에 서므로, 앞에 기다리는 send(쉬기를 기다리는 슬래시 커맨드
+  등)가 있으면 그것이 쓰일 때까지 화면에 나타나지 않는다. 직접 친 키는 큐를 거치지
   않는다.
 - 빈 Enter도 send라 빚진 Enter 뒤에 쓰인다: 앞 send의 Enter가 줄을 이미 제출했으면
   빈 줄을 제출하고, 카운터 경로는 그것을 프롬프트로 센다.

@@ -550,10 +550,14 @@ pub(crate) enum LocalCommandKind {
 }
 
 /// Whether a submitted `text` is a line claude keeps as a prompt: not empty,
-/// not a local slash command and not a `!` shell line.
+/// not a slash command and not a `!` shell line.
 fn marks_line(text: &str) -> bool {
     let line = text.trim_start();
-    !line.is_empty() && !line.starts_with('!') && classify_local_slash_command(text).is_none()
+    !line.is_empty() && !line.starts_with('!') && !slash_line(text)
+}
+
+fn slash_line(text: &str) -> bool {
+    text.trim_start().starts_with('/')
 }
 
 /// Classify a submitted line as a *local* Claude Code slash command — a client
@@ -800,7 +804,8 @@ impl Multiplexer {
                 waiter,
             });
         }
-        if !self.pending_input.contains_key(&panel) && self.held_back(panel, enter).is_none() {
+        if !self.pending_input.contains_key(&panel) && self.held_back(panel, text, enter).is_none()
+        {
             return self.write_delivery(panel, text, enter, waiter, kind);
         }
         self.pending_input
@@ -817,15 +822,19 @@ impl Multiplexer {
         Ok(None)
     }
 
-    /// Why `panel` cannot take a send now, or `None` when it can.
+    /// Why `panel` cannot take a send of `text` now, or `None` when it can.
     /// An agent still starting has no input loop: a `\r` reaches the tty as
     /// a newline and text may be lost. A claude takes a line written without
-    /// bracketed paste as a paste with its `\r` in it.
-    fn held_back(&self, panel: PanelId, enter: bool) -> Option<&'static str> {
+    /// bracketed paste as a paste with its `\r` in it. And a claude that is
+    /// not idle queues a slash command behind its turn, so one is written
+    /// only to an idle claude, where its own submit opens its turn.
+    fn held_back(&self, panel: PanelId, text: &str, enter: bool) -> Option<&'static str> {
         let p = self.panels.iter().find(|p| p.id == panel)?;
         let claude = self.marks_sends(panel);
         if !p.grid().bracketed_paste() && (p.state() == PanelState::Spawning || claude && enter) {
             Some("did not turn on bracketed paste")
+        } else if claude && enter && slash_line(text) && p.state() != PanelState::Idle {
+            Some("was not idle")
         } else {
             None
         }
@@ -1041,7 +1050,7 @@ impl Multiplexer {
                 return;
             };
             let since = head.since;
-            let reason = self.held_back(panel, head.enter);
+            let reason = self.held_back(panel, &head.text, head.enter);
             if reason.is_some() && now < since + HELD_SEND_TIMEOUT {
                 return;
             }
@@ -2591,20 +2600,40 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A slash command that runs a turn is a prompt claude keeps: it is
-    /// marked, and a Stop waits until it reports it.
+    /// A slash command is never marked: written to an idle claude, its own
+    /// submit opens its turn, and that turn's Stop ends it.
     #[tokio::test]
-    async fn a_slash_command_that_runs_a_turn_is_a_send() {
+    async fn a_slash_command_is_not_a_send() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = hooked_worker(&mut mux);
-        let send = entered(&mut mux, id, "/review the diff", Submission::Work);
-        let shown = crate::signal::send_ids(&echoed(&mut mux, id));
-        assert!(shown.contains(&send), "{shown:?}");
-        stopped(&mut mux, id, &[]);
+        McpToolSurface::send_keys(&mut mux, id, "/review the diff", true).unwrap();
+        assert!(owed(&mux, id).is_empty(), "no marker");
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert!(crate::signal::send_ids(&echoed(&mut mux, id)).is_empty());
+
+        submitted(&mut mux, id, "p1", &[]);
         assert_eq!(state_of(&mux, id), PanelState::Working);
-        stopped(&mut mux, id, &[send]);
+        stopped(&mut mux, id, &[]);
         assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A slash command is not written while its claude works, where claude
+    /// would queue it behind the turn: it waits for the panel to be idle.
+    #[tokio::test]
+    async fn a_slash_command_waits_for_an_idle_claude() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        submitted(&mut mux, id, "p1", &[]);
+        McpToolSurface::send_keys(&mut mux, id, "/compact", true).unwrap();
+        assert!(!echoed(&mut mux, id).contains("/compact"));
+
+        stopped(&mut mux, id, &[]);
+        mux.poll_pending_submits();
+        assert!(echoed(&mut mux, id).contains("/compact"));
         mux.shutdown();
     }
 
