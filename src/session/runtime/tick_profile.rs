@@ -39,7 +39,7 @@ fn passes() -> [Pass; 14] {
         ),
         ("poll_worker_watches", Multiplexer::poll_worker_watches),
         ("poll_waits", Multiplexer::poll_waits),
-        ("poll_question_notices", Multiplexer::poll_question_notices),
+        ("poll_main_notices", Multiplexer::poll_main_notices),
         ("poll_stranded_main", Multiplexer::poll_stranded_main),
         ("render_signature", |m| {
             black_box(m.render_signature());

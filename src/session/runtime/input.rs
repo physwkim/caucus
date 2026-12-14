@@ -468,7 +468,7 @@ impl Multiplexer {
             // a hook block is shown to the user as a hook problem.
             let mut parts: Vec<String> = Vec::new();
             parts.extend(self.take_ready_round_deliveries());
-            parts.extend(self.take_question_notice_texts());
+            parts.extend(self.take_main_notice_texts());
             if !parts.is_empty() {
                 let reason = parts.join("\n\n");
                 // A reply past the hook's line cap would be dropped by the
@@ -896,7 +896,7 @@ impl Multiplexer {
     /// I-2). Deliberately NO panel state transition — a note arrives mid-turn;
     /// the turn is talking, not ending, so `Working` survives it. A
     /// `question` note is additionally queued for the main worker
-    /// ([`Multiplexer::poll_question_notices`]).
+    /// ([`Multiplexer::poll_main_notices`]).
     pub fn handle_note(&mut self, note: AgentNote) {
         // A note for a panel caucus does not know (already killed, or a stray
         // client) has nowhere to be recorded and no one to be forwarded for.
@@ -1381,7 +1381,7 @@ mod tests {
             "a note must not end the turn"
         );
         assert!(
-            mux.pending_question_notices.is_empty(),
+            mux.pending_main_notices.is_empty(),
             "a progress note queues nothing for main"
         );
         let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
@@ -2357,7 +2357,7 @@ mod tests {
     }
 
     /// A `question` note is additionally queued for the main worker; delivery
-    /// itself is `poll_question_notices`' job (tested in `rounds`).
+    /// itself is `poll_main_notices`' job (tested in `rounds`).
     #[tokio::test]
     async fn handle_note_queues_a_question_for_the_main_worker() {
         let tmp = TempDir::new().unwrap();
@@ -2371,7 +2371,7 @@ mod tests {
             "which API version should I target?".into(),
         ));
 
-        assert_eq!(mux.pending_question_notices.len(), 1);
+        assert_eq!(mux.pending_main_notices.len(), 1);
         mux.shutdown();
     }
 
@@ -2389,7 +2389,7 @@ mod tests {
             "does anyone hear me?".into(),
         ));
 
-        assert!(mux.pending_question_notices.is_empty());
+        assert!(mux.pending_main_notices.is_empty());
     }
 
     /// A turn signal whose final message names a commit this agent left on its

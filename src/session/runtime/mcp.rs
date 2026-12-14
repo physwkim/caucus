@@ -1,10 +1,11 @@
 use super::input::Submission;
 use super::lane::{self, Answer, Event, InputId, Lane, Note, Presence, Send, View};
+use super::rounds::MainNotice;
 use super::spawn_async::Site;
 use super::*;
 use crate::agent::derive_state::DerivedState;
 use crate::config::hosts::LOCAL_HOST;
-use crate::mcp::protocol::{ControlResponse, Placement, SendCondition};
+use crate::mcp::protocol::{BroadcastSend, ControlResponse, Placement, SendCondition, SendStatus};
 use crate::mcp::{HostSummary, McpError, McpToolSurface, PanelSummary, ReadPanelMode};
 use crate::panel::lifecycle::PanelState;
 use crate::role::spec::AgentCli;
@@ -296,6 +297,16 @@ fn key_bytes(key: &str) -> Result<Vec<u8>, String> {
         .ok_or_else(|| format!("send_key: `{key}` has no terminal encoding"))
 }
 
+/// The message of an answer that is not ok.
+fn response_message(answer: Answer) -> String {
+    match response(answer) {
+        ControlResponse::Error { message }
+        | ControlResponse::Unsubmitted { message }
+        | ControlResponse::Refused { message, .. } => message,
+        other => format!("{other:?}"),
+    }
+}
+
 /// What a control-socket caller is told of `answer`.
 fn response(answer: Answer) -> ControlResponse {
     match answer {
@@ -382,10 +393,11 @@ impl Multiplexer {
 
     /// `broadcast`: the same `text` sent to each of `panels` — a round's
     /// fan-out (`docs/design.md` §4) — as `send_keys` would send it. A send
-    /// that fails (no such panel, a write error) does not stop the others.
-    /// `reply` is answered once every send is, with the [`PanelSummary`] of
-    /// each id that still exists, in the caller's order: a bad id is visible
-    /// by its absence, so the main worker can tell which panels a typo missed.
+    /// that fails does not stop the others. `reply` is answered at once, in
+    /// the caller's order, with where each send stood: an answer is never
+    /// waited for, and a send not yet written is reported queued, never
+    /// delivered. One that fails later is told to the main worker as a
+    /// notice ([`MainNotice::Undelivered`]).
     pub(crate) fn begin_broadcast(
         &mut self,
         panels: &[PanelId],
@@ -393,35 +405,46 @@ impl Multiplexer {
         enter: bool,
         reply: oneshot::Sender<ControlResponse>,
     ) {
-        if panels.is_empty() {
-            let _ = reply.send(ControlResponse::Panels { panels: Vec::new() });
-            return;
-        }
-        let parked = self.input_id();
-        self.broadcasts.insert(
-            parked,
-            ParkedBroadcast {
-                panels: panels.to_vec(),
-                waiting: panels.len(),
-                reply,
-            },
-        );
+        let mut sends = Vec::with_capacity(panels.len());
         for &panel in panels {
             let id = self.input_id();
-            self.replies.insert(id, Reply::Broadcast(parked));
-            self.feed(
+            let send = Send {
+                id,
+                text: text.to_owned(),
+                enter,
+                condition: None,
+                envelope: false,
+                now_only: false,
+                kind: Submission::Work,
+            };
+            let answers = self.feed(panel, Event::Send(send));
+            let (status, reason) = match answers.into_iter().find(|(answered, _)| *answered == id) {
+                Some((_, answer)) if answer.is_ok() => (SendStatus::Written, None),
+                Some((_, Answer::Refused { message, .. })) => (SendStatus::Refused, Some(message)),
+                Some((_, answer)) => (SendStatus::Failed, Some(response_message(answer))),
+                None => {
+                    let role = self
+                        .panels
+                        .iter()
+                        .find(|p| p.id == panel)
+                        .map_or_else(String::new, |p| p.role.clone());
+                    self.replies.insert(id, Reply::Notice { panel, role });
+                    let queued = self.lanes.get(&panel).is_some_and(|lane| lane.queues(id));
+                    let status = if queued {
+                        SendStatus::Queued
+                    } else {
+                        SendStatus::Written
+                    };
+                    (status, None)
+                }
+            };
+            sends.push(BroadcastSend {
                 panel,
-                Event::Send(Send {
-                    id,
-                    text: text.to_owned(),
-                    enter,
-                    condition: None,
-                    envelope: false,
-                    now_only: false,
-                    kind: Submission::Work,
-                }),
-            );
+                status,
+                reason,
+            });
         }
+        let _ = reply.send(ControlResponse::Broadcast { sends });
     }
 
     /// The answer `answers` give `id`, for a caller that cannot wait. An
@@ -534,18 +557,12 @@ pub(crate) fn classify_local_slash_command(text: &str) -> Option<LocalCommandKin
 pub(crate) enum Reply {
     /// A control-socket caller or the outbox, waiting on the channel.
     Caller(oneshot::Sender<ControlResponse>),
-    /// One send of the parked `broadcast` this names.
-    Broadcast(InputId),
+    /// A `broadcast` send its caller was told is written or queued: an
+    /// answer that is not ok goes to the main worker as a notice.
+    Notice { panel: PanelId, role: String },
     /// A caucus delivery whose caller went on when its text was written:
     /// its text goes to `dropped-rounds.log` if it is not submitted.
     Spill(String),
-}
-
-/// A `broadcast` waiting for its sends to be answered.
-pub(crate) struct ParkedBroadcast {
-    panels: Vec<PanelId>,
-    waiting: usize,
-    reply: oneshot::Sender<ControlResponse>,
 }
 
 impl Multiplexer {
@@ -711,17 +728,13 @@ impl Multiplexer {
                 // A closed channel: the caller hung up; nothing to tell.
                 let _ = reply.send(response(answer.clone()));
             }
-            Some(Reply::Broadcast(parked)) => {
-                let Some(broadcast) = self.broadcasts.get_mut(&parked) else {
-                    return;
-                };
-                broadcast.waiting -= 1;
-                if broadcast.waiting == 0
-                    && let Some(broadcast) = self.broadcasts.remove(&parked)
-                {
-                    let panels = self.panel_summaries(&broadcast.panels);
-                    let _ = broadcast.reply.send(ControlResponse::Panels { panels });
-                }
+            Some(Reply::Notice { panel, role }) if !answer.is_ok() => {
+                let reason = response_message(answer.clone());
+                self.enqueue_main_notice(MainNotice::Undelivered {
+                    panel,
+                    role,
+                    reason,
+                });
             }
             Some(Reply::Spill(text)) if !answer.is_ok() => {
                 warn!(
@@ -733,7 +746,7 @@ impl Multiplexer {
                     &text,
                 );
             }
-            Some(Reply::Spill(_)) | None => {}
+            Some(Reply::Notice { .. } | Reply::Spill(_)) | None => {}
         }
     }
 
@@ -2663,6 +2676,89 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(!mux.submit_pending(id));
+        mux.shutdown();
+    }
+
+    fn broadcast_now(
+        mux: &mut Multiplexer,
+        panels: &[PanelId],
+        text: &str,
+    ) -> Vec<crate::mcp::protocol::BroadcastSend> {
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_broadcast(panels, text, true, tx);
+        match rx.try_recv() {
+            Ok(ControlResponse::Broadcast { sends }) => sends,
+            other => panic!("not answered at once: {other:?}"),
+        }
+    }
+
+    /// A broadcast answers at once, a send still waiting for its agent to
+    /// start reported queued; when that send later times out, the main
+    /// worker is told by a notice.
+    #[tokio::test]
+    async fn a_broadcast_answers_at_once_and_tells_main_of_a_later_failure() {
+        use crate::mcp::protocol::SendStatus;
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        mux.main_panel_id = Some(agent_panel(&mut mux));
+        let started = agent_panel(&mut mux);
+        bracket(&mut mux, started);
+        let booting = agent_panel(&mut mux);
+        mux.panels
+            .iter_mut()
+            .find(|p| p.id == booting)
+            .unwrap()
+            .state = PanelState::Spawning;
+
+        let sends = broadcast_now(&mut mux, &[started, booting], "the agenda");
+        let got: Vec<_> = sends.iter().map(|s| (s.panel, s.status)).collect();
+        assert_eq!(
+            got,
+            [
+                (started, SendStatus::Written),
+                (booting, SendStatus::Queued)
+            ]
+        );
+        assert!(mux.pending_main_notices.is_empty());
+
+        mux.held_input_overdue();
+        mux.poll_pending_submits();
+        let [MainNotice::Undelivered { panel, reason, .. }] =
+            mux.pending_main_notices.iter().collect::<Vec<_>>()[..]
+        else {
+            panic!("{:?}", mux.pending_main_notices);
+        };
+        assert_eq!(*panel, booting);
+        assert!(reason.contains("nothing was written"), "{reason}");
+        mux.shutdown();
+    }
+
+    /// A panel whose broadcast send was refused, or that is gone, is listed
+    /// as such with the reason, never as written.
+    #[tokio::test]
+    async fn a_refused_broadcast_send_is_not_listed_as_written() {
+        use crate::mcp::protocol::SendStatus;
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let busy = hooked_worker(&mut mux);
+        submitted(&mut mux, busy, "p1", &[]);
+        let idle = hooked_panel(&mut mux);
+        let ghost = PanelId::new();
+
+        let sends = broadcast_now(&mut mux, &[busy, idle, ghost], "/compact");
+        let got: Vec<_> = sends.iter().map(|s| (s.panel, s.status)).collect();
+        assert_eq!(
+            got,
+            [
+                (busy, SendStatus::Refused),
+                (idle, SendStatus::Written),
+                (ghost, SendStatus::Failed)
+            ]
+        );
+        let reason = |i: usize| sends[i].reason.clone().unwrap_or_default();
+        assert!(reason(0).contains("slash command"), "{}", reason(0));
+        assert!(reason(2).contains("no such panel"), "{}", reason(2));
+        assert_eq!(sends[1].reason, None);
         mux.shutdown();
     }
 

@@ -569,6 +569,11 @@ impl Lane {
         self.owed.is_some()
     }
 
+    /// Input `id` was accepted and nothing of it is written yet.
+    pub(crate) fn queues(&self, id: InputId) -> bool {
+        self.queue.iter().any(|queued| queued.id() == id)
+    }
+
     fn clear_ahead(&self) -> bool {
         self.owed.is_none() && self.queue.is_empty()
     }

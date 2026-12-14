@@ -147,9 +147,10 @@ impl Multiplexer {
     /// (`Multiplexer::begin_spawn_role_worktree`) and its reply is sent later
     /// from `Multiplexer::poll_pending_spawns`. `wait` on a busy panel is
     /// parked (`Multiplexer::begin_wait`) and answered from
-    /// `Multiplexer::poll_waits`. `send_keys`, `send_key` and `broadcast` are
-    /// answered when the panel's lane writes or refuses their input
-    /// (`Multiplexer::begin_send_keys`). `register_round` is
+    /// `Multiplexer::poll_waits`. `send_keys` and `send_key` are answered when
+    /// the panel's lane writes or refuses their input
+    /// (`Multiplexer::begin_send_keys`); `broadcast` is answered at once with
+    /// where each send stands (`Multiplexer::begin_broadcast`). `register_round` is
     /// non-blocking in a different way: it acks now and the round is delivered
     /// later by the caucus→main push in [`Multiplexer::poll_worker_watches`].
     pub fn drain_control(&mut self, server: &mut ControlServer) {
@@ -358,10 +359,9 @@ mod tests {
         }
     }
 
-    /// `broadcast` fans the same text into every panel: each real panel that
-    /// exists takes it (with `enter`) and appears in the `Panels` reply, given
-    /// once every send is answered; a non-existent id is non-fatal and is
-    /// simply absent from the reply.
+    /// `broadcast` fans the same text into every panel and answers at once:
+    /// each real panel's send is written or queued, and a non-existent id
+    /// fails without stopping the others.
     ///
     /// Spawning a panel needs a real agent CLI; the test is skipped (not
     /// failed) when none is on PATH, matching `tests/mcp_integration.rs`.
@@ -393,17 +393,21 @@ mod tests {
                 "{state:?}"
             );
         }
-        // Answered once every send is: here, by their end.
-        mux.abort_pending_sends();
+        use crate::mcp::protocol::SendStatus;
         match rx.try_recv().unwrap() {
-            ControlResponse::Panels { panels } => {
-                // Only the two real panels come back; the ghost is omitted.
-                assert_eq!(panels.len(), 2, "ghost id must be reported by absence");
-                let ids: Vec<PanelId> = panels.iter().map(|s| s.panel_id).collect();
-                assert!(ids.contains(&a) && ids.contains(&b));
-                assert!(!ids.contains(&ghost));
+            ControlResponse::Broadcast { sends } => {
+                let got: Vec<_> = sends.iter().map(|s| (s.panel, s.status)).collect();
+                assert_eq!(got.len(), 3);
+                assert_eq!(got[1], (ghost, SendStatus::Failed));
+                for (i, id) in [(0, a), (2, b)] {
+                    assert_eq!(got[i].0, id);
+                    assert!(
+                        matches!(got[i].1, SendStatus::Written | SendStatus::Queued),
+                        "{got:?}"
+                    );
+                }
             }
-            other => panic!("expected Panels, got {other:?}"),
+            other => panic!("expected Broadcast, got {other:?}"),
         }
 
         mux.shutdown();

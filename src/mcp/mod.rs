@@ -276,11 +276,17 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
         ToolDef {
             name: "broadcast",
             description: "Send the same text to several panels at once — a \
-                          fan-out. Equivalent to one send_keys per panel. \
-                          caucus watches every panel it prompts, so just end \
-                          your turn afterwards: it delivers each worker's \
-                          result to you as that worker finishes, one at a \
-                          time — you do not wait for the slowest.",
+                          fan-out, one send_keys per panel. It answers at \
+                          once with each panel's status: written; queued (its \
+                          agent has not started, or earlier input is still \
+                          being written); refused or failed, with the reason \
+                          and nothing written. A written or queued send that \
+                          later fails (not written in time, its Enter not \
+                          written) reaches you as a [caucus] notice. caucus \
+                          watches every panel it prompts, so just end your \
+                          turn afterwards: it delivers each worker's result to \
+                          you as that worker finishes, one at a time — you do \
+                          not wait for the slowest.",
             input_schema: json!({
                 "type": "object",
                 "properties": {

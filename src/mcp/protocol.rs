@@ -838,6 +838,8 @@ pub enum ControlResponse {
     Spawned { panel: PanelId },
     /// `list_panels` succeeded.
     Panels { panels: Vec<PanelSummary> },
+    /// `broadcast` was accepted: each panel's send as it stood then.
+    Broadcast { sends: Vec<BroadcastSend> },
     /// `list_hosts` succeeded.
     Hosts { hosts: Vec<HostSummary> },
     /// `subscribe_events` succeeded: `panels` are the rows as of event `seq`;
@@ -893,6 +895,31 @@ impl ControlResponse {
             message: message.to_string(),
         }
     }
+}
+
+/// Where one `broadcast` send stood when the broadcast was answered.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BroadcastSend {
+    pub panel: PanelId,
+    pub status: SendStatus,
+    /// Why it was refused or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What became of a send when it was accepted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SendStatus {
+    /// Its text is in the panel; its Enter, if any, written or about to be.
+    Written,
+    /// Nothing of it is written yet: the agent has not started, or input
+    /// sent before it is still being written.
+    Queued,
+    /// A gate refused it; nothing was written.
+    Refused,
+    /// Its panel is gone or could not be written to; nothing was written.
+    Failed,
 }
 
 /// One control-socket reply line.
@@ -1593,6 +1620,20 @@ mod tests {
                 panel: PanelId::new(),
             },
             ControlResponse::Panels { panels: vec![] },
+            ControlResponse::Broadcast {
+                sends: vec![
+                    BroadcastSend {
+                        panel: PanelId::new(),
+                        status: SendStatus::Queued,
+                        reason: None,
+                    },
+                    BroadcastSend {
+                        panel: PanelId::new(),
+                        status: SendStatus::Refused,
+                        reason: Some("busy".into()),
+                    },
+                ],
+            },
             ControlResponse::Subscribed {
                 session_id: SessionId::new(),
                 seq: 3,

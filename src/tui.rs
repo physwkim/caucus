@@ -895,8 +895,8 @@ async fn event_loop(
         //     (`caucus signal note`); announce it to the main worker. After
         //     round delivery: a finished round is the primary deliverable, and
         //     all pushes share the one-push-per-tick gate.
-        mux.poll_question_notices();
-        prof.lap("poll_question_notices");
+        mux.poll_main_notices();
+        prof.lap("poll_main_notices");
 
         // 6c. Task envelopes — type each panel's next owed A2A task
         //     instruction or notice into it (never over a chooser; main only

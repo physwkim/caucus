@@ -720,7 +720,8 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
   (cap 32, drop-oldest)에 쌓이고, round 배달과 동일한 deliverability gate
   (main `Idle` + compose hold 없음, `main_deliverable`)에서 tick당 하나씩
   `send_keys`로 들어간다. main이 사라지면(패널 없음/`Exited`) 큐를 버린다 —
-  round 배달과 같은 규칙.
+  round 배달과 같은 규칙. 같은 큐(`pending_main_notices`)에 `broadcast`의 send가
+  답한 뒤에 실패한 것도 선다(§7.11 입력 lane).
 - notice의 안내 절은 **배달 시점의 패널 상태**를 보고한다. notice는 round
   push 뒤에서 main 턴 하나를 통째로 기다릴 수 있고(같은 push-per-tick 게이트),
   그 창에서 질문한 패널이 정착하거나 종료할 수 있다: `Working`이면 "mid-turn,
@@ -748,7 +749,7 @@ shell로 보고하는(`reports_via = "shell"`, §6) 모든 sub-agent system prom
 **해결**: main의 턴 경계에서 원자적으로 전달한다. Claude Stop hook이 stdout에
 `{"decision":"block","reason":"<텍스트>"}`를 내면 Claude는 **같은 턴 안에서**
 reason을 피드백으로 받아 계속한다(공식 문서 검증). due인 round의 요약과 대기
-중인 question notice들을 그 reason으로 실어 보낸다. 키스트로크 push는 강등되지 않는다 — main이 먼저 idle이
+중인 main notice들(question 노트, 늦게 실패한 broadcast send)을 그 reason으로 실어 보낸다. 키스트로크 push는 강등되지 않는다 — main이 먼저 idle이
 된 흔한 경우는 여전히 push가 전달하며, hook-reply는 "round가 main 턴 도중
 완료"된 경우를 턴 경계에서 닫는 보완이다. A2A Task 보고는 싣지 않는다(§13.7). reason 줄이 hook
 클라이언트의 한도(`MAX_REPLY_LINE_BYTES`, 256 KiB)를 넘으면 hook이 버리므로 처음부터 키스트로크로
@@ -785,7 +786,7 @@ compose 중, 런타임 종료)가 코드 0줄로 allow에 정합한다. allow를
    `collect_workers` pull을 hook reply로 일반화한 것: latch 갱신(I-9) → push와
    동일한 `watch_ready` 판정 → 준비된 워커마다 `render_watch_delivery` 후 그
    watch 제거(I-10))
-   **또는** 대기 중인 question notice (`take_question_notice_texts` — §7.5 큐
+   **또는** 대기 중인 main notice (`take_main_notice_texts` — §7.5 큐
    전체를 batch; push는 push마다 main 턴을 하나 여니까 tick당 1건이지만, reply는
    하나의 이어지는 턴이라 나눠 보내면 notice가 main 턴 하나를 통째로 더
    기다린다). reason은 워커 요약이 앞(primary deliverable), notice들이 뒤.
@@ -813,7 +814,7 @@ EOF, 크기 초과, 파싱 실패, 미지의 action — 아무것도 출력하�
 `dropped-rounds.log`에 남는다. 전체 리포트는 어느 경우든 이미 디스크에 있다
 (`rounds/<panel-id>-<n>.md`).
 
-**종결 논증**: block 1회 = 준비된 워커 전체 + question notice 큐 전체
+**종결 논증**: block 1회 = 준비된 워커 전체 + main notice 큐 전체
 소비이므로, 연속 block은 그 사이 새로 도착한 deliverable(새로 정착한 워커 또는
 새 notice)이 있어야만 가능하다 — 종결은
 구조적이고 `stop_hook_active` 파싱이 필요 없다. Claude의 연속 block 8회 하드
@@ -1229,7 +1230,11 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   `Spawning`, 또는 bracketed paste가 꺼진 claude에 Enter로 제출하는 줄)에 보낸 send는
   받아들인 때부터 `START_LIMIT`(10분)이 지나면 쓰지 않고 답하고, 빚진 Enter는 아래
   조건부 send 규칙대로 쥔다. 답은 그것을 참으로 만드는 쓰기와 함께 준다: `send_keys`·
-  `send_key`·`broadcast`의 답은 그때까지 기다린다.
+  `send_key`의 답은 그때까지 기다린다. `broadcast`는 기다리지 않는다: 받아들인 순간
+  패널마다 send가 어디 있는지로 곧바로 답한다 — `written`(글이 쓰였다), `queued`(아직
+  아무것도 쓰이지 않았다), `refused`·`failed`(이유와 함께, 아무것도 쓰이지 않았다).
+  쓰이지 않은 것을 `ok`로 알리지 않는다. 그 뒤 실패한 send(시간 안에 쓰이지 않음, Enter를
+  포기함)는 main에 `[caucus]` notice로 알린다(`MainNotice::Undelivered`).
 - **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
   id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 다른 키가 그것을
   제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음) — 패널을 hook에 올리는
@@ -2411,7 +2416,7 @@ U+00AD, 태그 문자 U+E0001·U+E0020–E007F 등), 줄·문단 구분자(Zl·Z
 정착 보고도 envelope이라 같은 규칙을 타지만 머리가 다르다: `[task <id> report from <맡은 패널 role>]`.
 Task를 받기도 하고 맡기기도 하는 패널(main, 위임하는 빔라인 패널)이 보고를 자기에게 온 일로 읽지 않게,
 두 머리는 모양으로 갈린다. caucus가 main에 넣는 다른 글 — 워커 배달(push·pull·hook
-reply 공용), question notice, blocked-prompt notice, stranded nudge, resume notice — 도 조립하는 자리에서
+reply 공용), question notice, broadcast 실패 notice, blocked-prompt notice, stranded nudge, resume notice — 도 조립하는 자리에서
 같은 함수를 지난다. `[task ` escape도 그 함수(`visible`) 안에 있으므로, 워커의 마지막 메시지나 질문이
 `[task … report from …]` 줄을 지어내도 main에는 `\[task `로 보인다. 읽는 쪽에게 같은 머리로 보이는
 변형도 escape한다: `[` 뒤에 공백(탭·NBSP 포함)이 얼마든 오고 대소문자 상관없이 `task`가 오면 그 `[`를

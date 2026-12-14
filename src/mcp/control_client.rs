@@ -85,6 +85,10 @@ fn render_response(resp: ControlResponse) -> ToolOutcome {
             Ok(text) => ToolOutcome::Ok(text),
             Err(err) => ToolOutcome::Err(format!("serialise panel list: {err}")),
         },
+        ControlResponse::Broadcast { sends } => match serde_json::to_string_pretty(&sends) {
+            Ok(text) => ToolOutcome::Ok(text),
+            Err(err) => ToolOutcome::Err(format!("serialise broadcast: {err}")),
+        },
         ControlResponse::Hosts { hosts } => match serde_json::to_string_pretty(&hosts) {
             Ok(text) => ToolOutcome::Ok(text),
             Err(err) => ToolOutcome::Err(format!("serialise host list: {err}")),

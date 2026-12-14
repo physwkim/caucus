@@ -34,12 +34,12 @@ const COMPOSE_GRACE: Duration = Duration::from_secs(5);
 /// at most this often, so the safety net never floods its context every tick.
 const STRANDED_NUDGE_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// Most `question` notices queued for the main worker at once
-/// (`Multiplexer::pending_question_notices`). Delivery drains one per tick and
+/// Most notices queued for the main worker at once
+/// (`Multiplexer::pending_main_notices`). Delivery drains one per tick and
 /// needs an idle main, so a runaway agent posting questions in a loop would
 /// otherwise grow the queue without bound; past the cap the oldest is dropped
 /// with a warning — the newest question is the one still worth answering.
-pub(super) const QUESTION_NOTICE_CAP: usize = 32;
+pub(super) const MAIN_NOTICE_CAP: usize = 32;
 
 /// Per-captured-turn byte budget in the **on-disk** panel report
 /// ([`Multiplexer::assemble_watch_report`]). A turn body over this is head/tail
@@ -187,14 +187,37 @@ fn push_round_panel_footer(out: &mut String, c: &RoundPanelContribution) {
 /// deduped interim notice for each so the main worker can act before the
 /// stall alarm rather than the round silently stalling.
 /// One queued `question` note awaiting announcement to the main worker
-/// (`Multiplexer::pending_question_notices` →
-/// [`Multiplexer::poll_question_notices`]). The role is captured at enqueue —
+/// (`Multiplexer::pending_main_notices` →
+/// [`Multiplexer::poll_main_notices`]). The role is captured at enqueue —
 /// the panel may be gone by delivery time.
 #[derive(Debug, Clone)]
 pub(super) struct QuestionNotice {
     pub(super) panel: PanelId,
     pub(super) role: String,
     pub(super) body: String,
+}
+
+/// A notice queued for the main worker
+/// (`Multiplexer::pending_main_notices`).
+#[derive(Debug, Clone)]
+pub(super) enum MainNotice {
+    Question(QuestionNotice),
+    /// A `broadcast` send answered as written or queued that then failed:
+    /// `reason` says how. The role is captured when it was sent.
+    Undelivered {
+        panel: PanelId,
+        role: String,
+        reason: String,
+    },
+}
+
+impl MainNotice {
+    fn panel(&self) -> PanelId {
+        match self {
+            Self::Question(question) => question.panel,
+            Self::Undelivered { panel, .. } => *panel,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1495,23 +1518,27 @@ impl Multiplexer {
     }
 
     /// Queue a `question` note for announcement to the main worker
-    /// ([`Multiplexer::poll_question_notices`]). The role is captured now —
+    /// ([`Multiplexer::poll_main_notices`]). The role is captured now —
     /// the panel may be gone by delivery time, and the question can still be
     /// worth answering (it may explain *why* the panel died).
     pub(super) fn enqueue_question_notice(&mut self, panel: PanelId, role: String, body: String) {
-        if self.pending_question_notices.len() >= QUESTION_NOTICE_CAP {
-            let dropped = self.pending_question_notices.pop_front();
-            warn!(
-                panel = %panel,
-                dropped = ?dropped.map(|n| n.panel),
-                "question-notice queue full; dropped the oldest notice"
-            );
-        }
-        self.pending_question_notices
-            .push_back(QuestionNotice { panel, role, body });
+        self.enqueue_main_notice(MainNotice::Question(QuestionNotice { panel, role, body }));
     }
 
-    /// Announce queued `question` notes to the main worker, one per tick,
+    /// Queue `notice` for the main worker ([`Multiplexer::poll_main_notices`]).
+    pub(super) fn enqueue_main_notice(&mut self, notice: MainNotice) {
+        if self.pending_main_notices.len() >= MAIN_NOTICE_CAP {
+            let dropped = self.pending_main_notices.pop_front();
+            warn!(
+                panel = %notice.panel(),
+                dropped = ?dropped.map(|n| n.panel()),
+                "main-notice queue full; dropped the oldest notice"
+            );
+        }
+        self.pending_main_notices.push_back(notice);
+    }
+
+    /// Announce queued notices to the main worker, one per tick,
     /// under the same deliverability gate as every other caucus→main push
     /// (`Multiplexer::main_deliverable`). Called once per event-loop tick,
     /// after round delivery — a finished round is the primary deliverable.
@@ -1520,8 +1547,8 @@ impl Multiplexer {
     /// (mirroring round delivery). If the main worker is gone — no main panel,
     /// or it `Exited` — the queue is dropped with a warning: no wake path will
     /// ever exist, exactly the round-delivery rule.
-    pub fn poll_question_notices(&mut self) {
-        if self.pending_question_notices.is_empty() {
+    pub fn poll_main_notices(&mut self) {
+        if self.pending_main_notices.is_empty() {
             return;
         }
         let main_live = self.main_panel_id.is_some_and(|id| {
@@ -1532,35 +1559,35 @@ impl Multiplexer {
         });
         if !main_live {
             warn!(
-                dropped = self.pending_question_notices.len(),
-                "main worker gone; dropping queued question notices"
+                dropped = self.pending_main_notices.len(),
+                "main worker gone; dropping queued main notices"
             );
-            self.pending_question_notices.clear();
+            self.pending_main_notices.clear();
             return;
         }
         if !self.main_deliverable() {
             return;
         }
-        let Some(notice) = self.pending_question_notices.front() else {
+        let Some(notice) = self.pending_main_notices.front() else {
             return;
         };
-        let text = self.question_notice(notice);
+        let text = self.main_notice(notice);
         // `main_live` + `main_deliverable` imply the main panel exists.
         let main_id = self
             .main_panel_id
             .expect("deliverable implies a main panel");
         match McpToolSurface::send_keys(self, main_id, &text, true) {
             Ok(()) => {
-                self.pending_question_notices.pop_front();
+                self.pending_main_notices.pop_front();
             }
             Err(err) => {
-                warn!(error = %err, "question notice delivery to main panel failed; will retry")
+                warn!(error = %err, "notice delivery to main panel failed; will retry")
             }
         }
     }
 
-    /// Drain every queued question notice, rendered for delivery — the
-    /// hook-reply counterpart of [`Multiplexer::poll_question_notices`]
+    /// Drain every queued notice, rendered for delivery — the
+    /// hook-reply counterpart of [`Multiplexer::poll_main_notices`]
     /// (`docs/design.md` §7.6). The push path delivers one notice per tick
     /// because each push opens its own main turn; the hook reply is one
     /// continuing turn, so it batches the whole queue — a notice held back
@@ -1568,9 +1595,25 @@ impl Multiplexer {
     /// latency this path exists to remove. Caller (the hook-delivery block in
     /// `handle_signal_with_reply`) guarantees the texts are delivered or fall
     /// back to a keystroke, mirroring the round summary.
-    pub(super) fn take_question_notice_texts(&mut self) -> Vec<String> {
-        let notices = std::mem::take(&mut self.pending_question_notices);
-        notices.iter().map(|n| self.question_notice(n)).collect()
+    pub(super) fn take_main_notice_texts(&mut self) -> Vec<String> {
+        let notices = std::mem::take(&mut self.pending_main_notices);
+        notices.iter().map(|n| self.main_notice(n)).collect()
+    }
+
+    /// Render one notice for injection into the main panel.
+    fn main_notice(&self, notice: &MainNotice) -> String {
+        match notice {
+            MainNotice::Question(question) => self.question_notice(question),
+            MainNotice::Undelivered {
+                panel,
+                role,
+                reason,
+            } => visible(&format!(
+                "[caucus] your broadcast to panel {panel} (role: {role}) did not go \
+                 through: {reason}"
+            ))
+            .into_owned(),
+        }
     }
 
     /// Render one question notice for injection into the main panel.
@@ -4717,11 +4760,18 @@ mod tests {
         mux.shutdown();
     }
 
+    fn question_body(notice: Option<&MainNotice>) -> &str {
+        match notice {
+            Some(MainNotice::Question(question)) => &question.body,
+            other => panic!("not a question: {other:?}"),
+        }
+    }
+
     /// A queued question notice is injected into an idle main — which flips
     /// it `Working` (the injected turn), closing the deliverability gate: at
     /// most one notice lands per tick, the rest stay queued.
     #[tokio::test]
-    async fn poll_question_notices_delivers_one_notice_per_tick_to_idle_main() {
+    async fn poll_main_notices_delivers_one_notice_per_tick_to_idle_main() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
@@ -4730,14 +4780,14 @@ mod tests {
         mux.enqueue_question_notice(sub, "reviewer".into(), "first question?".into());
         mux.enqueue_question_notice(sub, "reviewer".into(), "second question?".into());
 
-        mux.poll_question_notices();
+        mux.poll_main_notices();
         assert_eq!(
-            mux.pending_question_notices.len(),
+            mux.pending_main_notices.len(),
             1,
             "one notice delivered, the other queued"
         );
         assert_eq!(
-            mux.pending_question_notices.front().unwrap().body,
+            question_body(mux.pending_main_notices.front()),
             "second question?",
             "delivery is FIFO"
         );
@@ -4748,8 +4798,8 @@ mod tests {
         );
 
         // Same tick again: the gate is now closed (main `Working`).
-        mux.poll_question_notices();
-        assert_eq!(mux.pending_question_notices.len(), 1);
+        mux.poll_main_notices();
+        assert_eq!(mux.pending_main_notices.len(), 1);
         mux.shutdown();
     }
 
@@ -4804,7 +4854,7 @@ mod tests {
     /// delivery — the same `COMPOSE_GRACE` gate as round delivery. The notice
     /// stays queued for a later tick.
     #[tokio::test]
-    async fn poll_question_notices_holds_while_the_user_composes() {
+    async fn poll_main_notices_holds_while_the_user_composes() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
@@ -4812,9 +4862,9 @@ mod tests {
         mux.enqueue_question_notice(PanelId::new(), "reviewer".into(), "held?".into());
         mux.main_compose_since = Some(Instant::now());
 
-        mux.poll_question_notices();
+        mux.poll_main_notices();
         assert_eq!(
-            mux.pending_question_notices.len(),
+            mux.pending_main_notices.len(),
             1,
             "the compose hold must keep the notice queued"
         );
@@ -4830,22 +4880,22 @@ mod tests {
     /// exist: the queue is dropped rather than accreting forever — the same
     /// rule round delivery applies.
     #[tokio::test]
-    async fn poll_question_notices_drops_the_queue_when_main_is_gone() {
+    async fn poll_main_notices_drops_the_queue_when_main_is_gone() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let main = push_cat_panel(&mut mux, "main", PanelState::Exited);
         mux.main_panel_id = Some(main);
         mux.enqueue_question_notice(PanelId::new(), "reviewer".into(), "anyone?".into());
 
-        mux.poll_question_notices();
+        mux.poll_main_notices();
         assert!(
-            mux.pending_question_notices.is_empty(),
+            mux.pending_main_notices.is_empty(),
             "no main worker will ever answer; the queue must not accrete"
         );
         mux.shutdown();
     }
 
-    /// The notice queue is bounded: past `QUESTION_NOTICE_CAP` the oldest is
+    /// The notice queue is bounded: past `MAIN_NOTICE_CAP` the oldest is
     /// dropped, so a chatty sub cannot grow caucus memory without bound while
     /// the main worker is busy.
     #[tokio::test]
@@ -4853,12 +4903,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let sub = PanelId::new();
-        for i in 0..=QUESTION_NOTICE_CAP {
+        for i in 0..=MAIN_NOTICE_CAP {
             mux.enqueue_question_notice(sub, "reviewer".into(), format!("q{i}"));
         }
-        assert_eq!(mux.pending_question_notices.len(), QUESTION_NOTICE_CAP);
+        assert_eq!(mux.pending_main_notices.len(), MAIN_NOTICE_CAP);
         assert_eq!(
-            mux.pending_question_notices.front().unwrap().body,
+            question_body(mux.pending_main_notices.front()),
             "q1",
             "the oldest notice is the one dropped"
         );
@@ -4949,7 +4999,7 @@ mod tests {
             "the round stays for the keystroke push after the grace"
         );
         assert_eq!(
-            mux.pending_question_notices.len(),
+            mux.pending_main_notices.len(),
             1,
             "the notice queue also survives the compose hold"
         );
@@ -4986,7 +5036,7 @@ mod tests {
             "a dead hook must not consume the round"
         );
         assert_eq!(
-            mux.pending_question_notices.len(),
+            mux.pending_main_notices.len(),
             1,
             "a dead hook must not consume the notice queue either"
         );
@@ -5026,7 +5076,7 @@ mod tests {
             "no round is consumed by a sub panel's signal"
         );
         assert_eq!(
-            mux.pending_question_notices.len(),
+            mux.pending_main_notices.len(),
             1,
             "no notice is consumed by a sub panel's signal"
         );
@@ -5133,7 +5183,7 @@ mod tests {
             "the queue is batched: {reason}"
         );
         assert!(
-            mux.pending_question_notices.is_empty(),
+            mux.pending_main_notices.is_empty(),
             "delivered notices are consumed"
         );
         assert_eq!(
@@ -5170,15 +5220,15 @@ mod tests {
         );
         assert!(mux.watches.is_empty(), "the round is consumed");
         assert!(
-            mux.pending_question_notices.is_empty(),
+            mux.pending_main_notices.is_empty(),
             "the notices are consumed"
         );
 
         // Exactly-once on both: neither push has anything left.
         mux.poll_worker_watches();
-        mux.poll_question_notices();
+        mux.poll_main_notices();
         assert!(mux.watches.is_empty());
-        assert!(mux.pending_question_notices.is_empty());
+        assert!(mux.pending_main_notices.is_empty());
         mux.shutdown();
     }
 

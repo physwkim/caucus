@@ -49,8 +49,8 @@ mod visible;
 mod wait;
 
 use self::lane::{InputId, Lane};
-use self::mcp::{ParkedBroadcast, Reply};
-use self::rounds::{QuestionNotice, WorkerWatch};
+use self::mcp::Reply;
+use self::rounds::{MainNotice, WorkerWatch};
 pub(crate) use self::scroll::ScrollState;
 
 /// The live multiplexer: one [`Session`] plus every panel running in it.
@@ -125,8 +125,6 @@ pub struct Multiplexer {
     replies: HashMap<InputId, Reply>,
     /// The last [`InputId`] given out.
     next_input: InputId,
-    /// `broadcast` calls whose sends are not all answered yet.
-    broadcasts: HashMap<InputId, ParkedBroadcast>,
     /// The panel awaiting a close confirmation (`Ctrl-A x`), or `None`. While
     /// `Some`, the close-confirm prompt is drawn and the focus router captures
     /// keys ([`crate::input::FocusRouter::set_confirm_open`]): `y` kills the
@@ -236,14 +234,16 @@ pub struct Multiplexer {
     /// leaves `Working` (a real boundary), sits on a blocked prompt, or is
     /// detached.
     lost_turn_probe: HashMap<PanelId, input::LostTurnProbe>,
-    /// `question` notes posted by panel agents (`caucus signal note --kind
-    /// question`), waiting to be announced to the main worker. FIFO, drained
-    /// one per tick by [`Multiplexer::poll_question_notices`] under the same
+    /// Notices waiting to be announced to the main worker: `question` notes
+    /// posted by panel agents (`caucus signal note --kind question`), and
+    /// `broadcast` sends that failed after the broadcast was answered. FIFO,
+    /// drained
+    /// one per tick by [`Multiplexer::poll_main_notices`] under the same
     /// `main_deliverable` gate as every other caucus→main push. Capped at
-    /// [`rounds::QUESTION_NOTICE_CAP`] (oldest dropped, with a warning) so a
+    /// [`rounds::MAIN_NOTICE_CAP`] (oldest dropped, with a warning) so a
     /// runaway agent cannot grow it unbounded. Ephemeral, like
     /// `watches`: a notice does not survive a caucus restart.
-    pending_question_notices: VecDeque<QuestionNotice>,
+    pending_main_notices: VecDeque<MainNotice>,
     /// Instant of the last stranded-main nudge, or `None` while not stranded.
     /// caucus's only caucus→main pushes require a registered round; if the
     /// main worker ends its turn without one while sub-panels still run, no
@@ -474,13 +474,12 @@ impl Multiplexer {
                 lanes: HashMap::new(),
                 replies: HashMap::new(),
                 next_input: 0,
-                broadcasts: HashMap::new(),
                 pending_close: None,
                 main_panel_id: None,
                 main_compose_since: None,
                 main_last_boundary_hook_continued: false,
                 notified_blockers: HashMap::new(),
-                pending_question_notices: VecDeque::new(),
+                pending_main_notices: VecDeque::new(),
                 auto_answered: HashMap::new(),
                 local_commands_without_turn: HashSet::new(),
                 outstanding_prompts: HashMap::new(),
