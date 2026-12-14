@@ -874,41 +874,63 @@ impl TaskStore {
         Ok(delta)
     }
 
-    /// Fail every open task assigned to `panel`, which is gone for good
-    /// (`why`): its delegator must not wait for it forever. A task whose
-    /// write fails stays open and is logged.
-    pub fn fail_assigned_to(
-        &mut self,
-        panel: PanelId,
-        why: &str,
-        now: DateTime<Utc>,
-    ) -> Vec<Delta> {
+    /// Close what `panel`, gone for good, leaves behind (`fate` says how:
+    /// "was killed"), so no one waits on it forever: the open tasks assigned
+    /// to it fail, the open tasks it delegated are canceled, and the reports
+    /// owed to it are marked told, as no one is left to read them. All by
+    /// caucus; a task whose write fails stays as it was and is logged.
+    pub fn close_tasks_of(&mut self, panel: PanelId, fate: &str, now: DateTime<Utc>) -> Vec<Delta> {
         let now = wire_time(now);
-        let open: Vec<OpenTask> = self
+        let gone = Principal::Panel(panel);
+        let touched: Vec<Entry> = self
             .tasks
             .values()
-            .filter_map(|e| match e {
-                Entry::Open(t) if t.common.tenant == panel => Some(t.clone()),
-                _ => None,
-            })
+            .filter(|e| e.common().tenant == panel || e.common().delegator == gone)
+            .cloned()
             .collect();
         let mut deltas = Vec::new();
-        for task in open {
-            let before: TaskState = task.state.into();
+        for entry in touched {
+            let before = entry.state();
+            let task = match entry {
+                Entry::Open(task) => task,
+                Entry::Closed(t) => {
+                    if t.common.delegator == gone
+                        && let Err(err) = self.mark_reported(t.common.id, t.common.status_seq)
+                    {
+                        warn!(task = %t.common.id, %err, "could not retire a report owed to a gone panel");
+                    }
+                    continue;
+                }
+            };
+            let (state, text) = if task.common.tenant == panel {
+                (
+                    TerminalState::Failed,
+                    format!("caucus: the assignee panel {fate}"),
+                )
+            } else {
+                (
+                    TerminalState::Canceled,
+                    format!("caucus: the delegating panel {fate}"),
+                )
+            };
             let message = Message {
                 message_id: Uuid::new_v4().to_string(),
                 context_id: Some(task.common.context_id.clone()),
                 task_id: Some(task.common.id.to_string()),
                 role: Role::Agent,
-                parts: vec![Part::text(format!("caucus: {why}"))],
+                parts: vec![Part::text(text)],
                 metadata: None,
                 extensions: Vec::new(),
                 reference_task_ids: Vec::new(),
             };
-            let entry = Entry::Closed(task.close(TerminalState::Failed, Some(message), now));
+            let mut closed = task.close(state, Some(message), now);
+            if closed.common.delegator == gone {
+                closed.common.reported = closed.common.status_seq;
+            }
+            let entry = Entry::Closed(closed);
             let delta = Delta {
                 task_id: entry.common().id,
-                tenant: panel,
+                tenant: entry.common().tenant,
                 delegator: entry.common().delegator,
                 by: Actor::Caucus,
                 before: Some(before),
@@ -918,7 +940,7 @@ impl TaskStore {
             match self.commit(entry) {
                 Ok(()) => deltas.push(delta),
                 Err(err) => {
-                    warn!(task = %delta.task_id, %err, "could not fail the task of a killed panel")
+                    warn!(task = %delta.task_id, %err, "could not close the task of a gone panel")
                 }
             }
         }
@@ -1633,21 +1655,35 @@ mod tests {
             .unwrap();
     }
 
-    /// Killing the assignee fails its open tasks, by caucus, and leaves its
-    /// closed ones alone.
+    /// A panel gone for good fails the open tasks assigned to it, cancels
+    /// the open ones it delegated, all by caucus, and owes no report: those
+    /// it was owed are marked told. Closed tasks keep their state.
     #[test]
-    fn fail_assigned_to_fails_open_tasks_only() {
+    fn closing_a_gone_panels_tasks() {
         let mut f = fixture();
         let open = f.create();
         let closed = f.create();
         f.report(&closed, Report::Completed).unwrap();
-        let deltas =
-            f.store
-                .fail_assigned_to(f.worker, "the assignee panel was killed", Utc::now());
+        let deltas = f.store.close_tasks_of(f.worker, "was killed", Utc::now());
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].by, Actor::Caucus);
         assert_eq!(f.state(&open), TaskState::Failed);
         assert_eq!(f.state(&closed), TaskState::Completed);
+
+        let delegated = f.create();
+        let settled = f.create();
+        f.report(&settled, Report::Completed).unwrap();
+        assert_eq!(
+            f.store.owed_reports().len(),
+            3,
+            "failed, completed, completed"
+        );
+        let deltas = f.store.close_tasks_of(f.main, "was killed", Utc::now());
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].by, Actor::Caucus);
+        assert_eq!(f.state(&delegated), TaskState::Canceled);
+        assert_eq!(f.state(&settled), TaskState::Completed);
+        assert!(f.store.owed_reports().is_empty(), "no one to tell");
     }
 
     /// Instructions are owed in order until marked; a reminder is owed once

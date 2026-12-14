@@ -212,7 +212,7 @@ impl Multiplexer {
             Err(err) => {
                 warn!(%host, role = %record.role, error = %format!("{err:#}"), "sub-host panel not restored");
                 if let Some(old) = record.panel_id {
-                    self.fail_tasks_of(old, "the assignee panel could not be restored on resume");
+                    self.close_tasks_of(old, "could not be restored on resume");
                 }
                 // The branch holds the earlier agent's work: only the
                 // checkout goes.
@@ -244,7 +244,7 @@ impl Multiplexer {
             "sub-host panel not restored"
         );
         if let Some(old) = restore.record.panel_id {
-            self.fail_tasks_of(old, "the assignee panel could not be restored on resume");
+            self.close_tasks_of(old, "could not be restored on resume");
         }
         if let Stage::CheckedOut(path) = restore.stage {
             self.dispose_worktrees(

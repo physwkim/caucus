@@ -453,7 +453,7 @@ impl Multiplexer {
         }
         let detached = self.detach_panel(panel_id)?;
         self.retire_worktree(&detached);
-        self.fail_tasks_of(panel_id, "the assignee panel was killed");
+        self.close_tasks_of(panel_id, "was killed");
         Ok(())
     }
 
@@ -598,7 +598,7 @@ impl Multiplexer {
                 // as a kill — directory reclaimed, branch + commits kept), then
                 // surface the spawn failure.
                 self.retire_worktree(&orphan);
-                self.fail_tasks_of(panel_id, "the assignee panel could not be restarted");
+                self.close_tasks_of(panel_id, "could not be restarted");
                 return Err(err);
             }
         };

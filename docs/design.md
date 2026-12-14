@@ -2024,7 +2024,9 @@ rename으로 먼저 쓰고 성공한 뒤에만 메모리를 바꾼다 — 쓰기
 패널 id는 resume과 `restart_panel`에서 바뀐다. session record의 패널 항목에 이전 패널 id를 남기고,
 resume은 패널을 다시 띄운 뒤 Task의 `tenant`·`delegator`를 새 id로 옮긴다. `restart_panel`도 같다.
 kill된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에 맡겨진 열린 Task는 FAILED가 된다 — 맡긴
-쪽이 영원히 기다리지 않게. 세션 종료(shutdown)는 Task를 그대로 둔다. 패널이 `Exited`가
+쪽이 영원히 기다리지 않게. 그 패널이 맡긴 열린 Task는 caucus가 CANCELED로 닫고, 그 Task를 본 맡은
+패널에는 취소 envelope(`from caucus`)이 간다. 그 패널에게 빚진 보고는 읽을 쪽이 없으므로 표시하고
+끝낸다. 한 주인이 셋을 한다(`TaskStore::close_tasks_of`). 세션 종료(shutdown)는 Task를 그대로 둔다. 패널이 `Exited`가
 된 것만으로는 바꾸지 않는다: `restart_panel`이 되살릴 수 있다. 다만 `Exited` 패널은 그 id로 다시 돌지
 않으므로(재시작은 Task가 옮겨 가는 새 패널이다) envelope을 보내지 않고 새 Task도 받지 않는다 —
 화면에 없는 패널과 같다(`takes_envelopes`). 새 Task는 `invalid_request`("has exited")로 거부된다.

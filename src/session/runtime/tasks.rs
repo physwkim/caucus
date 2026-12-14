@@ -712,20 +712,14 @@ impl Multiplexer {
             }
             A2aCall::CancelTask(request) => {
                 let before = self.check_tenant(&request.id, request.tenant.as_deref())?;
+                let seen = self.assignee_has_seen(&before);
                 let delta = self.tasks.cancel(&request.id, by, now)?;
                 let task = delta.task_id;
                 self.apply_task_delta(delta);
                 // The assignee is told only of a task it has seen.
-                let seen = before.delivered > 0
-                    || matches!(self.outbox.in_flight.get(&before.tenant),
-                        Some(InFlight { sent: Sent::Instruction { task: t, .. }, .. }) if *t == task);
                 if seen {
-                    let text = envelope(
-                        task,
-                        &self.sender_label(by),
-                        "canceled: stop work on this task and do not report on it.",
-                    );
-                    self.outbox.notice(before.tenant, text);
+                    let label = self.sender_label(by);
+                    self.tell_canceled(task, before.tenant, &label);
                 }
                 Ok(Now(a2a_response(self.task_copy(task))))
             }
@@ -930,16 +924,47 @@ impl Multiplexer {
         self.outbox.reports_pending = true;
     }
 
-    /// Fail the open tasks assigned to `panel`, which is gone for good
-    /// (killed, or not brought back): their delegators must not wait for it.
-    pub(crate) fn fail_tasks_of(&mut self, panel: PanelId, why: &str) {
-        let deltas = self.tasks.fail_assigned_to(panel, why, Utc::now());
+    /// Close the tasks of `panel`, gone for good (`fate`: killed, or not
+    /// brought back): its delegators and its assignees must not wait for it.
+    /// An assignee is told of a cancel only on a task it has seen.
+    pub(crate) fn close_tasks_of(&mut self, panel: PanelId, fate: &str) {
+        let seen: HashSet<TaskId> = self
+            .tasks
+            .all()
+            .filter(|info| {
+                info.delegator == Principal::Panel(panel) && self.assignee_has_seen(info)
+            })
+            .map(|info| info.id)
+            .collect();
+        let deltas = self.tasks.close_tasks_of(panel, fate, Utc::now());
         if !deltas.is_empty() {
-            warn!(%panel, tasks = deltas.len(), %why, "failed the open tasks of a panel");
+            warn!(%panel, tasks = deltas.len(), %fate, "closed the open tasks of a gone panel");
         }
         for delta in deltas {
+            let (task, tenant) = (delta.task_id, delta.tenant);
             self.apply_task_delta(delta);
+            if seen.contains(&task) {
+                self.tell_canceled(task, tenant, "caucus");
+            }
         }
+    }
+
+    /// Whether the assignee has seen `info`'s task: an instruction of it was
+    /// delivered or is being typed.
+    fn assignee_has_seen(&self, info: &TaskInfo) -> bool {
+        info.delivered > 0
+            || matches!(self.outbox.in_flight.get(&info.tenant),
+                Some(InFlight { sent: Sent::Instruction { task, .. }, .. }) if *task == info.id)
+    }
+
+    /// Tell `tenant` that `task` was canceled by `by`.
+    fn tell_canceled(&mut self, task: TaskId, tenant: PanelId, by: &str) {
+        let text = envelope(
+            task,
+            by,
+            "canceled: stop work on this task and do not report on it.",
+        );
+        self.outbox.notice(tenant, text);
     }
 }
 
@@ -1892,6 +1917,33 @@ mod tests {
             mux.poll_task_delivery();
             assert!(
                 screen(&mut mux, restarted).contains(&format!("[task {task} from user] do it"))
+            );
+            mux.shutdown();
+        }
+
+        /// Killing a panel that delegated work cancels its open task, by
+        /// caucus, tells the assignee that had seen it to stop, and leaves no
+        /// report owed to the killed panel.
+        #[tokio::test]
+        async fn killing_the_delegator_cancels_its_open_tasks() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let lead = agent(&mut mux, "lead");
+            let helper = agent(&mut mux, "helper");
+            let task = delegate_as(&mut mux, Principal::Panel(lead), helper, "part");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            mux.kill_panel(lead).unwrap();
+            assert_eq!(
+                mux.tasks.get(&task.to_string()).unwrap().state,
+                TaskState::Canceled
+            );
+            assert!(mux.tasks.owed_reports().is_empty(), "no one to tell");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(
+                screen(&mut mux, helper).contains(&format!("[task {task} from caucus] canceled")),
+                "the assignee is told to stop"
             );
             mux.shutdown();
         }
