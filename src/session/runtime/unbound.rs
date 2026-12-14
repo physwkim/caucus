@@ -86,8 +86,8 @@ enum SignalOwner {
     /// A claude the panel's agent started: dropped.
     Nested,
     /// The hook could not tell, or the panel's agent is not known: its turn
-    /// signals and submits count for the panel, but its `SessionStart` moves
-    /// no conversation.
+    /// signals count for the panel, but its submits are dropped and its
+    /// `SessionStart` moves no conversation.
     Unproven,
 }
 
@@ -132,8 +132,9 @@ impl Multiplexer {
 
     /// Ingest a lifecycle signal, under the same rule as
     /// [`Self::handle_bound_signal`]. Only the panel's own claude, proven,
-    /// can by its `SessionStart` move it to another conversation: `/clear`
-    /// began one, a resume continued one, or the panel had none recorded.
+    /// can submit to it or, by its `SessionStart`, move it to another
+    /// conversation: `/clear` began one, a resume continued one, or the
+    /// panel had none recorded.
     pub(super) fn handle_bound_lifecycle(&mut self, sig: LifecycleSignal) {
         let owner = self.signal_owner(sig.panel_id, sig.claude);
         if owner == SignalOwner::Nested {
@@ -145,7 +146,15 @@ impl Multiplexer {
             return;
         }
         if let LifecycleKind::PromptSubmit { prompt_id, sends } = sig.kind {
-            self.handle_prompt_submit(sig.panel_id, prompt_id, &sends, sig.fired_ns);
+            if owner == SignalOwner::Panel {
+                self.handle_prompt_submit(sig.panel_id, prompt_id, &sends, sig.fired_ns);
+            } else {
+                debug!(
+                    panel = %sig.panel_id,
+                    claude = ?sig.claude,
+                    "submit of a claude not proven the panel's own; dropped"
+                );
+            }
             return;
         }
         if owner == SignalOwner::Panel
@@ -958,11 +967,12 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A submit whose claude the hook could not prove the panel's own counts
-    /// for a claude panel, as its Stop does; on a codex panel or one not
-    /// known to run claude no submit opens a turn, proven or not.
+    /// Only a submit of a claude panel's own claude, proven, opens a turn:
+    /// one the hook could not prove the panel's is dropped, though its Stop
+    /// counts; on a codex panel or one not known to run claude no submit
+    /// opens a turn, proven or not.
     #[tokio::test]
-    async fn a_submit_counts_only_for_a_claude_panel() {
+    async fn a_submit_counts_only_from_a_proven_own_claude() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let (own, _) = claudes();
@@ -980,7 +990,8 @@ mod tests {
         let unknown = push_cat_panel(&mut mux, "worker", PanelState::Working);
 
         for (id, hook, opens) in [
-            (claude, None, true),
+            (claude, own, true),
+            (claude, None, false),
             (codex, None, false),
             (codex, own, false),
             (unknown, own, false),

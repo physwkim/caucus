@@ -1128,8 +1128,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
     manifest·lane event 스트림·round 어디에도 닿지 않는다.
   - `Panel`: manifest가 claude 패널로 적고 `started_by`가 `no_claude`. 패널의 신호다.
   - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
-    읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 턴 신호와 제출 신호는
-    패널의 것으로 세지만, `SessionStart`는 대화를 옮기지 않는다.
+    읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 턴 신호는 패널의 것으로
+    세지만, 제출 신호는 버리고 `SessionStart`는 대화를 옮기지 않는다.
 - **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
   자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
   pid(놓치거나 wrapper가 claude를 다시 띄우면 낡는다)도 아니다. 증거는 신호를 낸
@@ -1218,8 +1218,8 @@ claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고
 hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,
 턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상
 경로다). Stop이 말하는 것 — `last_message`, 그 턴의 커밋, 맡은 Task의 리마인더 — 은
-Hook 모드처럼 기록한다(`record_turn_signal`). Hook 모드 패널에서는 패널 자신의 claude로 증명되지 않은(§7.10의 `Unproven`)
-제출도 그 Stop처럼 패널의 것으로 세고, `Nested`의 것은 버린다. Hook 모드에서:
+Hook 모드처럼 기록한다(`record_turn_signal`). Hook 모드 패널에서는 패널 자신의 claude로 증명된(§7.10의 `Panel`) 제출만
+패널의 것으로 세고, `Unproven`·`Nested`의 제출은 버린다. Hook 모드에서:
 
 - **send는 스스로를 밝힌다**: claude가 `user` 기록에 프롬프트로 남길 줄이면,
   그리고 그때만 caucus는 send에 marker를 달고 기록한다. claude 패널(manifest의
