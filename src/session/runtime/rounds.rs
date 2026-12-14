@@ -3385,6 +3385,8 @@ mod tests {
             mux.watches.is_empty(),
             "the spent watch is retired once delivered",
         );
+        mux.enters_due();
+        mux.poll_pending_submits();
 
         // Main acts on it and sends task 2. The watch re-arms — this is the step
         // that used to require a fresh register_round.
@@ -3532,6 +3534,8 @@ mod tests {
             mux.watches.iter().any(|w| w.panel == slow),
             "slow panel not yet delivered",
         );
+        mux.enters_due();
+        mux.poll_pending_submits();
         assert_eq!(
             mux.panels().iter().find(|p| p.id == slow).unwrap().state(),
             PanelState::Working,
@@ -5338,6 +5342,8 @@ mod tests {
 
         // First nudge fires and flips main to Working.
         mux.poll_stranded_main();
+        mux.enters_due();
+        mux.poll_pending_submits();
         let armed = mux.main_stranded_last_nudge;
         assert!(armed.is_some());
         assert_eq!(

@@ -139,10 +139,10 @@ pub enum A2aCall {
 }
 
 /// What a conditional `send_keys` requires of its panel: checked when the
-/// text is written and again whenever caucus writes the rest of it later (a
-/// held-back Enter, input held for a booting agent), on the event loop that
-/// serializes all panel input, so nothing can change the panel between the
-/// check and the write. A held-back Enter whose panel has left the condition
+/// send arrives, when its text is written (a send waits whole while its
+/// panel cannot take it) and when its held-back Enter is, on the event loop
+/// that serializes all panel input, so nothing can change the panel between
+/// the check and the write. A held-back Enter whose panel has left the condition
 /// waits, its text pasted, until the panel is back in it; the send is
 /// answered when it is written.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1098,7 +1098,7 @@ impl Multiplexer {
             return;
         }
         let owed_prompt = self.settle_owed_enter(panel_id).is_some_and(|settled| {
-            self.sends.enter(panel_id, &settled.sends);
+            self.sends.enter(panel_id, settled.send.as_slice());
             settled.prompt
         });
         if own_prompt || owed_prompt {
@@ -1649,6 +1649,8 @@ mod tests {
             PanelState::Idle,
             "a classified local command opens no turn"
         );
+        mux.enters_due();
+        mux.poll_pending_submits();
 
         // The brief lands while the compaction is still running: it opens a
         // turn and flips the panel `Working`, but the agent has not run it.

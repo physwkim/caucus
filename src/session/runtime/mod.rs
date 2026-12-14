@@ -47,7 +47,7 @@ mod unbound;
 mod visible;
 mod wait;
 
-use self::mcp::PendingSubmit;
+use self::mcp::PanelInput;
 use self::rounds::{QuestionNotice, WorkerWatch};
 pub(crate) use self::scroll::ScrollState;
 
@@ -116,14 +116,14 @@ pub struct Multiplexer {
     /// `wait` calls whose panel was still busy when drained; answered by
     /// [`Multiplexer::poll_waits`].
     pending_waits: Vec<wait::PendingWait>,
-    /// Input owed to panels, written by [`Multiplexer::poll_pending_submits`]:
-    /// everything sent to an agent that has not yet enabled bracketed paste,
-    /// and submitting Enters held back from bracketed pastes until the agent
-    /// has ingested the paste. A bracketed-paste agent (Claude Code) that
-    /// commits a large paste to a `[Pasted text #N]` placeholder swallows a
-    /// `\r` arriving in the *same* PTY burst, so the submit is delivered as a
-    /// discrete keypress on a later tick.
-    pending_submits: Vec<PendingSubmit>,
+    /// Input owed to each panel, written in order by
+    /// [`Multiplexer::poll_pending_submits`]: the sends it cannot take yet,
+    /// and the submitting Enter of the bracketed paste written last, held back
+    /// until the agent has ingested the paste. A bracketed-paste agent (Claude
+    /// Code) that commits a large paste to a `[Pasted text #N]` placeholder
+    /// swallows a `\r` arriving in the *same* PTY burst, so the submit is
+    /// delivered as a discrete keypress on a later tick.
+    pending_input: HashMap<PanelId, PanelInput>,
     /// The panel awaiting a close confirmation (`Ctrl-A x`), or `None`. While
     /// `Some`, the close-confirm prompt is drawn and the focus router captures
     /// keys ([`crate::input::FocusRouter::set_confirm_open`]): `y` kills the
@@ -468,7 +468,7 @@ impl Multiplexer {
                 watched_in_flight: HashSet::new(),
                 pending_spawns: Vec::new(),
                 pending_waits: Vec::new(),
-                pending_submits: Vec::new(),
+                pending_input: HashMap::new(),
                 pending_close: None,
                 main_panel_id: None,
                 main_compose_since: None,

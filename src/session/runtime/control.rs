@@ -434,13 +434,13 @@ mod tests {
         }
 
         // Each real panel took the text with `enter=true`: written and its
-        // turn opened (`Working`), or held, Enter included, for an agent still
-        // booting, whose turn opens when it is written. The ghost did nothing.
+        // turn opened (`Working`), or held whole for an agent still booting,
+        // whose turn opens when it is written. The ghost did nothing.
         for id in [a, b] {
             let state = mux.panels().iter().find(|p| p.id == id).unwrap().state();
             assert!(
                 state == PanelState::Working
-                    || (state == PanelState::Spawning && mux.submit_pending(id)),
+                    || (state == PanelState::Spawning && mux.pending_input.contains_key(&id)),
                 "{state:?}"
             );
         }
