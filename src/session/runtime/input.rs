@@ -153,6 +153,24 @@ impl LostTurnProbe {
     }
 }
 
+/// What [`Multiplexer::open_turn`] started.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Opened {
+    /// The panel went `Working` by it.
+    pub(super) working: bool,
+    /// It armed the panel's watch.
+    pub(super) watch: bool,
+}
+
+/// The turn a paste whose Enter is owed opened ([`Multiplexer::pasted_turn`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PastedTurn {
+    /// The panel's capture count once it was open.
+    pub(super) turns: usize,
+    /// Its opening armed the panel's watch.
+    pub(super) watch: bool,
+}
+
 /// What a submitted line is, for [`Multiplexer::open_turn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Submission {
@@ -1035,11 +1053,10 @@ impl Multiplexer {
     /// panel's watch. A prompt consumes the input line, so any compose hold
     /// on the panel is over — `compose_since` is cleared so what comes next
     /// is not held by a stale timestamp left from the line just sent.
-    /// Returns whether the panel went `Working` by it.
-    pub(super) fn open_turn(&mut self, panel_id: PanelId, kind: Submission) -> bool {
+    pub(super) fn open_turn(&mut self, panel_id: PanelId, kind: Submission) -> Opened {
         self.compose_since.remove(&panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
-            return false;
+            return Opened::default();
         };
         panel.begin_turn();
         let opened = matches!(panel.state(), PanelState::Spawning | PanelState::Idle);
@@ -1070,15 +1087,16 @@ impl Multiplexer {
         // exception: its result comes back as the task (`docs/design.md`
         // §13.7), and the turn's screen delivered as well would report the
         // same work twice.
-        if kind == Submission::Work {
-            self.arm_worker_watch(panel_id);
+        Opened {
+            working: opened,
+            watch: kind == Submission::Work && self.arm_worker_watch(panel_id),
         }
-        opened
     }
 
     /// The user took the line of a paste whose Enter was owed, or cleared it
     /// with Ctrl-C: nothing was submitted, so the turn that paste opened
-    /// ([`Multiplexer::pasted_turn`]) closes, if it is still the panel's.
+    /// ([`Multiplexer::pasted_turn`]) closes, if it is still the panel's,
+    /// with the watch it armed.
     pub(super) fn withdraw_pasted_turn(&mut self, panel_id: PanelId) {
         let Some(turn) = self.pasted_turn.remove(&panel_id) else {
             return;
@@ -1086,7 +1104,7 @@ impl Multiplexer {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
-        if panel.state() != PanelState::Working || panel.capture().total_turns() != turn {
+        if panel.state() != PanelState::Working || panel.capture().total_turns() != turn.turns {
             return;
         }
         panel.end_turn();
@@ -1096,6 +1114,9 @@ impl Multiplexer {
             && let Err(err) = manifest::record_turn_reconciled(manifest, &self.session.root_dir)
         {
             warn!(panel = %panel_id, error = %err, "withdrawn turn manifest write failed");
+        }
+        if turn.watch {
+            self.disarm_worker_watch(panel_id);
         }
     }
 

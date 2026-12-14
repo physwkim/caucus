@@ -637,12 +637,12 @@ impl Multiplexer {
     /// removes the watch, and this fresh prompt arms a new one. That re-arm is
     /// what makes the loop continuous — main hears about task 2 the same way it
     /// heard about task 1, without registering anything in between.
-    pub(super) fn arm_worker_watch(&mut self, panel: PanelId) {
+    pub(super) fn arm_worker_watch(&mut self, panel: PanelId) -> bool {
         let Some(main) = self.main_panel_id else {
-            return;
+            return false;
         };
         if panel == main || self.worker_watched(panel) {
-            return;
+            return false;
         }
         let budget = Duration::from_secs(
             self.config
@@ -670,6 +670,19 @@ impl Multiplexer {
             auto_answers: Vec::new(),
         });
         self.persist_watches();
+        true
+    }
+
+    /// Drop the watch [`Multiplexer::arm_worker_watch`] armed for a prompt
+    /// that was never submitted, unless it has since taken work of its own:
+    /// a backlog to feed, or a settled turn.
+    pub(super) fn disarm_worker_watch(&mut self, panel: PanelId) {
+        let before = self.watches.len();
+        self.watches
+            .retain(|w| w.panel != panel || w.settled.is_some() || !w.backlog.is_empty());
+        if self.watches.len() != before {
+            self.persist_watches();
+        }
     }
 
     /// Whether a live watch still owes the main worker this panel's result.

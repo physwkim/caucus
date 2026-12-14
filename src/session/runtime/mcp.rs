@@ -693,10 +693,15 @@ impl Multiplexer {
                         self.sends.paste(panel, id, kind, turns);
                     }
                     self.pasted_turn.remove(&panel);
-                    if opens && self.open_turn(panel, kind) {
-                        let turns = self.panels.iter().find(|p| p.id == panel);
-                        let turns = turns.map_or(0, |p| p.capture().total_turns());
-                        self.pasted_turn.insert(panel, turns);
+                    if opens {
+                        let opened = self.open_turn(panel, kind);
+                        if opened.working {
+                            let turns = self.panels.iter().find(|p| p.id == panel);
+                            let turns = turns.map_or(0, |p| p.capture().total_turns());
+                            let watch = opened.watch;
+                            self.pasted_turn
+                                .insert(panel, super::input::PastedTurn { turns, watch });
+                        }
                     }
                 }
                 // A Hook-mode panel's hooks say what a `\r` submitted.
@@ -1642,6 +1647,30 @@ mod tests {
             events.last().map(|e| &e.kind),
             Some(crate::agent::LaneEventKind::TurnReconciled)
         ));
+        mux.shutdown();
+    }
+
+    /// The watch a taken paste's turn armed goes with that turn, so main is
+    /// never handed the result of a prompt that was never submitted; a watch
+    /// already there before it stays.
+    #[tokio::test]
+    async fn a_taken_line_disarms_the_watch_its_paste_armed() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        mux.main_panel_id = Some(PanelId::new());
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        for watched in [false, true] {
+            if watched {
+                assert!(mux.arm_worker_watch(id));
+            }
+            let (tx, _rx) = oneshot::channel();
+            mux.begin_send_keys(id, "pasted", true, None, tx);
+            assert!(mux.worker_watched(id));
+            take_line(&mut mux, id);
+            assert_eq!(state_of(&mux, id), PanelState::Idle);
+            assert_eq!(mux.worker_watched(id), watched, "watched before: {watched}");
+        }
         mux.shutdown();
     }
 

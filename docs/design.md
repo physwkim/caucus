@@ -1244,7 +1244,8 @@ Hook 모드처럼 기록한다(`record_turn_signal`). Hook 모드 패널에서�
   paste를 쓴 그대로 지닌다(`Line`은 `Empty`·`User` 둘뿐). 그 줄의 맨 `\r`은 누가
   눌렀든 그 send의 Enter다. 다른 키나 paste(Alt-Enter, Ctrl-J, 화살표, Forward Delete,
   Esc까지 모두)는 줄을 통째로 사용자에게 넘긴다: send는 `Unsubmitted`로 답하고, lane은
-  `Note::Dropped`를 내어 그 marker 기록을 지우고 그 paste가 연 턴을 닫는다. Ctrl-C는 줄을
+  `Note::Dropped`를 내어 그 marker 기록을 지우고 그 paste가 연 턴을, 그 턴이 무장한
+  watch와 함께 닫는다. Ctrl-C는 줄을
   지우고 send를 `Interrupted`로 답하며 같은 note를 낸다. 선택 메뉴가 떠 있는 동안의
   키는 메뉴에 답하고 줄은 그대로 둔다. Enter 없는 send는 쓴 글을 사용자에게 넘긴다.
   키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다. 사용자가 친 글 위에는 붙인다: send는
@@ -1879,7 +1880,7 @@ send가 거부되면 열린 턴도 없다. bracketed paste에서 따로 보내�
 텍스트를 입력창에 남기지 않는다. `\r`이 빚진 동안 사용자가 그 줄에 `\r` 말고 다른 키를
 치거나 붙여 넣으면 그 줄은 통째로 사용자의 것이 되고, send는 제출되지 않은 것으로
 실패한다(`failed`; caucus 안에서는 `ControlResponse::Unsubmitted`). 그 paste가 연 턴은
-그 자리에서 닫히고(`TurnReconciled`), marker 기록도 지운다 — 사용자가 나중에 그 줄을
+그 자리에서 닫히고(`TurnReconciled`), 그 턴이 무장한 watch도 거두며(`disarm_worker_watch`), marker 기록도 지운다 — 사용자가 나중에 그 줄을
 제출하면 submit hook이 그 marker를 이름 대도 기록이 없으니 사용자의 Work 턴이다.
 그 줄의 맨 `\r`은 누가 눌렀든 그 send의 Enter다. `ctrl_c`는 그 줄을 지우고 send를
 `failed`(interrupted)로 답한다. Enter 없는 send는 쓴 그대로 사용자에게 넘긴다. 쥔 `\r`
