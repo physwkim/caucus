@@ -368,9 +368,13 @@ impl Multiplexer {
                     continue;
                 }
                 pending = true;
-                // Only each panel's oldest owed instruction, in order.
+                // Only each panel's oldest owed instruction, in order. A
+                // panel whose work came by keys is watched until that work is
+                // delivered; a task typed in meanwhile would end the watched
+                // turn and be told to main twice, so it waits.
                 if !first.insert(next.tenant)
                     || self.outbox.in_flight.contains_key(&next.tenant)
+                    || self.worker_watched(next.tenant)
                     || !self.envelope_ready(next.tenant)
                 {
                     continue;
@@ -2158,6 +2162,29 @@ mod tests {
                 "told to stop"
             );
             assert!(!mux.worker_watched(helper), "a cancel is about its task");
+            mux.shutdown();
+        }
+
+        /// An instruction for a panel whose keys work is still watched waits
+        /// for that work's delivery, so the task's turn does not end the
+        /// watched one and reach main twice.
+        #[tokio::test]
+        async fn an_instruction_waits_out_a_watched_turn() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let main = agent(&mut mux, "main");
+            mux.main_panel_id = Some(main);
+            let worker = agent(&mut mux, "worker");
+            mux.arm_worker_watch(worker);
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let instruction = format!("[task {task} from user] do it");
+            assert!(!screen(&mut mux, worker).contains(&instruction), "waits");
+            mux.watches.clear();
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(screen(&mut mux, worker).contains(&instruction), "then goes");
             mux.shutdown();
         }
 
