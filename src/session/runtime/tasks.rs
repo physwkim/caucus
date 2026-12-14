@@ -145,6 +145,10 @@ enum Sent {
 
 /// `[task <id> from <sender>] <body>`: a task, a message on it or caucus's
 /// word on it, for the panel the task is handed to.
+fn envelope(task: TaskId, sender: &str, body: &str) -> String {
+    framed(format_args!("[task {task} from {}]", visible(sender)), body)
+}
+
 /// An envelope answered so is typed again without a warning: the panel was
 /// not ready for it, or the user took its line before its Enter.
 fn retried(answer: &Option<ControlResponse>) -> bool {
@@ -152,10 +156,6 @@ fn retried(answer: &Option<ControlResponse>) -> bool {
         answer,
         Some(ControlResponse::Refused { .. } | ControlResponse::Unsubmitted { .. })
     )
-}
-
-fn envelope(task: TaskId, sender: &str, body: &str) -> String {
-    framed(format_args!("[task {task} from {}]", visible(sender)), body)
 }
 
 /// `[task <id> report from <assignee>] <body>`: a report, for the panel that
