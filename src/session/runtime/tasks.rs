@@ -124,10 +124,10 @@ fn report_envelope(task: TaskId, assignee: &str, body: &str) -> String {
     )
 }
 
-/// `head` and `body`, with any `[task ` in the body escaped so only caucus
-/// can start an envelope of either kind.
+/// `head` and `body`, the body coded by [`visible`], which escapes any
+/// envelope opener in it, so only caucus starts an envelope of either kind.
 fn framed(head: fmt::Arguments<'_>, body: &str) -> String {
-    format!("{head} {}", visible(&body.replace("[task ", "\\[task ")))
+    format!("{head} {}", visible(body))
 }
 
 /// `task` as its delegator reads it: the state, the assignee's status

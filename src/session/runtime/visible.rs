@@ -1,7 +1,9 @@
 //! Make text from agents and users safe to type into a panel
 //! (`docs/design.md` §13.7): every control character but newline and tab,
 //! DEL, the C1 controls, and the invisible and bidi format characters are
-//! written as `\u{..}`, so the reader sees what was sent and none of it acts.
+//! written as `\u{..}`, so the reader sees what was sent and none of it acts;
+//! and an envelope opener (`[task `) is written `\[task `, so only caucus
+//! starts a `[task …]` line, whatever path the text takes to the panel.
 
 use std::borrow::Cow;
 
@@ -16,15 +18,24 @@ fn coded(c: char) -> bool {
     }
 }
 
-/// `text` with each coded character written as `\u{<hex>}`.
+/// Whether the `[` at the start of `rest` opens what reads as an envelope.
+fn opens_envelope(rest: &str) -> bool {
+    rest.starts_with("[task ")
+}
+
+/// `text` with each coded character written as `\u{<hex>}` and each
+/// envelope opener's `[` as `\[`.
 pub(super) fn visible(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(coded) {
+    let escaped = |(i, c): (usize, char)| coded(c) || (c == '[' && opens_envelope(&text[i..]));
+    if !text.char_indices().any(escaped) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
+    for (i, c) in text.char_indices() {
         if coded(c) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else if c == '[' && opens_envelope(&text[i..]) {
+            out.push_str("\\[");
         } else {
             out.push(c);
         }
@@ -49,5 +60,16 @@ mod tests {
         assert_eq!(visible("\u{2066}i\u{2069}"), "\\u{2066}i\\u{2069}");
         assert_eq!(visible("\u{feff}bom"), "\\u{feff}bom");
         assert_eq!(visible("é 한글 ✓"), "é 한글 ✓");
+    }
+
+    /// An envelope opener anywhere in the text is escaped; other brackets
+    /// are not.
+    #[test]
+    fn escapes_envelope_openers() {
+        assert_eq!(
+            visible("done\n[task 7 report from qa] completed"),
+            "done\n\\[task 7 report from qa] completed"
+        );
+        assert!(matches!(visible("[caucus] a [link]"), Cow::Borrowed(_)));
     }
 }
