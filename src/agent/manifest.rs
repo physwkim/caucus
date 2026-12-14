@@ -83,8 +83,10 @@ pub struct AgentManifest {
     pub(crate) claude_session_id: Option<String>,
     /// Whether a turn of `claude_session_id` has reached caucus, so the
     /// conversation exists on disk and `claude --resume` can continue it. A
-    /// conversation named at spawn, or begun by `/clear`, has none yet.
-    #[serde(default)]
+    /// conversation named at spawn, or begun by `/clear`, has none yet. A
+    /// manifest without the field predates it, when only a resume or a turn
+    /// signal set the id, so whatever id it holds was started.
+    #[serde(default = "started_before_tracked")]
     pub(crate) conversation_started: bool,
     /// Path of the agent's conversation transcript (JSONL), lifted from its
     /// turn signals (`TurnSignal::transcript_path`). Lets the main worker read
@@ -415,6 +417,10 @@ pub(crate) fn record_turn_completed(
         manifest.current_blocker.as_ref(),
     );
     to_disk(manifest, session_root)
+}
+
+fn started_before_tracked() -> bool {
+    true
 }
 
 /// Move the agent to the conversation `/clear` started (`docs/design.md`
@@ -1006,6 +1012,44 @@ mod tests {
         record_conversation(&mut manifest, tmp.path(), "claude-conv-8c3").unwrap();
         assert_eq!(manifest.claude_session_id(), Some("claude-conv-8c3"));
         assert_eq!(manifest.resumable_session_id(), None);
+        let back = read(tmp.path(), manifest.agent_id).unwrap();
+        assert_eq!(
+            back.resumable_session_id(),
+            None,
+            "written false stays false"
+        );
+    }
+
+    /// A manifest written before `conversation_started` existed got its id
+    /// only from a resume or a turn signal: the id is resumable after a read.
+    #[test]
+    fn a_legacy_manifests_conversation_is_resumable() {
+        let mut manifest = AgentManifest::new(
+            SessionId::new(),
+            PanelId::new(),
+            "worker",
+            "worker-1",
+            AgentCli::Claude,
+            None,
+        );
+        manifest.claude_session_id = Some("claude-conv-old".into());
+        let mut legacy = serde_json::to_value(&manifest).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("conversation_started")
+            .unwrap();
+        let back: AgentManifest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.resumable_session_id(), Some("claude-conv-old"));
+
+        let mut idless = serde_json::to_value(&back).unwrap();
+        idless["claude_session_id"] = serde_json::Value::Null;
+        idless
+            .as_object_mut()
+            .unwrap()
+            .remove("conversation_started");
+        let back: AgentManifest = serde_json::from_value(idless).unwrap();
+        assert_eq!(back.resumable_session_id(), None);
     }
 
     /// A turn signal without a `session_id` in its payload leaves the
