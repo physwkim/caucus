@@ -898,7 +898,7 @@ mod tests {
             None,
             json!({ "transcript_path": "/tmp/t.jsonl" }),
         );
-        manifest::record_turn_completed(&mut ours, dir.path(), &signal).unwrap();
+        manifest::record_turn_completed(&mut ours, dir.path(), &signal, true).unwrap();
 
         let reply = next_json(&mut lines).await;
         assert_eq!(reply, json!({"id": "l", "result": {"type": "ok"}}));

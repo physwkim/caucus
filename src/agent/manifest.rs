@@ -221,10 +221,11 @@ impl AgentManifest {
     }
 
     /// The final message of a turn that **ended at or after `mark`**, or
-    /// `None` if no turn signal arrived since. `last_message` is written only
-    /// beside a `TurnCompleted` event (`record_turn_completed`), so a
-    /// `TurnCompleted` past `mark` is what proves the message is not an
-    /// earlier turn's.
+    /// `None` if no turn signal arrived since. On a panel whose turns its
+    /// hooks end, `last_message` is written only beside a `TurnCompleted`
+    /// event (`record_turn_completed`), so a `TurnCompleted` past `mark` is
+    /// what proves the message is not an earlier turn's. A Screen-mode panel
+    /// has none (`record_turn_report`).
     pub fn last_message_since(&self, mark: TurnMark) -> Option<&str> {
         self.events_since(mark)
             .iter()
@@ -351,10 +352,14 @@ pub(crate) fn write(
 /// ended. `TurnCompleted` is appended for every kind: the turn *did* end, which
 /// is what the signal means and what the panel's turn counter counts. A plain
 /// `Stop` clears any prior blocker and lands the agent in `Idle`.
+///
+/// `own`: the signal is proven the panel's own claude's (`docs/design.md`
+/// §7.10), so its conversation is the panel's.
 pub(crate) fn record_turn_completed(
     manifest: &mut AgentManifest,
     session_root: &Path,
     signal: &crate::signal::TurnSignal,
+    own: bool,
 ) -> Result<(), ManifestError> {
     use super::lane_event::LaneFailureClass;
     use crate::signal::TurnKind;
@@ -362,28 +367,7 @@ pub(crate) fn record_turn_completed(
     manifest
         .lane_events
         .push(LaneEvent::now(LaneEventKind::TurnCompleted));
-    manifest.last_message = signal.last_message.clone();
-
-    // A signal reaching here is the agent's own (`docs/design.md` §7.10): its
-    // conversation is the agent's, or the successor a lineage claim proved,
-    // and a turn of it means `claude --resume <id>` can continue it. Absent
-    // for non-claude backends; keep any prior value if a later signal omits
-    // it.
-    if let Some(sid) = signal
-        .raw_hook_payload
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
-    {
-        manifest.claude_session_id = Some(sid.to_string());
-        manifest.conversation_started = true;
-    }
-
-    // Same keep-if-absent rule as the conversation id: the transcript path is
-    // stable for the agent's lifetime, so a signal without one (codex, a
-    // malformed payload) must not erase what an earlier signal taught us.
-    if let Some(path) = &signal.transcript_path {
-        manifest.transcript_path = Some(path.clone());
-    }
+    note_turn_signal(manifest, signal, own);
 
     // A non-Stop turn signal carries a failure. One match produces both the
     // blocker `derived_state` reads and the timeline event that records it, so
@@ -417,6 +401,37 @@ pub(crate) fn record_turn_completed(
         manifest.current_blocker.as_ref(),
     );
     to_disk(manifest, session_root)
+}
+
+/// Record what a turn signal of a Screen-mode panel says — its message and
+/// transcript — without ending a turn: its turns are its screen's.
+pub(crate) fn record_turn_report(
+    manifest: &mut AgentManifest,
+    session_root: &Path,
+    signal: &crate::signal::TurnSignal,
+) -> Result<(), ManifestError> {
+    note_turn_signal(manifest, signal, false);
+    to_disk(manifest, session_root)
+}
+
+/// Store a turn signal's message and transcript. Only an `own` signal moves
+/// the conversation: one that cannot prove it is the panel's claude's may be
+/// a claude the agent started, so it only marks the conversation the panel
+/// already has as begun. Absent fields keep what an earlier signal taught.
+fn note_turn_signal(manifest: &mut AgentManifest, signal: &crate::signal::TurnSignal, own: bool) {
+    manifest.last_message = signal.last_message.clone();
+    if let Some(sid) = signal
+        .raw_hook_payload
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        && (own || manifest.claude_session_id.as_deref() == Some(sid))
+    {
+        manifest.claude_session_id = Some(sid.to_string());
+        manifest.conversation_started = true;
+    }
+    if let Some(path) = &signal.transcript_path {
+        manifest.transcript_path = Some(path.clone());
+    }
 }
 
 fn started_before_tracked() -> bool {
@@ -796,7 +811,7 @@ mod tests {
             Some("review done".into()),
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
 
         assert_eq!(manifest.derived_state(), DerivedState::Idle);
         assert_eq!(manifest.last_message(), Some("review done"));
@@ -839,7 +854,7 @@ mod tests {
         };
         let note = |body: &str| AgentNote::now(sid, pid, NoteKind::Progress, body.into());
         record_note(&mut manifest, tmp.path(), &note("old note")).unwrap();
-        record_turn_completed(&mut manifest, tmp.path(), &stop("old")).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &stop("old"), true).unwrap();
 
         let mark = manifest.mark();
         assert!(!manifest.turn_ended_since(mark));
@@ -851,7 +866,7 @@ mod tests {
         assert_eq!(manifest.last_message_since(mark), None);
 
         record_note(&mut manifest, tmp.path(), &note("new note")).unwrap();
-        record_turn_completed(&mut manifest, tmp.path(), &stop("new")).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &stop("new"), true).unwrap();
         assert_eq!(manifest.last_message_since(mark), Some("new"));
         assert_eq!(
             manifest.last_note_since(mark).as_deref(),
@@ -884,7 +899,7 @@ mod tests {
             Some("prior turn".into()),
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(manifest.derived_state(), DerivedState::Idle);
 
         // Delivering a prompt reopens the turn.
@@ -1002,7 +1017,7 @@ mod tests {
             Some("done".into()),
             serde_json::json!({ "session_id": "claude-conv-7b2", "cwd": "/repo" }),
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(manifest.claude_session_id(), Some("claude-conv-7b2"));
 
         // Persisted: a fresh read sees the same id.
@@ -1076,7 +1091,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(manifest.claude_session_id(), Some("kept-id"));
     }
 
@@ -1104,7 +1119,7 @@ mod tests {
             Some("done".into()),
             serde_json::json!({ "transcript_path": "/logs/conv.jsonl" }),
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(
             manifest.transcript_path(),
             Some(Path::new("/logs/conv.jsonl"))
@@ -1219,7 +1234,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(
             manifest.transcript_path(),
             Some(Path::new("/logs/kept.jsonl"))
@@ -1245,7 +1260,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(manifest.derived_state(), DerivedState::InterruptedTransport);
     }
 
@@ -1272,7 +1287,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(
             manifest.derived_state(),
             DerivedState::BlockedPermissionPrompt
@@ -1310,7 +1325,7 @@ mod tests {
                 None,
                 serde_json::Value::Null,
             );
-            record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+            record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
 
             let kinds: Vec<&LaneEventKind> =
                 manifest.lane_events().iter().map(|e| &e.kind).collect();
@@ -1519,7 +1534,7 @@ mod tests {
             None,
             serde_json::json!({ "transcript_path": "/tmp/t.jsonl" }),
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         write(&mut manifest, tmp.path(), None).unwrap();
 
         let got = published_for(&mut rx, session);

@@ -36,14 +36,14 @@ pub(super) fn payload_conversation(payload: &serde_json::Value) -> Option<&str> 
 /// Whose a hook signal posted under a panel's env is
 /// ([`Multiplexer::signal_owner`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SignalOwner {
+pub(super) enum SignalOwner {
     /// The own claude of a panel known to run claude: born from no claude.
     Panel,
     /// A claude the panel's agent started: dropped.
     Nested,
     /// The hook could not tell, or the panel's agent is not known: its turn
-    /// signals count for the panel, but its submits are dropped and its
-    /// `SessionStart` moves no conversation.
+    /// signals count for the panel, but its submits are dropped and neither
+    /// its Stop nor its `SessionStart` moves the conversation.
     Unproven,
 }
 
@@ -53,7 +53,7 @@ impl Multiplexer {
     /// `claude` the agent runs posts under the panel too. Such a claude was
     /// started from another, which a panel's own never is, and a claude in a
     /// panel whose agent is not one is never its own (`docs/design.md` §7.10).
-    fn signal_owner(&self, panel: PanelId, claude: Option<HookClaude>) -> SignalOwner {
+    pub(super) fn signal_owner(&self, panel: PanelId, claude: Option<HookClaude>) -> SignalOwner {
         let Some(claude) = claude else {
             return SignalOwner::Unproven;
         };
@@ -775,7 +775,6 @@ mod tests {
             None,
         );
         mux.manifests.insert(id, mf);
-        let mark = mux.manifests[&id].mark();
 
         let notify = serde_json::json!({ "type": "agent-turn-complete" });
         let mut stop = env_stop(&mux, id, None, notify);
@@ -785,10 +784,46 @@ mod tests {
         mux.ingest_signal(stop, None, None);
 
         assert_eq!(state_of(&mux, id), PanelState::Working);
-        assert_eq!(
-            mux.manifests[&id].last_message_since(mark),
-            Some("3 findings")
+        assert_eq!(mux.manifests[&id].last_message(), Some("3 findings"));
+        mux.shutdown();
+    }
+
+    /// A Stop records only what it proves. On a Screen-mode panel it ends no
+    /// turn: the manifest keeps its state and gains no `TurnCompleted`, but
+    /// the message is kept. A Stop that cannot prove it is the panel's own
+    /// claude's, which may be a claude the agent started, moves no
+    /// conversation, on either mode.
+    #[tokio::test]
+    async fn a_stop_records_only_what_it_proves() {
+        use crate::agent::manifest::record_prompt_delivered;
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let codex = push_cat_panel(&mut mux, "worker", PanelState::Working);
+        let mut mf = AgentManifest::new(
+            mux.session.id,
+            codex,
+            "worker",
+            "worker-1",
+            AgentCli::Codex,
+            None,
         );
+        record_prompt_delivered(&mut mf, &mux.session.root_dir).unwrap();
+        mux.manifests.insert(codex, mf);
+        let claude = panel_with_known_id(&mut mux, "conv-own");
+        let nested = serde_json::json!({ "session_id": "conv-nested" });
+
+        let mark = mux.manifests[&codex].mark();
+        mux.ingest_signal(env_stop(&mux, codex, None, nested.clone()), None, None);
+        let mf = &mux.manifests[&codex];
+        assert_eq!(state_of(&mux, codex), PanelState::Working);
+        assert_eq!(mf.derived_state(), DerivedState::Working);
+        assert!(!mf.turn_ended_since(mark), "no TurnCompleted");
+        assert_eq!(mf.last_message(), Some("mcp__alpha__alpha_ping"));
+        assert_eq!(mf.claude_session_id(), None);
+
+        mux.ingest_signal(env_stop(&mux, claude, None, nested), None, None);
+        assert_eq!(state_of(&mux, claude), PanelState::Idle, "it counts");
+        assert_eq!(mux.manifests[&claude].claude_session_id(), Some("conv-own"));
         mux.shutdown();
     }
 
