@@ -104,15 +104,15 @@ question you can keep working past — the answer arrives as a message typed \
 into this panel. When you are blocked on the answer, use the question \
 contract instead: write the question as plain text and end your turn.";
 
-/// The task contract appended to every **sub-agent** system prompt
-/// (`crate::agent::spawn::build_command`, `docs/design.md` §13.7): how to
+/// The task contract appended to every panel's system prompt, main's
+/// included (`crate::agent::spawn::build_command`, `docs/design.md` §13.7): how to
 /// answer an A2A task caucus typed into the panel as a `[task …]` envelope,
 /// through the shell command or the tool the role reports with.
 ///
 /// A task's result is what the assignee reports through caucus, never its
 /// screen: the delegator reads the task, so an agent that only writes its
 /// answer and ends the turn leaves the task `working` with no result.
-pub fn subagent_task_contract(reports: &ReportsVia) -> String {
+pub fn task_contract(reports: &ReportsVia) -> String {
     let (how, fields) = match reports {
         ReportsVia::Shell => (
             "Its result is what you report, not what you print:\n\n    \

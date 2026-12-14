@@ -245,7 +245,8 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     // `Working` with no turn signal (§8.3). Appended here, the single spawn
     // path, so it covers preset roles, free-form inline prompts, and roles
     // with no prompt, on both backends. The main worker is exempt — its panel
-    // is the one the human actually watches.
+    // is the one the human actually watches — from every contract but the
+    // task contract: main takes tasks too (a gate's root tasks go to it).
     // Every sub-agent prompt also carries the caucus turn contract (when your
     // turn ends, your work is done — `role::prompt::SUBAGENT_TURN_CONTRACT`):
     // caucus's only completion signal is the backend's turn-completion hook, and
@@ -257,33 +258,30 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     // mid-turn complement: `caucus signal note` posts progress / artifact /
     // question lines over the signal socket without ending the turn (§7). A
     // role that reports through a tool has no shell, so it is left out.
-    // The task contract (`role::prompt::subagent_task_contract`) says how to
-    // answer a `[task …]` envelope: report through `caucus task update` or the
-    // role's tool, not the screen (§13.7).
+    // The task contract (`role::prompt::task_contract`) says how to answer a
+    // `[task …]` envelope: report through `caucus task update` or the role's
+    // tool, not the screen (§13.7).
     // A sub-agent with a worktree also carries the worktree contract: its cwd
     // is the worktree, but the same repo is checked out at the session root
     // too, and nothing else in its context says which checkout is its own — so
     // an invented absolute path lands in the shared tree and races its
     // siblings (`role::prompt::subagent_worktree_contract`, §5).
-    let system_prompt = if request.is_main() {
-        request.system_prompt.clone()
-    } else {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(p) = &request.system_prompt {
-            parts.push(p.clone());
-        }
+    let reports = &request.role.reports_via;
+    let mut parts: Vec<String> = request.system_prompt.iter().cloned().collect();
+    if !request.is_main() {
         parts.push(crate::role::prompt::SUBAGENT_QUESTION_CONTRACT.to_string());
         parts.push(crate::role::prompt::SUBAGENT_TURN_CONTRACT.to_string());
-        let reports = &request.role.reports_via;
         if *reports == ReportsVia::Shell {
             parts.push(crate::role::prompt::SUBAGENT_NOTE_CONTRACT.to_string());
         }
-        parts.push(crate::role::prompt::subagent_task_contract(reports));
-        if let Some(worktree) = &request.worktree_path {
-            parts.push(crate::role::prompt::subagent_worktree_contract(worktree));
-        }
-        Some(parts.join("\n\n"))
-    };
+    }
+    parts.push(crate::role::prompt::task_contract(reports));
+    if !request.is_main()
+        && let Some(worktree) = &request.worktree_path
+    {
+        parts.push(crate::role::prompt::subagent_worktree_contract(worktree));
+    }
+    let system_prompt = Some(parts.join("\n\n"));
 
     let args: Vec<OsString> = match cli {
         AgentCli::Claude => claude_args(
@@ -609,8 +607,7 @@ pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> 
 mod tests {
     use super::*;
     use crate::role::prompt::{
-        SUBAGENT_NOTE_CONTRACT, SUBAGENT_QUESTION_CONTRACT, SUBAGENT_TURN_CONTRACT,
-        subagent_task_contract,
+        SUBAGENT_NOTE_CONTRACT, SUBAGENT_QUESTION_CONTRACT, SUBAGENT_TURN_CONTRACT, task_contract,
     };
 
     fn role() -> RoleSpec {
@@ -721,11 +718,11 @@ mod tests {
     /// ([`SUBAGENT_QUESTION_CONTRACT`]), do not end that turn with work
     /// still running ([`SUBAGENT_TURN_CONTRACT`]), how to post mid-turn
     /// notes ([`SUBAGENT_NOTE_CONTRACT`]) and how to report a task
-    /// ([`subagent_task_contract`]), for a role that reports from its shell.
+    /// ([`task_contract`]), for a role that reports from its shell.
     fn subagent_contracts() -> String {
         format!(
             "{SUBAGENT_QUESTION_CONTRACT}\n\n{SUBAGENT_TURN_CONTRACT}\n\n{SUBAGENT_NOTE_CONTRACT}\n\n{}",
-            subagent_task_contract(&ReportsVia::Shell)
+            task_contract(&ReportsVia::Shell)
         )
     }
 
@@ -815,11 +812,12 @@ mod tests {
         assert!(!prompt.contains("caucus signal"), "prompt: {prompt}");
     }
 
-    /// The main worker is exempt: it is the panel a human watches, and it is the
-    /// one that *registers* rounds rather than settling into them. Handing it a
-    /// sub-agent turn contract would be a lie about how its panel is read.
+    /// The main worker is exempt from the sub-agent contracts: it is the panel
+    /// a human watches, and it is the one that *registers* rounds rather than
+    /// settling into them. It takes tasks too (a gate's root tasks), so it
+    /// carries the task contract, and nothing else.
     #[test]
-    fn the_main_worker_gets_no_turn_contract() {
+    fn the_main_worker_gets_only_the_task_contract() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "main-1".into(),
@@ -836,7 +834,39 @@ mod tests {
             .find(|w| w[0] == "--append-system-prompt")
             .map(|w| w[1].clone())
             .expect("system prompt injected");
-        assert_eq!(prompt, "You are the main worker.", "prompt: {prompt}");
+        assert_eq!(
+            prompt,
+            format!(
+                "You are the main worker.\n\n{}",
+                task_contract(&ReportsVia::Shell)
+            )
+        );
+    }
+
+    /// A main worker whose role reports through a tool, like the beamline's
+    /// bl-main, is told to report with that tool.
+    #[test]
+    fn a_tool_role_main_gets_the_task_contract_for_its_tool() {
+        let mut role = role();
+        role.reports_via = ReportsVia::Tool("task_update".into());
+        let req = SpawnRequest {
+            role,
+            agent_name: "bl-main".into(),
+            caucus_mcp: Some(CaucusMcp {
+                caucus_bin: PathBuf::from("/usr/local/bin/caucus"),
+                control_sock: PathBuf::from("/repo/.caucus/sessions/S1/control.sock"),
+            }),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert!(
+            args.windows(2).any(|w| w
+                == [
+                    "--append-system-prompt".to_string(),
+                    task_contract(&ReportsVia::Tool("task_update".into()))
+                ]),
+            "args: {args:?}"
+        );
     }
 
     /// A sub-agent that owns a worktree is told which checkout is its own, by
@@ -909,8 +939,9 @@ mod tests {
         );
     }
 
-    /// The main worker's prompt is passed through untouched — no contract. Its
-    /// panel is the one the human actually watches, so it may ask directly.
+    /// The main worker's prompt leads untouched, with no question contract:
+    /// its panel is the one the human actually watches, so it may ask
+    /// directly.
     #[test]
     fn claude_main_prompt_is_not_rewritten() {
         let req = SpawnRequest {
@@ -924,17 +955,21 @@ mod tests {
             ..SpawnRequest::default()
         };
         let args = args_of(&build_command(&req, PanelId::new()));
+        let prompt = args
+            .windows(2)
+            .find(|w| w[0] == "--append-system-prompt")
+            .map(|w| w[1].clone())
+            .expect("system prompt injected");
         assert!(
-            args.windows(2)
-                .any(|w| w == ["--append-system-prompt", "You are the main worker."]),
-            "args: {args:?}"
+            prompt.starts_with("You are the main worker.\n\n"),
+            "{prompt}"
         );
+        assert!(!prompt.contains(SUBAGENT_QUESTION_CONTRACT), "{prompt}");
     }
 
-    /// A main worker with no role prompt carries no `--append-system-prompt`
-    /// at all — the contract is sub-agent-only.
+    /// A main worker with no role prompt appends the task contract alone.
     #[test]
-    fn claude_main_argv_omits_system_prompt_when_unset() {
+    fn claude_main_argv_appends_only_the_task_contract_when_unset() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "main-1".into(),
@@ -945,7 +980,14 @@ mod tests {
             ..SpawnRequest::default()
         };
         let args = args_of(&build_command(&req, PanelId::new()));
-        assert!(!args.contains(&"--append-system-prompt".to_string()));
+        assert!(
+            args.windows(2).any(|w| w
+                == [
+                    "--append-system-prompt".to_string(),
+                    task_contract(&ReportsVia::Shell)
+                ]),
+            "args: {args:?}"
+        );
     }
 
     /// Every claude sub-agent disallows `AskUserQuestion`: nothing answers an
@@ -1016,11 +1058,10 @@ mod tests {
         );
     }
 
-    /// With no role prompt, a codex **main worker** carries no
-    /// `-c instructions=` override. (A codex sub-agent always carries one —
-    /// the question contract.)
+    /// With no role prompt, a codex **main worker**'s `-c instructions=`
+    /// override is the task contract alone.
     #[test]
-    fn codex_main_argv_omits_instructions_when_no_system_prompt() {
+    fn codex_main_instructions_are_only_the_task_contract_when_unset() {
         let mut r = role();
         r.agent_cli = AgentCli::Codex;
         r.model = None;
@@ -1034,7 +1075,11 @@ mod tests {
             ..SpawnRequest::default()
         };
         let args = args_of(&build_command(&req, PanelId::new()));
-        assert!(!args.iter().any(|a| a.starts_with("instructions=")));
+        let expected = format!("instructions={}", task_contract(&ReportsVia::Shell));
+        assert!(
+            args.windows(2).any(|w| w[0] == "-c" && w[1] == expected),
+            "args: {args:?}"
+        );
     }
 
     /// A codex sub-agent with no role prompt still gets the question contract

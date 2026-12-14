@@ -2145,8 +2145,9 @@ envelope은 패널 watch(§4)를 무장하지 않는다. 그 일의 결과는 Ta
 텍스트까지 main에 배달하면 같은 일이 두 번, 다른 모양으로 보고된다. 턴·`Working`·미결 프롬프트
 회계(I-9)는 다른 프롬프트와 같다.
 
-**계약.** sub-agent 시스템 프롬프트에 task contract(`role::prompt::subagent_task_contract`)가 question
-contract와 같은 자리에 붙는다: `[task …]` 메시지를 받으면 보고하고, 마지막 메시지는 결과가 아니다.
+**계약.** 모든 패널의 시스템 프롬프트에 task contract(`role::prompt::task_contract`)가 붙는다: `[task …]`
+메시지를 받으면 보고하고, 마지막 메시지는 결과가 아니다. main도 받는다 — 다른 sub-agent 계약은 받지 않지만
+Task는 맡는다(빔라인 게이트의 뿌리 Task가 bl-main에 간다).
 보고하는 길은 role의 `reports_via`(§6)가 정한다: `shell`이면 아래 명령, `tool:<name>`이면 그
 도구(task id, 상태, 한 줄 text, Artifact). 리마인더 문구(`role::prompt::task_reminder`)도 같은
 값을 따른다. ad-hoc role은 `worker` 프리셋의 값을 쓴다.
