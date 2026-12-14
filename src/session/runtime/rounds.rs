@@ -16,14 +16,14 @@ use tracing::{info, warn};
 // overrides). Imported here so the watch defaults read the single source of truth.
 use crate::config::settings::ROUND_FALLBACK_MAX_SECS;
 
-/// How long caucus holds an injected round after the user's last un-submitted
-/// keystroke to the main panel — the grace across a mid-compose pause, so a
+/// How long caucus holds what it sends to a panel after the user's last
+/// un-submitted keystroke to it — the grace across a mid-compose pause, so a
 /// delivery never lands in the middle of a line the user is still typing.
 ///
 /// Longer than a reflexive "quiet" debounce on purpose: a human pausing
 /// mid-sentence to think routinely exceeds a second, and the hold is only ever
-/// armed by an *un-submitted* line (`main_compose_since` is cleared the instant
-/// the line is sent — see [`Multiplexer::note_prompt_delivered`]). The sole
+/// armed by an *un-submitted* line (`compose_since` is cleared the instant the
+/// line is sent — see [`Multiplexer::open_turn`]). The sole
 /// cost of the longer grace is delivery latency in the rare case the user types
 /// a line and walks away without submitting it; correctness (never splicing a
 /// round into a half-typed line) is the priority.
@@ -1419,22 +1419,23 @@ impl Multiplexer {
         else {
             return false;
         };
-        self.main_compose_quiet()
+        self.compose_quiet(id)
             && self
                 .panel_screen_cached(id, generation)
                 .is_some_and(|scan| scan.blocked.is_none() && !scan.dialog)
     }
 
-    /// Whether no un-submitted human keystroke is holding the main panel
-    /// (`COMPOSE_GRACE` since the last one). The compose half of
-    /// [`Multiplexer::main_deliverable`], split out because the hook-reply
-    /// path ([`Multiplexer::handle_signal_with_reply`]) must apply the same
-    /// "no automated delivery while the human is composing" rule at a moment
-    /// when the main panel is still coarse `Working` — the idle half of the
-    /// gate cannot hold there, but the human-first rule holds everywhere.
-    pub(super) fn main_compose_quiet(&self) -> bool {
-        self.main_compose_since
-            .is_none_or(|t| Instant::now().duration_since(t) >= COMPOSE_GRACE)
+    /// Whether no un-submitted human keystroke is holding `panel`
+    /// (`COMPOSE_GRACE` since the last one). The compose half of every
+    /// delivery gate, split out because the hook-reply path
+    /// ([`Multiplexer::handle_signal_with_reply`]) must apply the same "no
+    /// automated delivery while the human is composing" rule at a moment
+    /// when the main panel is still coarse `Working`, and every send waits on
+    /// it at its write ([`lane::View::composing`]).
+    pub(super) fn compose_quiet(&self, panel: PanelId) -> bool {
+        self.compose_since
+            .get(&panel)
+            .is_none_or(|t| Instant::now().duration_since(*t) >= COMPOSE_GRACE)
     }
 
     /// Nudge the main worker when it has gone idle while sub-panels still run
@@ -1551,7 +1552,8 @@ impl Multiplexer {
     /// Announce queued notices, the oldest for each panel, one per panel per
     /// tick: to the main worker under the same deliverability gate as every
     /// other caucus→main push (`Multiplexer::main_deliverable`), to any other
-    /// panel once it is idle, unwatched and on no blocked screen. Called once
+    /// panel once it is idle, unwatched, on no blocked screen and not being
+    /// typed into. Called once
     /// per event-loop tick, after round delivery — a finished round is the
     /// primary deliverable.
     ///
@@ -1612,6 +1614,9 @@ impl Multiplexer {
     fn notice_deliverable(&mut self, to: PanelId) -> bool {
         if self.main_panel_id == Some(to) {
             return self.main_deliverable();
+        }
+        if !self.compose_quiet(to) {
+            return false;
         }
         let Some(generation) = self
             .panels
@@ -3392,7 +3397,7 @@ mod tests {
         ));
 
         // A fresh un-submitted keystroke to main arms the compose hold: still held.
-        mux.main_compose_since = Some(Instant::now());
+        mux.set_main_compose(Some(Instant::now()));
         mux.poll_worker_watches();
         assert_eq!(
             mux.watches.len(),
@@ -3401,7 +3406,7 @@ mod tests {
         );
 
         // Clear the compose hold: now the round delivers.
-        mux.main_compose_since = None;
+        mux.set_main_compose(None);
         mux.poll_worker_watches();
         assert!(
             mux.watches.is_empty(),
@@ -3831,7 +3836,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         ));
-        mux.main_compose_since = Some(Instant::now());
+        mux.set_main_compose(Some(Instant::now()));
         mux.poll_worker_watches();
         assert_eq!(
             mux.watches[watch_of(&mux, sub)].captured.len(),
@@ -3844,7 +3849,7 @@ mod tests {
         );
 
         // Release the hold: the drained round now delivers to the idle main.
-        mux.main_compose_since = None;
+        mux.set_main_compose(None);
         mux.poll_worker_watches();
         assert!(
             mux.watches.is_empty(),
@@ -4368,7 +4373,7 @@ mod tests {
         mux.watches[idx].stall = StallClock::Armed(Instant::now());
 
         // Hold the push so the pending round can be inspected post-latch.
-        mux.main_compose_since = Some(Instant::now());
+        mux.set_main_compose(Some(Instant::now()));
         mux.poll_worker_watches();
 
         let idx = watch_of(&mux, sub);
@@ -4407,7 +4412,7 @@ mod tests {
         let tasks = vec!["first".to_string(), "second".to_string()];
         mux.queue_tasks(sub, tasks, None, Some(3600), None);
         // Hold the push so the latched watch can be inspected.
-        mux.main_compose_since = Some(Instant::now());
+        mux.set_main_compose(Some(Instant::now()));
         mux.poll_worker_watches();
         assert_eq!(mux.watches[watch_of(&mux, sub)].backlog, ["second"]);
         mux.enters_due();
@@ -4486,7 +4491,7 @@ mod tests {
         mux.panels.iter_mut().find(|p| p.id == main).unwrap().state = PanelState::Idle;
 
         mux.queue_tasks(sub, vec!["long task".to_string()], None, Some(3600), None);
-        mux.main_compose_since = Some(Instant::now());
+        mux.set_main_compose(Some(Instant::now()));
         mux.poll_worker_watches();
         assert_eq!(
             mux.panels().iter().find(|p| p.id == sub).unwrap().state(),
@@ -4905,7 +4910,7 @@ mod tests {
         let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
         mux.main_panel_id = Some(main);
         mux.enqueue_question_notice(PanelId::new(), "reviewer".into(), "held?".into());
-        mux.main_compose_since = Some(Instant::now());
+        mux.set_main_compose(Some(Instant::now()));
 
         mux.poll_notices();
         assert_eq!(
@@ -4918,6 +4923,36 @@ mod tests {
             PanelState::Idle,
             "nothing was injected into the composed-on panel"
         );
+        mux.shutdown();
+    }
+
+    /// Finding 6: a notice to a panel other than main is held while the user
+    /// types into that panel, as main's is, and delivered once they stop.
+    #[tokio::test]
+    async fn a_notice_to_a_worker_waits_while_the_user_types_into_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
+        mux.main_panel_id = Some(main);
+        let worker = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
+        mux.focus.set_focus(Some(worker));
+        mux.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        mux.enqueue_notice(PanelNotice::Undelivered {
+            to: worker,
+            panel: PanelId::new(),
+            role: "builder".into(),
+            reason: "refused".into(),
+        });
+
+        mux.poll_notices();
+        assert_eq!(mux.pending_notices.len(), 1, "typed onto the user's line");
+        mux.compose_since.insert(
+            worker,
+            Instant::now() - COMPOSE_GRACE - Duration::from_secs(1),
+        );
+        mux.poll_notices();
+        assert!(mux.pending_notices.is_empty(), "held past the grace");
         mux.shutdown();
     }
 
@@ -5029,7 +5064,7 @@ mod tests {
         let mut mux = mux(&tmp);
         let (main, sub) = due_round_with_working_main(&mut mux);
         mux.enqueue_question_notice(sub, "reviewer".into(), "held?".into());
-        mux.main_compose_since = Some(Instant::now());
+        mux.set_main_compose(Some(Instant::now()));
 
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         mux.handle_signal_with_reply(stop_signal(&mux, main), Some(tx));
@@ -5049,7 +5084,7 @@ mod tests {
             "the notice queue also survives the compose hold"
         );
         assert!(
-            mux.main_compose_since.is_some(),
+            mux.main_compose().is_some(),
             "the human's compose hold must survive the allow"
         );
         assert_eq!(

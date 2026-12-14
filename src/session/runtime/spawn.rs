@@ -640,6 +640,7 @@ impl Multiplexer {
         self.screen_scan_cache.remove(&panel_id);
         self.checked_branch_tips.remove(&panel_id);
         self.local_command_clocks.remove(&panel_id);
+        self.compose_since.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
         self.submit_hooked.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);

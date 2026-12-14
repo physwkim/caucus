@@ -641,6 +641,7 @@ impl Multiplexer {
                 claude: false,
                 idle: false,
                 hooked: false,
+                composing: false,
                 chooser: false,
                 state: String::new(),
                 role: String::new(),
@@ -666,6 +667,7 @@ impl Multiplexer {
             claude: self.marks_sends(panel),
             idle: state == PanelState::Idle,
             hooked: self.submit_hooked.contains(&panel),
+            composing: !self.compose_quiet(panel),
             chooser,
             state: reported,
             role,
@@ -814,6 +816,21 @@ impl Multiplexer {
             self.note_prompt_outstanding(panel_id);
         }
         self.open_turn(panel_id, Submission::Work);
+    }
+
+    /// The compose hold on the main panel.
+    pub(crate) fn main_compose(&self) -> Option<Instant> {
+        let main = self.main_panel_id?;
+        self.compose_since.get(&main).copied()
+    }
+
+    /// Set or clear the compose hold on the main panel.
+    pub(crate) fn set_main_compose(&mut self, at: Option<Instant>) {
+        let main = self.main_panel_id.expect("a main panel");
+        match at {
+            Some(at) => self.compose_since.insert(main, at),
+            None => self.compose_since.remove(&main),
+        };
     }
 
     /// Pump until `done` holds, or a deadline far beyond any healthy wait
@@ -2419,7 +2436,8 @@ mod tests {
     }
 
     /// The user's paste is written at once, ahead of a send still waiting for
-    /// its agent to start; the send is pasted after it, onto the user's text.
+    /// its agent to start; the send is pasted after it, onto the user's text,
+    /// once the user has stopped typing.
     #[tokio::test]
     async fn a_users_paste_does_not_wait_behind_a_held_send() {
         let tmp = TempDir::new().unwrap();
@@ -2435,6 +2453,14 @@ mod tests {
         );
 
         bracket(&mut mux, id);
+        mux.poll_pending_submits();
+        let typing = settled(&mut mux, id);
+        assert!(
+            !typing.contains("first"),
+            "written while the user types: {typing}"
+        );
+
+        mux.compose_since.remove(&id);
         mux.poll_pending_submits();
         let both = shown(&mut mux, id, |s| {
             s.contains("first") && s.contains("second")

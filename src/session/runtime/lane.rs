@@ -28,10 +28,10 @@
 //! text is refused; an Enter (a bare-Enter send, `send_key("enter")`, the
 //! user's) submits that text, Ctrl-C clears it, and any editing key makes it
 //! the user's own, whose Enter still submits the send its marker names. The
-//! user's own unsubmitted text is the exception: sends
-//! are pasted onto it (the round code holds main's deliveries for a grace
-//! after the user's last key), and what the user types between a paste and
-//! its Enter is submitted with it.
+//! user's own unsubmitted text is the exception: a send waits while the user
+//! is typing into the panel ([`View::composing`]) and is then pasted onto it,
+//! and what the user types between a paste and its Enter is submitted with
+//! it.
 //!
 //! **One answer.** Every input with an id MUST be answered exactly once:
 //! [`Answer::Submitted`], `Written`, `Unsubmitted`, `Refused`, `TimedOut`,
@@ -44,7 +44,7 @@
 //! started (bracketed paste is on, or for a non-claude without it, the panel
 //! has left `spawning`), the send's [`SendCondition`] (at its text and again
 //! at its Enter), an envelope's readiness, the slash-command rule, the
-//! leftover rule above, and the chooser. A line is marked only when no
+//! leftover rule above, the user's typing, and the chooser. A line is marked only when no
 //! chooser is on screen; an Enter is written only onto the screen its paste
 //! was written to, a chooser on screen then and now or neither, and is held
 //! while it is not.
@@ -168,6 +168,8 @@ pub(crate) struct View {
     pub(crate) idle: bool,
     /// Its hooks report its submits: only a hook ends its local command.
     pub(crate) hooked: bool,
+    /// The user typed into it within the compose grace: sends wait.
+    pub(crate) composing: bool,
     /// A chooser, prompt or dialog is on screen and takes what is typed.
     pub(crate) chooser: bool,
     /// Its state as `list_panels` reports it.
@@ -742,6 +744,13 @@ impl Lane {
                     .into(),
             );
         }
+        if view.composing {
+            return if send.now_only {
+                Decision::Refuse("is being typed into by the user".into())
+            } else {
+                Decision::Wait
+            };
+        }
         Decision::Write
     }
 
@@ -1146,6 +1155,7 @@ mod tests {
                 claude: true,
                 idle: true,
                 hooked: false,
+                composing: false,
                 chooser: false,
                 state: "idle".into(),
                 role: "worker".into(),
@@ -1500,6 +1510,35 @@ mod tests {
             let due = late + submit_delay_for(0) + Duration::from_secs(1);
             let (_, writes, _) = go(lane, Event::Tick, due, &v);
             assert_eq!(took(&writes), vec![v.fresh, marker.expect("marked")]);
+        }
+
+        /// Finding 6: a send waits while the user is typing into its panel,
+        /// whatever the panel, and is written once they stop; a send that
+        /// cannot wait is refused.
+        #[test]
+        fn a_send_waits_while_the_user_types_into_its_panel() {
+            let (t0, mut v) = (Instant::now(), view());
+            v.role = "reviewer".into();
+            v.composing = true;
+            let (lane, writes, answers) = go(
+                Lane::default(),
+                Event::Send(send(1, "notice", true)),
+                t0,
+                &v,
+            );
+            assert!(writes.is_empty() && answers.is_empty());
+            let mut now_only = send(2, "round", true);
+            now_only.now_only = true;
+            let (lane, _, answers) = go(lane, Event::Send(now_only), t0, &v);
+            assert!(matches!(answers[..], [(2, Answer::Refused { .. })]));
+            let (lane, writes, _) = go(lane, Event::Tick, t0, &v);
+            assert!(writes.is_empty(), "still typing");
+            v.composing = false;
+            let (_, writes, _) = go(lane, Event::Tick, t0, &v);
+            assert_eq!(
+                writes.iter().map(|w| w.input).collect::<Vec<_>>(),
+                [Some(1)]
+            );
         }
 
         /// An envelope queued behind an Enter is checked for readiness when

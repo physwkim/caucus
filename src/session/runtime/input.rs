@@ -193,13 +193,14 @@ impl Multiplexer {
         self.view_epoch = self.view_epoch.wrapping_add(1);
         match self.focus.route(key) {
             InputAction::ToPanel { panel, bytes } => {
-                let submit = super::lane::submits(&bytes);
-                // A non-submit keystroke to the main panel means the user may
-                // be composing an un-submitted line: open the compose hold so a
-                // round delivery never lands mid-line (see `poll_worker_watches`
-                // / `COMPOSE_GRACE`). The turn a submit opens clears it.
-                if Some(panel) == self.main_panel_id && !submit {
-                    self.main_compose_since = Some(Instant::now());
+                // A non-submit keystroke means the user may be composing an
+                // un-submitted line: open the panel's compose hold so nothing
+                // caucus sends lands mid-line (`COMPOSE_GRACE`). A submit
+                // ends the line.
+                if super::lane::submits(&bytes) {
+                    self.compose_since.remove(&panel);
+                } else {
+                    self.compose_since.insert(panel, Instant::now());
                 }
                 // Written at once, through the lane, which keeps what the key
                 // does to the input line ([`super::lane`]).
@@ -224,14 +225,12 @@ impl Multiplexer {
         let Some(panel) = self.focus.paste_target() else {
             return;
         };
-        // A paste changes the view and, on the main panel, is un-submitted
-        // composition — bump the view epoch for one frame of cursor feedback
-        // and arm the compose hold so a round delivery never lands mid-paste
+        // A paste changes the view and is un-submitted composition — bump
+        // the view epoch for one frame of cursor feedback and arm the
+        // panel's compose hold so nothing caucus sends lands mid-paste
         // (mirrors the non-submit keystroke path in `handle_key`).
         self.view_epoch = self.view_epoch.wrapping_add(1);
-        if Some(panel) == self.main_panel_id {
-            self.main_compose_since = Some(Instant::now());
-        }
+        self.compose_since.insert(panel, Instant::now());
         self.feed(
             panel,
             Event::Paste {
@@ -476,7 +475,7 @@ impl Multiplexer {
         if let Some(sender) = reply
             && Some(signal.panel_id) == self.main_panel_id
             && !sender.is_closed()
-            && self.main_compose_quiet()
+            && self.compose_quiet(signal.panel_id)
             && !self.main_last_boundary_hook_continued
         {
             // Task reports are not among them: they reach main as task
@@ -585,7 +584,7 @@ impl Multiplexer {
     /// timeline.
     ///
     /// Deliberately a sibling of [`Multiplexer::note_prompt_delivered`], not a
-    /// call to it: that path clears `main_compose_since`, because a *submitted
+    /// call to it: that path clears `compose_since`, because a *submitted
     /// line* consumed the human's composition. Nothing was submitted here — a
     /// hook reply travels the socket, not the input line — so a compose hold
     /// the human owns must survive the delivery.
@@ -1115,14 +1114,11 @@ impl Multiplexer {
 
     /// Open the turn a prompt of `kind` starts on `panel_id`, its text
     /// written: every kind opens it; only [`Submission::Work`] arms the
-    /// panel's watch. A prompt to the *main* panel consumes the input line,
-    /// so any compose hold is over — `main_compose_since` is cleared so the
-    /// next round is not held by a stale timestamp left from the line that
-    /// was just sent.
+    /// panel's watch. A prompt consumes the input line, so any compose hold
+    /// on the panel is over — `compose_since` is cleared so what comes next
+    /// is not held by a stale timestamp left from the line just sent.
     pub(super) fn open_turn(&mut self, panel_id: PanelId, kind: Submission) {
-        if Some(panel_id) == self.main_panel_id {
-            self.main_compose_since = None;
-        }
+        self.compose_since.remove(&panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
@@ -1313,11 +1309,11 @@ mod tests {
         let mut mux = mux(&tmp);
         let main = PanelId::new();
         mux.main_panel_id = Some(main);
-        mux.main_compose_since = Some(Instant::now());
+        mux.set_main_compose(Some(Instant::now()));
 
         mux.note_prompt_delivered(main);
         assert!(
-            mux.main_compose_since.is_none(),
+            mux.main_compose().is_none(),
             "submitting the main line must clear the compose hold"
         );
     }
@@ -2721,7 +2717,7 @@ mod tests {
         let panel = push_cat_panel(&mut mux, PanelState::Idle);
         mux.main_panel_id = Some(panel);
         mux.focus.set_focus(Some(panel));
-        assert!(mux.main_compose_since.is_none());
+        assert!(mux.main_compose().is_none());
 
         mux.handle_paste("line one\nline two\nline three");
 
@@ -2731,7 +2727,7 @@ mod tests {
             "a paste must not submit — the panel stays Idle, never flipped to Working",
         );
         assert!(
-            mux.main_compose_since.is_some(),
+            mux.main_compose().is_some(),
             "a paste into the main panel arms the compose hold (un-submitted composition)",
         );
 
@@ -2751,7 +2747,7 @@ mod tests {
         let main = push_cat_panel(&mut mux, PanelState::Idle);
         mux.main_panel_id = Some(main);
         mux.focus.set_focus(Some(main));
-        assert!(mux.main_compose_since.is_none());
+        assert!(mux.main_compose().is_none());
 
         // Bare Enter, no prior composition: the keystroke reaches the agent but
         // opens no turn — the panel stays Idle.
@@ -2766,7 +2762,7 @@ mod tests {
         // and clears the compose hold.
         mux.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
         assert!(
-            mux.main_compose_since.is_some(),
+            mux.main_compose().is_some(),
             "composing a character arms the compose hold",
         );
         mux.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -2776,7 +2772,7 @@ mod tests {
             "submitting a composed line delivers a prompt and flips to Working",
         );
         assert!(
-            mux.main_compose_since.is_none(),
+            mux.main_compose().is_none(),
             "delivering the prompt clears the compose hold",
         );
 
@@ -2797,7 +2793,7 @@ mod tests {
         mux.handle_paste("pasted while scrolling");
 
         assert!(
-            mux.main_compose_since.is_none(),
+            mux.main_compose().is_none(),
             "the scrollback pager must swallow a paste — no compose hold armed",
         );
         assert_eq!(
@@ -2928,11 +2924,11 @@ mod tests {
         let mut mux = mux(&tmp);
         mux.main_panel_id = Some(PanelId::new());
         let held = Instant::now();
-        mux.main_compose_since = Some(held);
+        mux.set_main_compose(Some(held));
 
         mux.note_prompt_delivered(PanelId::new());
         assert_eq!(
-            mux.main_compose_since,
+            mux.main_compose(),
             Some(held),
             "a prompt to another panel must not clear the main compose hold"
         );

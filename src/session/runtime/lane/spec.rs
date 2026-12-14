@@ -194,11 +194,13 @@ impl Model {
                 let onto_ours = !send.text.is_empty()
                     && !view.chooser
                     && matches!(self.line, MLine::Ours { .. });
-                Some(if cond_fails || not_ready || slash_busy || onto_ours {
-                    Action::Refuse
+                if cond_fails || not_ready || slash_busy || onto_ours {
+                    Some(Action::Refuse)
+                } else if view.composing {
+                    send.now_only.then_some(Action::Refuse)
                 } else {
-                    Action::Write
-                })
+                    Some(Action::Write)
+                }
             }
         }
     }
@@ -677,6 +679,8 @@ struct GenStep {
     start: bool,
     idle: bool,
     hooked: bool,
+    /// The user typed into the panel within the compose grace.
+    composing: bool,
     /// Paste mode off for this step, even on a claude.
     plain: bool,
     chooser: bool,
@@ -720,22 +724,26 @@ fn gen_step() -> impl Strategy<Value = GenStep> {
         prop::bool::weighted(0.3),
         prop::bool::weighted(0.5),
         prop::bool::weighted(0.4),
+        prop::bool::weighted(0.2),
         prop::bool::weighted(0.15),
         prop::bool::weighted(0.25),
         prop::bool::weighted(0.7),
         prop::bool::weighted(0.02),
     )
         .prop_map(
-            |(advance, event, start, idle, hooked, plain, chooser, ready, exit)| GenStep {
-                advance,
-                event,
-                start,
-                idle,
-                hooked,
-                plain,
-                chooser,
-                ready,
-                exit,
+            |(advance, event, start, idle, hooked, composing, plain, chooser, ready, exit)| {
+                GenStep {
+                    advance,
+                    event,
+                    start,
+                    idle,
+                    hooked,
+                    composing,
+                    plain,
+                    chooser,
+                    ready,
+                    exit,
+                }
             },
         )
 }
@@ -921,6 +929,7 @@ impl Checker {
                 What::Text => {
                     let id = write.input.expect("a send");
                     let (text, enter) = self.inputs[&id].send.clone().expect("a send");
+                    prop_assert!(!view.composing, "{id} written while the user types");
                     if self.claude && enter && slash_line(&text) {
                         prop_assert!(
                             view.idle && !view.chooser,
@@ -1021,7 +1030,8 @@ impl Checker {
                 "immediate input {id} not written at once"
             );
         }
-        // Once started, nothing but an owed Enter waits.
+        // Once started, nothing but an owed Enter, or a send while the user
+        // types, waits.
         if model.enter.is_none()
             && let Some(head) = model.pending.front()
         {
@@ -1029,7 +1039,7 @@ impl Checker {
                 return Err(TestCaseError::fail("a key waits with no Enter owed"));
             };
             prop_assert!(
-                !view.bracketed && (view.starting || view.claude && send.enter),
+                view.composing || !view.bracketed && (view.starting || view.claude && send.enter),
                 "send {} waits on a started panel",
                 send.id
             );
@@ -1118,6 +1128,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
             claude,
             idle: started && step_gen.idle,
             hooked: step_gen.hooked,
+            composing: step_gen.composing,
             chooser,
             state: state.to_owned(),
             role: "worker".to_owned(),
@@ -1220,6 +1231,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         claude,
         idle: true,
         hooked: false,
+        composing: false,
         chooser: false,
         state: "idle".to_owned(),
         role: "worker".to_owned(),

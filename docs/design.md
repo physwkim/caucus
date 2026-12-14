@@ -724,7 +724,7 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
   답한 뒤에 실패한 것도 서는데, 그 notice는 main이 아니라 broadcast를 부른
   패널에게 간다(§7.11 입력 lane). 큐의 notice는 받을 패널을 하나씩 가지며, 패널마다
   tick당 하나씩 배달된다: main은 위 gate로, 다른 패널은 `Idle`이고 watch가 없고
-  화면이 막히지 않았을 때. 받을 패널이 사라진 notice는 경고와 함께 버린다.
+  화면이 막히지 않았고 사용자가 그 패널에 치는 중이 아닐 때(`compose_quiet`). 받을 패널이 사라진 notice는 경고와 함께 버린다.
 - notice의 안내 절은 **배달 시점의 패널 상태**를 보고한다. notice는 round
   push 뒤에서 main 턴 하나를 통째로 기다릴 수 있고(같은 push-per-tick 게이트),
   그 창에서 질문한 패널이 정착하거나 종료할 수 있다: `Working`이면 "mid-turn,
@@ -783,7 +783,7 @@ compose 중, 런타임 종료)가 코드 0줄로 allow에 정합한다. allow를
    hook이 배달을 소비하면 그 결과는 어디에도 전달되지 않는다; 닫혔으면 평범한
    stop으로 처리하고 배달은 키스트로크 push로 남는다).
 2. 신호의 패널이 main 패널이다.
-3. compose hold가 없다 (`main_compose_quiet` — "사람이 작성 중이면 자동 전달
+3. compose hold가 없다 (`compose_quiet(main)` — "사람이 작성 중이면 자동 전달
    없음" 규칙은 경로 불문이다; hold면 allow, 배달은 grace 해소 후 push가 전달).
 4. 배달할 것이 있다: 준비된 워커 (`take_ready_round_deliveries` —
    `collect_workers` pull을 hook reply로 일반화한 것: latch 갱신(I-9) → push와
@@ -796,7 +796,7 @@ compose 중, 런타임 종료)가 코드 0줄로 allow에 정합한다. allow를
 
 전달되면 main 턴은 계속되므로 Idle 전이를 생략하고 캡처 턴을 다시 연다
 (`reopen_turn_after_hook_delivery` — `note_prompt_delivered`의 형제:
-`begin_turn` + `Working` 유지 + `PromptDelivered` 기록. `main_compose_since`는
+`begin_turn` + `Working` 유지 + `PromptDelivered` 기록. `compose_since`는
 **지우지 않는다** — 제출된 입력 라인이 없었으므로).
 
 **타임아웃 사다리**: 런타임 정상 응답 1 이벤트루프 틱(4–20ms) ≪ 서버 oneshot
@@ -1232,17 +1232,19 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   send는 거부되고, Enter(빈 Enter send, `send_key("enter")`, 사용자의 Enter)가 그
   글을 제출하거나 Ctrl-C가 지운다. 그 글을 고치는 키(글자, 지우기, 불러오기, paste)는
   그것을 사용자가 친 글로 바꾼다. 키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다 —
-  ESC를 앞에 단 것(Alt-Enter), Ctrl-J, `\n`은 줄을 더한다. 사용자가 친 글은 예외다: send는 그 위에 붙고(main은
-  사용자의 마지막 키 뒤 5초 동안 배달을 미룬다), paste와 Enter 사이에 친 글은 함께
-  제출된다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
+  ESC를 앞에 단 것(Alt-Enter), Ctrl-J, `\n`은 줄을 더한다. 사용자가 친 글은 예외다: send는
+  사용자가 그 패널에 마지막으로 친 키 뒤 `COMPOSE_GRACE`(5초) 동안 기다렸다가
+  (`View::composing`, 패널마다) 그 위에 붙고, paste와 Enter 사이에 친 글은 함께
+  제출된다. 기다릴 수 없는 send(`now_only`)는 그동안 거부한다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
   때만 쓰고, 차례가 왔을 때 바쁘면 쥐지 않고 거부한다 — 뒤의 send를 막지 않는다.
   hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 그것을 제출한 Enter(`Note::Submit`의
   `local`)부터 그 hook이 올 때까지, 또는 화면이 다시 쉬는 프롬프트를 보일 때까지
   돈다 — 잃은 턴과 같은 증거다(돌다가 쉬는 프롬프트로 1초, 아무것도 돌지 않고 5초,
-  또는 20초 동안 화면이 그대로). hook 없는 것은 그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 둘뿐이다: 시작하지 않은 agent(
+  또는 20초 동안 화면이 그대로). hook 없는 것은 그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 셋뿐이다: 시작하지 않은 agent(
   `Spawning`, 또는 bracketed paste가 꺼진 claude에 Enter로 제출하는 줄)에 보낸 send는
-  받아들인 때부터 `START_LIMIT`(10분)이 지나면 쓰지 않고 답하고, 빚진 Enter는 아래
-  조건부 send 규칙대로 쥔다. 답은 그것을 참으로 만드는 쓰기와 함께 준다: `send_keys`·
+  받아들인 때부터 `START_LIMIT`(10분)이 지나면 쓰지 않고 답하고, 사용자가 치는 패널에
+  보낸 send는 그 grace가 지나기를 기다리고, 빚진 Enter는 아래 조건부 send 규칙대로
+  쥔다. 답은 그것을 참으로 만드는 쓰기와 함께 준다: `send_keys`·
   `send_key`의 답은 그때까지 기다린다. `broadcast`는 기다리지 않는다: 받아들인 순간
   패널마다 send가 어디 있는지로 곧바로 답한다 — `written`(글이 쓰였다), `queued`(아직
   아무것도 쓰이지 않았다), `refused`·`failed`(이유와 함께, 아무것도 쓰이지 않았다).

@@ -134,15 +134,14 @@ pub struct Multiplexer {
     /// The main worker panel — the round-delivery target. Set when the main
     /// panel is spawned; `None` before then.
     main_panel_id: Option<PanelId>,
-    /// Instant of the last *un-submitted* human keystroke to the main panel —
-    /// i.e. the user may be mid-composing a line that has not been sent yet.
-    /// Cleared the moment that line is submitted
-    /// ([`Multiplexer::open_turn`]), so it never outlives the
-    /// compose and a stale timestamp from an already-submitted line cannot hold
-    /// the next round. Gates round delivery: caucus holds an injected turn for
-    /// `COMPOSE_GRACE` after this instant so the injection never lands in the
-    /// middle of a line the user is composing.
-    main_compose_since: Option<Instant>,
+    /// Instant of the last *un-submitted* human keystroke or paste to each
+    /// panel: the user may be mid-composing a line that has not been sent
+    /// yet. Cleared the moment a line is submitted to the panel, so a stale
+    /// timestamp from an already-submitted line cannot hold what comes next.
+    /// For `COMPOSE_GRACE` after it nothing caucus sends is written to the
+    /// panel ([`lane::View::composing`]), and no delivery or notice is
+    /// started for it, so none lands in the middle of a line being typed.
+    compose_since: HashMap<PanelId, Instant>,
     /// True when caucus continued the main worker's *previous* turn boundary by
     /// answering its Stop hook with a due round (`Deliver`) instead of letting
     /// the turn stop. The alternation gate of
@@ -463,7 +462,7 @@ impl Multiplexer {
                 next_input: 0,
                 pending_close: None,
                 main_panel_id: None,
-                main_compose_since: None,
+                compose_since: HashMap::new(),
                 main_last_boundary_hook_continued: false,
                 notified_blockers: HashMap::new(),
                 pending_notices: VecDeque::new(),
