@@ -634,8 +634,10 @@ impl Multiplexer {
         let Some(idx) = self.panels.iter().position(|p| p.id == panel_id) else {
             anyhow::bail!("no such panel: {panel_id}");
         };
-        let mut panel = self.panels.remove(idx);
-        lifecycle::kill(&mut panel)?;
+        // Killed in place first: a kill that fails leaves the panel, its
+        // tasks and its bookkeeping as they were, not half detached.
+        lifecycle::kill(&mut self.panels[idx])?;
+        let panel = self.panels.remove(idx);
 
         let detached = DetachedPanel {
             host: panel.pty.host().map(str::to_string),
