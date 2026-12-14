@@ -170,7 +170,12 @@ impl Multiplexer {
     /// later by the caucus→main push in [`Multiplexer::poll_worker_watches`].
     pub fn drain_control(&mut self, server: &mut ControlServer) {
         for _ in 0..CONTROL_DRAIN_LIMIT {
-            let Ok(ControlJob { request, reply }) = server.jobs().try_recv() else {
+            let Ok(ControlJob {
+                request,
+                reply,
+                written,
+            }) = server.jobs().try_recv()
+            else {
                 break;
             };
             match request {
@@ -199,7 +204,9 @@ impl Multiplexer {
                     enter,
                     condition: Some(condition),
                 } => self.begin_send_keys_if(panel, &text, enter, condition, reply),
-                ControlRequest::A2a { caller, call } => self.begin_a2a(caller, call, reply),
+                ControlRequest::A2a { caller, call } => {
+                    self.begin_a2a(caller, call, reply, written)
+                }
                 other => {
                     let response = self.execute_control(other);
                     // A dropped reply channel means the control-socket
@@ -305,7 +312,14 @@ mod tests {
             .map(|_| {
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 let request = ControlRequest::ListPanels;
-                queue.send(ControlJob { request, reply }).unwrap();
+                let written = tokio::sync::oneshot::channel().1;
+                queue
+                    .send(ControlJob {
+                        request,
+                        reply,
+                        written,
+                    })
+                    .unwrap();
                 answer
             })
             .collect();
@@ -348,7 +362,11 @@ mod tests {
         let (reply, answer) = tokio::sync::oneshot::channel();
         control
             .queue_directly()
-            .send(ControlJob { request, reply })
+            .send(ControlJob {
+                request,
+                reply,
+                written: tokio::sync::oneshot::channel().1,
+            })
             .unwrap();
         mux.drain_control(&mut control);
         match answer.await.unwrap() {

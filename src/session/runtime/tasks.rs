@@ -37,6 +37,17 @@ pub(super) struct ParkedSend {
     by: Principal,
     history_length: Option<i32>,
     reply: oneshot::Sender<ControlResponse>,
+    /// Whether the answer's line reached the caller (`ControlJob::written`).
+    written: oneshot::Receiver<bool>,
+}
+
+/// A delegator's blocking `SendMessage`, answered with status `seq` of
+/// `task`: the report, once its line is written to the caller. Until the
+/// control server says, the report is neither marked nor typed in.
+struct ReplyReport {
+    task: TaskId,
+    seq: u64,
+    written: oneshot::Receiver<bool>,
 }
 
 /// The envelopes caucus owes panels (`docs/design.md` §13.7): a task's
@@ -55,6 +66,8 @@ pub(super) struct TaskOutbox {
     /// Whether the store may owe a live panel a settle report. Starts set
     /// for the same reason.
     reports_pending: bool,
+    /// Reports carried by a blocking reply whose write is not yet known.
+    replies: Vec<ReplyReport>,
     // Both flags are set by every event that can make an envelope sendable:
     // a store change (`apply_task_delta`), a refused send, a panel joining
     // (`install_panel`) and tasks moving to a new panel id (`rebind_tasks`).
@@ -67,6 +80,7 @@ impl TaskOutbox {
             in_flight: HashMap::new(),
             instructions_pending: true,
             reports_pending: true,
+            replies: Vec::new(),
         }
     }
 
@@ -210,7 +224,6 @@ impl Multiplexer {
         {
             self.outbox.instructions_pending = true;
         }
-        let mut delegator_answered = false;
         if delta.after.is_settled() {
             self.outbox.reports_pending = true;
             let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked_sends)
@@ -220,20 +233,46 @@ impl Multiplexer {
                 .into_iter()
                 .filter(|p| !p.reply.is_closed())
                 .collect();
+            let seq = self
+                .tasks
+                .get(&delta.task_id.to_string())
+                .map(|info| info.status_seq);
             for parked in ready {
-                delegator_answered |= parked.by == delta.delegator;
                 let response = self.send_message_response(parked.task, parked.history_length);
-                let _ = parked.reply.send(response);
+                // A delegator whose own blocking call returns the task is
+                // told by that reply, once it is written; any other panel
+                // delegator is owed the report envelope.
+                if parked.reply.send(response).is_ok()
+                    && parked.by == delta.delegator
+                    && let Some(seq) = seq
+                {
+                    self.outbox.replies.push(ReplyReport {
+                        task: parked.task,
+                        seq,
+                        written: parked.written,
+                    });
+                }
             }
         }
-        // A delegator whose own blocking call just returned the task has
-        // been told; any other panel delegator is owed the report.
-        if delegator_answered
-            && let Some(info) = self.tasks.get(&delta.task_id.to_string())
-            && let Err(err) = self.tasks.mark_reported(info.id, info.status_seq)
-        {
-            warn!(task = %info.id, %err, "task report not recorded; it will be sent too");
+    }
+
+    /// Settle each blocking reply that carried a report: written, the report
+    /// is marked told; not written (the caller was gone), it stays owed and
+    /// goes out as an envelope.
+    fn settle_reply_reports(&mut self) {
+        let mut waiting = Vec::new();
+        for mut r in std::mem::take(&mut self.outbox.replies) {
+            match r.written.try_recv() {
+                Err(TryRecvError::Empty) => waiting.push(r),
+                Ok(true) => {
+                    if let Err(err) = self.tasks.mark_reported(r.task, r.seq) {
+                        warn!(task = %r.task, %err, "task report not recorded; it will be sent too");
+                    }
+                }
+                Ok(false) | Err(TryRecvError::Closed) => self.outbox.reports_pending = true,
+            }
         }
+        self.outbox.replies = waiting;
     }
 
     /// Type the next owed envelope into each panel that has none in flight,
@@ -242,6 +281,7 @@ impl Multiplexer {
     /// send is written; a refused one (the panel was on a chooser, or main
     /// was not deliverable) is tried again on a later tick.
     pub fn poll_task_delivery(&mut self) {
+        self.settle_reply_reports();
         let answered: Vec<PanelId> = self.outbox.in_flight.keys().copied().collect();
         for panel in answered {
             let Some(flight) = self.outbox.in_flight.get_mut(&panel) else {
@@ -338,6 +378,15 @@ impl Multiplexer {
                     continue;
                 }
                 pending = true;
+                // A blocking reply is carrying this report; wait for its write.
+                if self
+                    .outbox
+                    .replies
+                    .iter()
+                    .any(|r| r.task == info.id && r.seq == info.status_seq)
+                {
+                    continue;
+                }
                 if !first.insert(delegator)
                     || self.outbox.in_flight.contains_key(&delegator)
                     || !self.envelope_ready(delegator)
@@ -533,6 +582,7 @@ impl Multiplexer {
         caller: Option<PanelId>,
         call: A2aCall,
         reply: oneshot::Sender<ControlResponse>,
+        written: oneshot::Receiver<bool>,
     ) {
         match self.a2a(caller, call) {
             A2aAnswer::Now(response) => {
@@ -546,6 +596,7 @@ impl Multiplexer {
                 by: caller.map_or(Principal::User, Principal::Panel),
                 history_length,
                 reply,
+                written,
             }),
         }
     }
@@ -1099,6 +1150,13 @@ mod tests {
             }
         }
 
+        /// A control server's word on whether the answer was written.
+        fn written(ok: bool) -> oneshot::Receiver<bool> {
+            let (tx, rx) = oneshot::channel();
+            tx.send(ok).unwrap();
+            rx
+        }
+
         fn update(task: &str, report: Report) -> A2aCall {
             A2aCall::TaskUpdate(AssigneeReport {
                 task: task.into(),
@@ -1115,7 +1173,7 @@ mod tests {
                 call: A2aCall,
             ) -> oneshot::Receiver<ControlResponse> {
                 let (tx, rx) = oneshot::channel();
-                self.mux.begin_a2a(caller, call, tx);
+                self.mux.begin_a2a(caller, call, tx, written(true));
                 rx
             }
 
@@ -1202,6 +1260,49 @@ mod tests {
                 Some("report.md")
             );
             p.mux.shutdown();
+        }
+
+        /// A delegator's blocking `SendMessage` reply is its report only once
+        /// the control server has written it: until then neither a mark nor
+        /// an envelope; written, the report is told; not written (the caller
+        /// was gone), the report is typed in as an envelope instead.
+        #[tokio::test]
+        async fn a_blocking_reply_is_the_report_only_once_written() {
+            for ok in [true, false] {
+                let mut p = panels();
+                let (main, worker) = (p.main, p.worker);
+                let (tx, mut rx) = oneshot::channel();
+                let (wrote, written) = oneshot::channel();
+                let call = send(Some(worker), message("do it", None), false);
+                p.mux.begin_a2a(Some(main), call, tx, written);
+                let id = p.mux.tasks.all().next().unwrap().task.id;
+                p.now(Some(worker), update(&id, Report::Completed));
+                assert!(rx.try_recv().is_ok(), "answered");
+                let report_to_main = |p: &Panels| {
+                    matches!(
+                        p.mux.outbox.in_flight.get(&main),
+                        Some(InFlight {
+                            sent: Sent::Report { .. },
+                            ..
+                        })
+                    )
+                };
+                p.mux.poll_task_delivery();
+                assert!(
+                    !report_to_main(&p),
+                    "no envelope while the write is unknown"
+                );
+                assert_eq!(p.mux.tasks.owed_reports().len(), 1, "nor a mark");
+                wrote.send(ok).unwrap();
+                p.mux.poll_task_delivery();
+                if ok {
+                    assert!(p.mux.tasks.owed_reports().is_empty(), "written: told");
+                    assert!(!report_to_main(&p));
+                } else {
+                    assert!(report_to_main(&p), "not written: the envelope goes");
+                }
+                p.mux.shutdown();
+            }
         }
 
         /// Only the assignee reports, only the delegator or the user
@@ -1593,6 +1694,7 @@ mod tests {
                         metadata: None,
                     }),
                     tx,
+                    oneshot::channel().1,
                 );
             };
             let unseen = delegate_as(&mut mux, Principal::User, worker, "first");

@@ -65,6 +65,10 @@ pub struct ControlJob {
     pub request: ControlRequest,
     /// Oneshot the multiplexer sends the response back on.
     pub reply: oneshot::Sender<ControlResponse>,
+    /// Whether that response reached the caller: `true` once its line is
+    /// written, `false` (or closed) when the write failed or nothing was
+    /// written. Only an answer that counts as a report waits on it.
+    pub written: oneshot::Receiver<bool>,
 }
 
 /// Errors from the control-socket server.
@@ -219,7 +223,8 @@ async fn handle_connection(
     let task_receiver = request.streams_task().then(|| events.subscribe());
     let lane_receiver =
         matches!(request, ControlRequest::SubscribeLaneEvents).then(lane_bus::subscribe);
-    let response = match execute(request, &tx).await {
+    let (written, written_rx) = oneshot::channel();
+    let response = match execute(request, written_rx, &tx).await {
         Ok(response) => response,
         Err((code, message)) => {
             send_line(
@@ -249,6 +254,7 @@ async fn handle_connection(
         &ControlReply::response(Some(id.clone()), response),
     )
     .await;
+    let _ = written.send(sent);
     if let (true, Some((seq, receiver))) = (sent, stream_from) {
         stream_events(&id, seq, receiver, reader, &mut write_half).await;
     } else if let (true, Some(receiver)) = (sent, lane_from) {
@@ -276,12 +282,14 @@ fn decode(line: &str) -> Result<(String, ControlRequest), ControlReply> {
 /// Run `request` through the multiplexer and await its response.
 async fn execute(
     request: ControlRequest,
+    written: oneshot::Receiver<bool>,
     tx: &mpsc::UnboundedSender<ControlJob>,
 ) -> Result<ControlResponse, (ErrorCode, &'static str)> {
     let (reply_tx, reply_rx) = oneshot::channel();
     let job = ControlJob {
         request,
         reply: reply_tx,
+        written,
     };
     if tx.send(job).is_err() {
         return Err((
@@ -520,6 +528,36 @@ mod tests {
         job.reply.send(ControlResponse::Ok).unwrap();
 
         assert_eq!(client.await.unwrap(), Ok(ControlResponse::Ok));
+    }
+
+    /// A job learns whether its reply reached the caller: written while the
+    /// caller is connected, not written once it has gone.
+    #[tokio::test]
+    async fn a_job_learns_whether_its_reply_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let mut server =
+            ControlServer::bind(&sock, EventFeed::new().subscriber(), SessionId::new()).unwrap();
+        let line = |id: &str| {
+            format!(
+                "{{\"id\":\"{id}\",\"method\":\"ctrl_c\",\"params\":{{\"panel\":\"{}\"}}}}\n",
+                PanelId::new()
+            )
+        };
+
+        let mut present = UnixStream::connect(&sock).await.unwrap();
+        present.write_all(line("t1").as_bytes()).await.unwrap();
+        let job = server.jobs().recv().await.expect("job queued");
+        job.reply.send(ControlResponse::Ok).unwrap();
+        assert_eq!(job.written.await, Ok(true));
+
+        let mut gone = UnixStream::connect(&sock).await.unwrap();
+        gone.write_all(line("t2").as_bytes()).await.unwrap();
+        let job = server.jobs().recv().await.expect("job queued");
+        drop(gone);
+        job.reply.send(ControlResponse::Ok).unwrap();
+        assert_eq!(job.written.await, Ok(false));
+        drop(present);
     }
 
     /// Write `line` raw and parse the one reply line.
