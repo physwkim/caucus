@@ -135,7 +135,7 @@ enum KeyIs {
 fn key_is(bytes: &[u8]) -> KeyIs {
     if bytes.contains(&0x03) {
         KeyIs::CtrlC
-    } else if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+    } else if bytes == b"\r" {
         KeyIs::Enter
     } else if matches!(bytes, b"" | b"\x1b" | b"\x1b[5~") {
         KeyIs::Nothing
@@ -505,7 +505,9 @@ const TEXTS: &[&str] = &[
     "two\nlines",
     "esc \x1b[201~ inside",
 ];
-const KEYS: &[&[u8]] = &[b"\r", b"a", b"\x03", b"\x1b[A", b"\x1b[5~", b"\x1b"];
+const KEYS: &[&[u8]] = &[
+    b"\r", b"a", b"\x03", b"\x1b[A", b"\x1b[5~", b"\x1b", b"\n", b"\x1b\r", b"\x7f",
+];
 const ADVANCES_MS: &[u64] = &[0, 50, 150, 3_000, 130_000, 700_000];
 
 fn condition(index: u8) -> Option<SendCondition> {
@@ -735,8 +737,7 @@ impl Checker {
                             .as_ref()
                             .is_some_and(|(text, _)| !text.is_empty())
                     });
-                let enter = write.bytes.contains(&b'\r') || write.bytes.contains(&b'\n');
-                prop_assert!(enter, "counted without an Enter");
+                prop_assert!(submits(write, what), "counted without an Enter");
                 prop_assert!(!view.chooser, "counted an answer to a chooser");
                 prop_assert!(nonempty_before || own_text, "counted an empty line");
             }
@@ -759,7 +760,7 @@ impl Checker {
                             "text of {id} written onto unsubmitted caucus text"
                         );
                     }
-                    if write.bytes.contains(&b'\r') && !view.chooser {
+                    if write.bytes.ends_with(b"\r") && !view.chooser {
                         self.ours = None;
                         self.nonempty = false;
                     } else if !text.is_empty() && !view.chooser {
@@ -854,6 +855,11 @@ impl Checker {
         }
         Ok(())
     }
+}
+
+/// Whether `write` ends in the `\r` that submits the line.
+fn submits(write: &Write, what: What) -> bool {
+    write.bytes == b"\r" || what == What::Text && write.bytes.ends_with(b"\r")
 }
 
 fn normalize(checker: &Checker, writes: &[Write], event: &Event) -> Vec<MWrite> {

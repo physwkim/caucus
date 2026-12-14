@@ -58,6 +58,8 @@
 //! is a `\r` that submits a line known not to be empty, with no chooser on
 //! screen: caucus's own text, or anything the user typed or recalled since
 //! the last submit. A bare Enter on a line known to be empty counts nothing.
+//! Of keys only a bare `\r` submits: an ESC-prefixed one (Alt-Enter), Ctrl-J
+//! and `\n` add a line to the input.
 //!
 //! **Time limits.** A send waiting for its agent to start is timed out
 //! [`START_LIMIT`] after it was accepted. Once the agent has started, only
@@ -445,10 +447,8 @@ fn key_effect(bytes: &[u8]) -> KeyEffect {
     if bytes.contains(&0x03) {
         return KeyEffect::Interrupt;
     }
-    if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
-        return KeyEffect::Submit;
-    }
     match bytes {
+        b"\r" => KeyEffect::Submit,
         [] | [0x1b] => KeyEffect::Move,
         // Up and Down recall history into the line; other sequences move.
         [0x1b, b'[' | b'O', .., last] => match last {
@@ -1013,8 +1013,7 @@ mod tests {
         assert!(!marks_line("/compact"));
     }
 
-    /// The seven findings of the review that replaced the old delivery code
-    /// with [`step`], each at the transition.
+    /// One case per rule a review found broken, each at the transition.
     mod findings {
         use super::*;
 
@@ -1211,6 +1210,28 @@ mod tests {
             let (_, writes, answers) = go(lane, Event::Send(send(2, "/clear", true)), t0, &v);
             assert!(writes.is_empty());
             assert!(matches!(answers[..], [(2, Answer::Refused { .. })]));
+        }
+
+        /// Alt-Enter and Ctrl-J add a line to the input: they neither
+        /// submit it nor settle the Enter owed for the paste in it.
+        #[test]
+        fn alt_enter_and_ctrl_j_submit_nothing() {
+            let (t0, v) = (Instant::now(), view());
+            let (lane, _, _) = go(Lane::default(), Event::Send(send(1, "task", true)), t0, &v);
+            let mut lane = lane;
+            for key in [&b"\x1b\r"[..], b"\n"] {
+                let user = Event::User {
+                    bytes: key.to_vec(),
+                };
+                let (next, writes, answers) = go(lane, user, t0, &v);
+                assert!(writes.iter().all(|w| w.notes.is_empty()), "{writes:?}");
+                assert!(answers.is_empty(), "{answers:?}");
+                assert!(next.owes_enter());
+                lane = next;
+            }
+            let (_, writes, answers) = go(lane, Event::Tick, t0 + submit_delay_for(0), &v);
+            assert_eq!(writes.iter().map(counts).collect::<Vec<_>>(), [true]);
+            assert_eq!(answers, [(1, Answer::Submitted)]);
         }
 
         /// An envelope queued behind an Enter is checked for readiness when

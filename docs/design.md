@@ -1221,7 +1221,8 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   다음 send는 기다린다 — 두 send가 한 Enter를 나누지 않는다. caucus가 쓰고 제출하지
   않은 글(Enter 없는 send, Enter를 포기한 paste)이 입력창에 있으면 그 위에 글이 있는
   send는 거부되고, Enter(빈 Enter send, `send_key("enter")`, 사용자의 Enter)가 그
-  글을 제출하거나 Ctrl-C가 지운다. 사용자가 친 글은 예외다: send는 그 위에 붙고(main은
+  글을 제출하거나 Ctrl-C가 지운다. 키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다 —
+  ESC를 앞에 단 것(Alt-Enter), Ctrl-J, `\n`은 줄을 더한다. 사용자가 친 글은 예외다: send는 그 위에 붙고(main은
   사용자의 마지막 키 뒤 5초 동안 배달을 미룬다), paste와 Enter 사이에 친 글은 함께
   제출된다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
   때만 쓰고, 차례가 왔을 때 바쁘면 쥐지 않고 거부한다 — 뒤의 send를 막지 않는다.
