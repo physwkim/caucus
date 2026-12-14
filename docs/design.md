@@ -1187,6 +1187,9 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   쓰인다 — 그 턴의 Stop이 그것을 본다.
 - background task 알림도 큐에 들어가고, claude가 그것을 돌릴 때 marker 없는 제출
   신호가 온다.
+- claude는 시작할 때 bracketed paste를 켠 뒤 끄지 않는다: 12초 도는 Bash 도구
+  동안에도, 선택 메뉴에서도 `?2004l`을 쓰지 않았고 Stop과 메뉴에서 `?2004h`를 다시
+  썼다.
 
 **규칙**: 패널 자신의 claude로 증명된(§7.10의 `Panel`) 제출 신호가 처음 오면 그
 패널은 hook으로 옮긴다(`submit_hooked`). `Unproven`·`Nested`의 제출은 버린다 —
@@ -1194,11 +1197,16 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
 
 - **send는 스스로를 밝힌다**: caucus가 claude 패널(manifest의 `agent_cli`가
   claude)에 Enter로 제출하는 텍스트는, 슬래시 커맨드와 `!` 셸 줄이 아니면 끝에
-  marker 줄 `[caucus send <id>]`을 단다. claude 패널에는 텍스트와 `\r`을 한 번에
-  쓰지 않는다: 텍스트는 언제나 bracketed paste로, Enter는 따로, 빚진 Enter와 같은
-  경로로 쓴다. bracketed paste가 아직 꺼져 있으면(부팅 중) 켜질 때까지 쓰지 않고
-  들고 있다가, `PASTE_MODE_TIMEOUT`(120초)이 지나면 아무것도 쓰지 않았다고 에러로
-  답한다. codex와 manifest 없는 패널에는 marker도 send 기록도 없다.
+  marker 줄 `[caucus send <id>]`을 단다. codex와 manifest 없는 패널에는 marker도
+  send 기록도 없다.
+- **paste 대기**: 제출하는 줄은 bracketed paste가 켜진 뒤에만 쓴다. 시작 중인
+  (`Spawning`) 패널은 모든 agent가, 시작을 지난 claude 패널도 그 모드가 꺼져 있으면
+  줄을 차례로 들고 있다 — claude에는 텍스트와 `\r`을 한 번에 쓰지 않는다. 텍스트는
+  언제나 bracketed paste로, Enter는 따로 쓴다. 줄마다 기다린 시간은 패널이 시작을
+  지난 뒤부터 재고, `PASTE_MODE_TIMEOUT`(120초)을 넘긴 줄은 쓰지 않고 에러로
+  답한다. 들고 있는 줄은 패널이 빚진 Enter를 건드리지 않는다: 시작 중으로 돌아간
+  패널(입력을 다시 시작한 agent)만 그 Enter를 버린다. Enter 없는 글(사용자의
+  paste)은 들지 않고 곧바로 쓴다.
 - **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
   id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 다른 키가 그것을
   제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음) — 패널을 hook에 올리는
@@ -1250,6 +1258,8 @@ I-9의 `\r` 카운터 그대로다. env 없는 Stop(§7.8)이 hook 패널로 해
 - Enter 없이 쓴 텍스트에는 marker가 없다. 뒤에 따로 쓴 Enter가 그것을 제출하면
   사용자의 턴으로 열린다.
 - marker 줄은 패널 화면과 transcript에 그대로 보인다.
+- 사용자의 paste는 시작 중인 agent에도 곧바로 쓰이므로, 입력이 열리기 전에 닿으면
+  agent가 그것을 놓칠 수 있다.
 - Stop hook은 Stop마다 transcript 전체를 읽는다.
 - marker id를 싣지 않는 구버전 hook 바이너리(sub-host의 사본 등)와 짝지어지면
   send가 보고되지 않아 매 턴을 lost-turn reconcile이 닫는다.

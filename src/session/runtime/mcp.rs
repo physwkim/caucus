@@ -443,8 +443,8 @@ impl Multiplexer {
     }
 }
 
-/// How long input held for an agent without bracketed paste waits for the
-/// mode ([`SubmitStage::Booting`]).
+/// How long a text held for bracketed paste ([`SubmitStage::Held`]) waits
+/// for the mode once its panel is past starting.
 const PASTE_MODE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What a settled Enter would have submitted
@@ -572,7 +572,7 @@ pub(crate) fn classify_local_slash_command(text: &str) -> Option<LocalCommandKin
 }
 
 /// Input caucus has committed to a panel but not yet written in full (see
-/// [`Multiplexer::pending_submits`]). At most one per panel.
+/// [`Multiplexer::pending_submits`]). At most one of each stage per panel.
 pub(crate) struct PendingSubmit {
     /// Panel the held input is destined for.
     panel: PanelId,
@@ -581,14 +581,13 @@ pub(crate) struct PendingSubmit {
 }
 
 enum SubmitStage {
-    /// The agent has not enabled bracketed paste since it spawned, so its
-    /// input loop is not running: a `\r` written now reaches the tty first
-    /// and arrives as a newline, not a submit. On a claude panel the mode is
-    /// off at any other time too, and a text written without it would take
-    /// its `\r` into the burst. Every delivery is held, in order, from the
-    /// instant given, and framed by [`plan_delivery`] once the mode is on, or
-    /// given up after [`PASTE_MODE_TIMEOUT`].
-    Booting(Instant, Vec<HeldText>),
+    /// Submitted lines not yet written, in order, until the agent turns
+    /// bracketed paste on: an agent still starting has no input loop, so a
+    /// `\r` written now reaches the tty and arrives as a newline, and a
+    /// claude takes a text written without the mode as a paste with its `\r`
+    /// in it. Each is framed by [`plan_delivery`] once the mode is on, or
+    /// given up [`PASTE_MODE_TIMEOUT`] after the panel is past starting.
+    Held(Vec<HeldText>),
     /// A bracketed paste was written; its submitting `\r` may be written at
     /// `due` — `now + submit_delay_for(len)` at enqueue time (the hold
     /// scales with the paste size). One Enter submits every paste written
@@ -610,18 +609,20 @@ enum SubmitStage {
 impl SubmitStage {
     fn into_waiters(self) -> Vec<SendWaiter> {
         match self {
-            Self::Booting(_, queue) => queue.into_iter().filter_map(|h| h.waiter).collect(),
+            Self::Held(queue) => queue.into_iter().filter_map(|h| h.waiter).collect(),
             Self::Enter { waiters, .. } => waiters,
         }
     }
 }
 
-/// One `deliver_text` call held for a booting panel.
+/// One submitted line held for bracketed paste.
 struct HeldText {
     text: String,
-    enter: bool,
     waiter: Option<SendWaiter>,
     kind: Submission,
+    /// Since when it has waited with its panel past starting; `None` while
+    /// the panel starts.
+    since: Option<Instant>,
 }
 
 /// A conditional `send_keys`'s condition and parked reply. It rides with the
@@ -670,11 +671,15 @@ impl Multiplexer {
         }
     }
 
-    /// Put all input held for bracketed paste past [`PASTE_MODE_TIMEOUT`].
+    /// Put every held text whose wait for bracketed paste has begun past
+    /// [`PASTE_MODE_TIMEOUT`].
     pub(super) fn held_input_overdue(&mut self) {
         for s in &mut self.pending_submits {
-            if let SubmitStage::Booting(since, _) = &mut s.stage {
-                *since = Instant::now() - PASTE_MODE_TIMEOUT - Duration::from_millis(1);
+            if let SubmitStage::Held(queue) = &mut s.stage {
+                for held in queue.iter_mut().filter(|h| h.since.is_some()) {
+                    held.since =
+                        Some(Instant::now() - PASTE_MODE_TIMEOUT - Duration::from_millis(1));
+                }
             }
         }
     }
@@ -779,8 +784,8 @@ impl Multiplexer {
     /// both must frame multi-line input as one bracketed paste rather than let
     /// each embedded newline submit. The caller owns turn bookkeeping
     /// (`note_prompt_delivered`) — this only writes the bytes and schedules the
-    /// deferred submit when one is needed. Input for a panel still booting is
-    /// held instead ([`SubmitStage::Booting`]).
+    /// deferred submit when one is needed. A submitted line an agent cannot
+    /// take yet is held instead ([`SubmitStage::Held`]).
     ///
     /// A conditional send's `waiter` is stored with whatever stays owed, or
     /// handed back: in `Ok` when the input is written in full, in the
@@ -800,37 +805,51 @@ impl Multiplexer {
                 waiter,
             });
         };
+        let starting = p.state() == PanelState::Spawning;
         // A claude panel takes every text as a bracketed paste, its Enter
         // written apart, or a `\r` in the burst would be read into the paste.
-        let booting = !p.grid().bracketed_paste()
-            && (p.state() == PanelState::Spawning || self.marks_sends(panel));
+        // A text with no Enter is written as it comes, as the user's keys are.
+        let waits = !p.grid().bracketed_paste() && (starting || self.marks_sends(panel));
+        let behind = self
+            .pending_submits
+            .iter()
+            .any(|s| s.panel == panel && matches!(s.stage, SubmitStage::Held(_)));
+        if !enter || !(waits || behind) {
+            return self.write_delivery(panel, text, enter, waiter, kind);
+        }
+        if starting
+            && let Some(at) = self
+                .pending_submits
+                .iter()
+                .position(|s| s.panel == panel && matches!(s.stage, SubmitStage::Enter { .. }))
+        {
+            // The agent restarted its input: the paste its owed Enter would
+            // submit was not seen, so the Enter goes and its sends are told.
+            for waiter in self.pending_submits.remove(at).stage.into_waiters() {
+                waiter.answer(ControlResponse::error(
+                    "send_keys: the agent restarted its input before the Enter was written",
+                ));
+            }
+        }
         let held = HeldText {
             text: text.to_owned(),
-            enter,
             waiter,
             kind,
+            since: (!starting).then(Instant::now),
         };
-        let slot = self.pending_submits.iter_mut().find(|s| s.panel == panel);
-        match slot.map(|s| &mut s.stage) {
-            // Behind input already held, even once a prompt has moved the
-            // panel past `Spawning`.
-            Some(SubmitStage::Booting(_, queue)) => queue.push(held),
-            Some(stage) if booting => {
-                // An Enter owed from before the agent went back to booting is
-                // dropped, as its paste was not seen; its sends are told.
-                let dropped =
-                    std::mem::replace(stage, SubmitStage::Booting(Instant::now(), vec![held]));
-                for waiter in dropped.into_waiters() {
-                    waiter.answer(ControlResponse::error(
-                        "send_keys: the agent restarted its input before the Enter was written",
-                    ));
-                }
-            }
-            None if booting => self.pending_submits.push(PendingSubmit {
+        match self
+            .pending_submits
+            .iter_mut()
+            .find(|s| s.panel == panel && matches!(s.stage, SubmitStage::Held(_)))
+        {
+            Some(PendingSubmit {
+                stage: SubmitStage::Held(queue),
+                ..
+            }) => queue.push(held),
+            _ => self.pending_submits.push(PendingSubmit {
                 panel,
-                stage: SubmitStage::Booting(Instant::now(), vec![held]),
+                stage: SubmitStage::Held(vec![held]),
             }),
-            _ => return self.write_delivery(panel, text, enter, held.waiter, kind),
         }
         Ok(None)
     }
@@ -955,10 +974,10 @@ impl Multiplexer {
 
     /// Record a deferred submit for `panel`: its held-back `\r` becomes
     /// writable after [`submit_delay_for`]`(paste_len)` — the hold scales with
-    /// the paste size. Replaces any pending submit already queued for the same
-    /// panel (the latest paste wins) so a panel never accrues stale Enters;
-    /// the one Enter then answers every waiter of the pastes it submits, and
-    /// submits a prompt when any of them is one.
+    /// the paste size. Merges into the Enter the panel already owes (the
+    /// latest paste sets when it is due) so a panel never accrues stale
+    /// Enters; the one Enter then answers every waiter of the pastes it
+    /// submits, and submits a prompt when any of them is one.
     fn enqueue_submit(
         &mut self,
         panel: PanelId,
@@ -969,33 +988,26 @@ impl Multiplexer {
     ) {
         let due = Instant::now() + submit_delay_for(paste_len);
         let unconditional = waiter.is_none();
-        match self.pending_submits.iter_mut().find(|s| s.panel == panel) {
-            Some(s) => {
-                let (mut waiters, merged_unconditional, merged_prompt, mut sends) =
-                    match &mut s.stage {
-                        SubmitStage::Enter {
-                            waiters,
-                            unconditional,
-                            prompt,
-                            sends,
-                            ..
-                        } => (
-                            std::mem::take(waiters),
-                            *unconditional,
-                            *prompt,
-                            std::mem::take(sends),
-                        ),
-                        SubmitStage::Booting(..) => (Vec::new(), false, false, Vec::new()),
-                    };
-                waiters.extend(waiter);
-                sends.extend(send);
-                s.stage = SubmitStage::Enter {
+        let owed = self
+            .pending_submits
+            .iter_mut()
+            .find_map(|s| match &mut s.stage {
+                SubmitStage::Enter {
                     due,
                     waiters,
-                    unconditional: unconditional || merged_unconditional,
-                    prompt: prompt || merged_prompt,
+                    unconditional,
+                    prompt,
                     sends,
-                };
+                } if s.panel == panel => Some((due, waiters, unconditional, prompt, sends)),
+                _ => None,
+            });
+        match owed {
+            Some((owed_due, waiters, owed_unconditional, owed_prompt, sends)) => {
+                *owed_due = due;
+                waiters.extend(waiter);
+                *owed_unconditional |= unconditional;
+                *owed_prompt |= prompt;
+                sends.extend(send);
             }
             None => self.pending_submits.push(PendingSubmit {
                 panel,
@@ -1010,14 +1022,15 @@ impl Multiplexer {
         }
     }
 
-    /// Write what each panel is owed: a booting panel's held input once its
-    /// agent has enabled bracketed paste, and a deferred `\r` once its delay
-    /// has elapsed. Called once per event-loop tick, after `pump_all` has
-    /// parsed this tick's output. Input for a killed or exited panel is
-    /// dropped (nothing can read it).
+    /// Write what each panel is owed: its held lines once its agent has
+    /// enabled bracketed paste, and a deferred `\r` once its delay has
+    /// elapsed. Called once per event-loop tick, after `pump_all` has parsed
+    /// this tick's output. Input for a killed or exited panel is dropped
+    /// (nothing can read it).
     pub(crate) fn poll_pending_submits(&mut self) {
         let now = Instant::now();
         let mut still_pending = Vec::with_capacity(self.pending_submits.len());
+        let mut flush = Vec::new();
         for PendingSubmit { panel, stage } in std::mem::take(&mut self.pending_submits) {
             if let SubmitStage::Enter { due, .. } = &stage
                 && *due > now
@@ -1031,56 +1044,44 @@ impl Multiplexer {
                 }
                 continue;
             };
-            let (exited, bracketed) = (p.state() == PanelState::Exited, p.grid().bracketed_paste());
+            let state = p.state();
+            let (exited, bracketed) = (state == PanelState::Exited, p.grid().bracketed_paste());
             match stage {
-                SubmitStage::Booting(_, queue) if exited => {
+                SubmitStage::Held(queue) if exited => {
                     for waiter in queue.into_iter().filter_map(|h| h.waiter) {
                         waiter.answer(ControlResponse::error(format!(
                             "send_keys: panel {panel} exited before its input was written"
                         )));
                     }
                 }
-                SubmitStage::Booting(since, queue)
-                    if !bracketed && now >= since + PASTE_MODE_TIMEOUT =>
-                {
-                    warn!(panel = %panel, "held input dropped: bracketed paste never turned on");
-                    for waiter in queue.into_iter().filter_map(|h| h.waiter) {
-                        waiter.answer(ControlResponse::error(format!(
-                            "send_keys: panel {panel} did not turn on bracketed paste within {}s; \
-                             nothing was written",
-                            PASTE_MODE_TIMEOUT.as_secs()
-                        )));
+                SubmitStage::Held(queue) if bracketed => flush.push((panel, queue)),
+                SubmitStage::Held(mut queue) => {
+                    for held in &mut queue {
+                        if state == PanelState::Spawning {
+                            held.since = None;
+                        } else {
+                            held.since.get_or_insert(now);
+                        }
                     }
-                }
-                SubmitStage::Booting(_, queue) if bracketed => {
-                    for HeldText {
-                        text,
-                        enter,
-                        waiter,
-                        kind,
-                    } in queue
-                    {
-                        if let Some(w) = &waiter
-                            && let Err(refused) = w.still_met(self, panel, "nothing was written")
-                        {
-                            if let Some(w) = waiter {
-                                w.answer(refused);
-                            }
-                            continue;
+                    let expired = queue
+                        .iter()
+                        .take_while(|h| h.since.is_some_and(|t| now >= t + PASTE_MODE_TIMEOUT))
+                        .count();
+                    for held in queue.drain(..expired) {
+                        warn!(panel = %panel, "held input dropped: bracketed paste never turned on");
+                        if let Some(waiter) = held.waiter {
+                            waiter.answer(ControlResponse::error(format!(
+                                "send_keys: panel {panel} did not turn on bracketed paste within \
+                                 {}s; nothing was written",
+                                PASTE_MODE_TIMEOUT.as_secs()
+                            )));
                         }
-                        match self.write_delivery(panel, &text, enter, waiter, kind) {
-                            Ok(done) => {
-                                if let Some(w) = done {
-                                    w.answer(ControlResponse::Ok);
-                                }
-                            }
-                            Err(Undelivered { error, waiter }) => {
-                                warn!(panel = %panel, error = %error, "held input write failed");
-                                if let Some(w) = waiter {
-                                    w.answer(ControlResponse::error(error));
-                                }
-                            }
-                        }
+                    }
+                    if !queue.is_empty() {
+                        still_pending.push(PendingSubmit {
+                            panel,
+                            stage: SubmitStage::Held(queue),
+                        });
                     }
                 }
                 SubmitStage::Enter { waiters, .. } if exited => {
@@ -1106,11 +1107,39 @@ impl Multiplexer {
                         sends,
                     ));
                 }
-                stage => still_pending.push(PendingSubmit { panel, stage }),
             }
         }
-        // Flushing held input above may have queued fresh Enters.
-        self.pending_submits.extend(still_pending);
+        self.pending_submits = still_pending;
+        // Written once the rest is back, so a line's Enter merges into the
+        // one its panel already owes.
+        for (panel, queue) in flush {
+            for HeldText {
+                text, waiter, kind, ..
+            } in queue
+            {
+                if let Some(w) = &waiter
+                    && let Err(refused) = w.still_met(self, panel, "nothing was written")
+                {
+                    if let Some(w) = waiter {
+                        w.answer(refused);
+                    }
+                    continue;
+                }
+                match self.write_delivery(panel, &text, true, waiter, kind) {
+                    Ok(done) => {
+                        if let Some(w) = done {
+                            w.answer(ControlResponse::Ok);
+                        }
+                    }
+                    Err(Undelivered { error, waiter }) => {
+                        warn!(panel = %panel, error = %error, "held input write failed");
+                        if let Some(w) = waiter {
+                            w.answer(ControlResponse::error(error));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Write a held-back Enter once every send it would submit meets its
@@ -1187,13 +1216,7 @@ impl Multiplexer {
 
     /// Whether `panel` has a submitting `\r` still held back.
     pub(crate) fn submit_pending(&self, panel: PanelId) -> bool {
-        self.pending_submits.iter().any(|s| {
-            s.panel == panel
-                && match &s.stage {
-                    SubmitStage::Booting(_, queue) => queue.iter().any(|h| h.enter),
-                    SubmitStage::Enter { .. } => true,
-                }
-        })
+        self.pending_submits.iter().any(|s| s.panel == panel)
     }
 
     /// Render a panel's turn at absolute `index` for the `turn` read mode.
@@ -1295,7 +1318,7 @@ mod tests {
         fn due(&self) -> Option<Instant> {
             match self.stage {
                 SubmitStage::Enter { due, .. } => Some(due),
-                SubmitStage::Booting(..) => None,
+                SubmitStage::Held(_) => None,
             }
         }
     }
@@ -2202,7 +2225,7 @@ mod tests {
             .filter(|s| s.panel == id)
             .flat_map(|s| match &s.stage {
                 SubmitStage::Enter { sends, .. } => sends.iter().map(|s| s.id).collect(),
-                SubmitStage::Booting(..) => Vec::new(),
+                SubmitStage::Held(_) => Vec::new(),
             })
             .collect()
     }
@@ -2340,6 +2363,98 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(!echoed(&mut mux, id).contains("never"));
+        mux.shutdown();
+    }
+
+    /// A line held for bracketed paste after the panel started leaves the
+    /// Enter owed for an earlier paste alone; once the mode is back, it is
+    /// pasted under that Enter.
+    #[tokio::test]
+    async fn an_owed_enter_outlives_a_line_held_for_paste_mode() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "first", true, when(&["idle", "working"], None), tx);
+        let [first] = owed(&mux, id)[..] else {
+            panic!("one marked paste");
+        };
+        bracket_mode(&mut mux, id, false);
+        McpToolSurface::send_keys(&mut mux, id, "second", true).unwrap();
+        assert_eq!(owed(&mux, id), [first]);
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        bracket(&mut mux, id);
+        mux.poll_pending_submits();
+        let owes = owed(&mux, id);
+        assert_eq!(owes.len(), 2, "both under one Enter");
+        assert_eq!(owes[0], first);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
+        mux.shutdown();
+    }
+
+    /// The user's paste is written as it comes, even to an agent still
+    /// starting.
+    #[tokio::test]
+    async fn a_host_paste_is_never_held() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Spawning;
+        mux.focus.set_focus(Some(id));
+        mux.handle_paste("typed by hand");
+        assert!(!mux.submit_pending(id));
+        assert!(echoed(&mut mux, id).contains("typed by hand"));
+        mux.shutdown();
+    }
+
+    /// A line held for bracketed paste waits as long as its panel starts;
+    /// its time runs only once the panel is past starting.
+    #[tokio::test]
+    async fn the_paste_mode_wait_runs_only_past_starting() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Spawning;
+        McpToolSurface::send_keys(&mut mux, id, "instruction", true).unwrap();
+        mux.held_input_overdue();
+        mux.poll_pending_submits();
+        assert!(mux.submit_pending(id), "still starting");
+
+        let panel = mux.panels.iter_mut().find(|p| p.id == id).unwrap();
+        let _ = crate::panel::lifecycle::transition(panel, PanelState::Idle);
+        mux.poll_pending_submits();
+        assert!(mux.submit_pending(id), "its time just began");
+        mux.held_input_overdue();
+        mux.poll_pending_submits();
+        assert!(!mux.submit_pending(id));
+        assert!(!echoed(&mut mux, id).contains("instruction"));
+        mux.shutdown();
+    }
+
+    /// Each held line has its own time: one held later is not given up with
+    /// an earlier one.
+    #[tokio::test]
+    async fn each_held_line_waits_its_own_time() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        McpToolSurface::send_keys(&mut mux, id, "earlier", true).unwrap();
+        mux.held_input_overdue();
+        McpToolSurface::send_keys(&mut mux, id, "later", true).unwrap();
+        mux.poll_pending_submits();
+        assert!(mux.submit_pending(id), "the later line still waits");
+
+        bracket(&mut mux, id);
+        mux.poll_pending_submits();
+        let shown = echoed(&mut mux, id);
+        assert!(
+            shown.contains("later") && !shown.contains("earlier"),
+            "{shown}"
+        );
         mux.shutdown();
     }
 
