@@ -5075,12 +5075,20 @@ mod tests {
     /// A `Stop` signal for `panel`, as `handle_signal_with_reply` receives it,
     /// reporting every send submitted to the panel taken.
     fn stop_signal(mux: &Multiplexer, panel: PanelId) -> TurnSignal {
+        let payload = match mux
+            .manifests
+            .get(&panel)
+            .and_then(|m| m.claude_session_id())
+        {
+            Some(conversation) => serde_json::json!({ "session_id": conversation }),
+            None => serde_json::Value::Null,
+        };
         let mut stop = TurnSignal::now(
             mux.session.id,
             panel,
             crate::signal::TurnKind::Stop,
             None,
-            serde_json::Value::Null,
+            payload,
         );
         stop.sends_taken = mux.sends.entered(panel);
         stop

@@ -1117,7 +1117,11 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
     `via: clear`나 `compact`로 적고, `via: subprocess`는 하나도 적지 않아야 한다 — 다른
     claude가 띄운 claude(중첩 `claude -p`)는 띄운 쪽을 subprocess로 적고, 띄운 쪽의
     `clear` 계보까지 지고 올 수 있으므로 후계가 아니다. 그 밖의 Stop은 패널이 이미 지닌
-    대화를 시작된 것으로 적을 뿐이다.
+    대화를 시작된 것으로 적을 뿐이다. 턴 신호의 메시지·transcript는 그 신호가 패널의
+    것일 때만 적는다(`manifest::is_own`): 대화를 옮기거나, 패널의 대화를 그대로 적는다
+    (codex처럼 대화가 없는 agent면 둘 다 없다). 아닌 신호는 Screen 모드에서 아무것도
+    남기지 않고, Hook 모드에서는 턴을 끝내되 메시지 없이 끝낸다 — 앞 턴의 메시지를
+    이 턴의 결과로 읽지 않게.
 - **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
   자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
   pid(놓치거나 wrapper가 claude를 다시 띄우면 낡는다)도 아니다. 증거는 신호를 낸

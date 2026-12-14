@@ -364,7 +364,9 @@ pub(crate) fn write(
 /// `Stop` clears any prior blocker and lands the agent in `Idle`.
 ///
 /// `moves`: the signal's conversation becomes the panel's
-/// ([`crate::signal::TurnSignal`]'s, `docs/design.md` §7.10).
+/// ([`crate::signal::TurnSignal`]'s, `docs/design.md` §7.10). A signal not
+/// the panel's own ([`is_own`]) still ends the turn, with no message of the
+/// panel's.
 pub(crate) fn record_turn_completed(
     manifest: &mut AgentManifest,
     session_root: &Path,
@@ -377,7 +379,11 @@ pub(crate) fn record_turn_completed(
     manifest
         .lane_events
         .push(LaneEvent::now(LaneEventKind::TurnCompleted));
-    note_turn_signal(manifest, signal, moves);
+    if is_own(manifest, signal, moves) {
+        note_turn_signal(manifest, signal);
+    } else {
+        manifest.last_message = None;
+    }
 
     // A non-Stop turn signal carries a failure. One match produces both the
     // blocker `derived_state` reads and the timeline event that records it, so
@@ -415,32 +421,43 @@ pub(crate) fn record_turn_completed(
 
 /// Record what a turn signal of a Screen-mode panel says — its message and
 /// transcript — as a `TurnReported` event, without ending a turn or moving
-/// `derived_state`: its turns are its screen's.
+/// `derived_state`: its turns are its screen's. A signal not the panel's own
+/// ([`is_own`]) records nothing.
 pub(crate) fn record_turn_report(
     manifest: &mut AgentManifest,
     session_root: &Path,
     signal: &crate::signal::TurnSignal,
     moves: bool,
 ) -> Result<(), ManifestError> {
+    if !is_own(manifest, signal, moves) {
+        return Ok(());
+    }
     manifest
         .lane_events
         .push(LaneEvent::now(LaneEventKind::TurnReported));
-    note_turn_signal(manifest, signal, moves);
+    note_turn_signal(manifest, signal);
     to_disk(manifest, session_root)
 }
 
-/// Store a turn signal's message and transcript. Only a signal that `moves`
-/// moves the conversation; any other may be a claude the agent started, so
-/// it only marks the conversation the panel already has as begun. Absent
-/// fields keep what an earlier signal taught.
-fn note_turn_signal(manifest: &mut AgentManifest, signal: &crate::signal::TurnSignal, moves: bool) {
-    manifest.last_message = signal.last_message.clone();
-    if let Some(sid) = signal
+/// Whether a turn signal is the panel's own: it `moves` the conversation, or
+/// names the one the panel has — none, for an agent that has none, as a
+/// codex notify names none. Any other may be a claude the agent started.
+fn is_own(manifest: &AgentManifest, signal: &crate::signal::TurnSignal, moves: bool) -> bool {
+    moves || signal_conversation(signal) == manifest.claude_session_id.as_deref()
+}
+
+fn signal_conversation(signal: &crate::signal::TurnSignal) -> Option<&str> {
+    signal
         .raw_hook_payload
         .get("session_id")
         .and_then(serde_json::Value::as_str)
-        && (moves || manifest.claude_session_id.as_deref() == Some(sid))
-    {
+}
+
+/// Store the message, transcript and conversation of a signal that
+/// [`is_own`]. Absent fields keep what an earlier signal taught.
+fn note_turn_signal(manifest: &mut AgentManifest, signal: &crate::signal::TurnSignal) {
+    manifest.last_message = signal.last_message.clone();
+    if let Some(sid) = signal_conversation(signal) {
         manifest.claude_session_id = Some(sid.to_string());
         manifest.conversation_started = true;
     }

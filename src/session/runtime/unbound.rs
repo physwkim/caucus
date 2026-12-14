@@ -847,10 +847,9 @@ mod tests {
     }
 
     /// A Stop records only what it proves. On a Screen-mode panel it ends no
-    /// turn: the manifest keeps its state and gains no `TurnCompleted`, but
-    /// the message is kept. A Stop that cannot prove it is the panel's own
-    /// claude's, which may be a claude the agent started, moves no
-    /// conversation, on either mode.
+    /// turn: the manifest keeps its state and gains no `TurnCompleted`. A
+    /// Stop that cannot prove it is the panel's own claude's, which may be a
+    /// claude the agent started, moves no conversation, on either mode.
     #[tokio::test]
     async fn a_stop_records_only_what_it_proves() {
         use crate::agent::manifest::record_prompt_delivered;
@@ -876,12 +875,59 @@ mod tests {
         assert_eq!(state_of(&mux, codex), PanelState::Working);
         assert_eq!(mf.derived_state(), DerivedState::Working);
         assert!(!mf.turn_ended_since(mark), "no TurnCompleted");
-        assert_eq!(mf.last_message(), Some("mcp__alpha__alpha_ping"));
         assert_eq!(mf.claude_session_id(), None);
 
         mux.ingest_signal(env_stop(&mux, claude, None, nested), None, None);
         assert_eq!(state_of(&mux, claude), PanelState::Idle, "it counts");
         assert_eq!(mux.manifests[&claude].claude_session_id(), Some("conv-own"));
+        mux.shutdown();
+    }
+
+    /// An unproven Stop that names another conversation than the panel's,
+    /// as a claude the agent started does, writes nothing of the panel's: on
+    /// a Screen-mode panel no report, on a Hook-mode panel a turn end with
+    /// no message. The panel's own Stop then reports its message.
+    #[tokio::test]
+    async fn an_unproven_stop_of_another_conversation_writes_no_message() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let screen = panel_with_known_id(&mut mux, "conv-own");
+        mux.manifests.get_mut(&screen).unwrap().screen_mode = true;
+        let hook = panel_with_known_id(&mut mux, "conv-own");
+        let stop = |mux: &Multiplexer, panel: PanelId, sid: &str| {
+            let transcript = format!("/t/{sid}.jsonl");
+            let payload = serde_json::json!({ "session_id": sid, "transcript_path": transcript });
+            let mut stop = env_stop(mux, panel, None, payload);
+            if let SignalEvent::Turn(s) = &mut stop {
+                s.last_message = Some(format!("{sid} answer"));
+            }
+            stop
+        };
+        let transcript = |mux: &Multiplexer, panel: PanelId| {
+            mux.manifests[&panel]
+                .transcript_path()
+                .map(|p| p.display().to_string())
+        };
+
+        let mark = mux.manifests[&screen].mark();
+        mux.ingest_signal(stop(&mux, screen, "conv-nested"), None, None);
+        assert_eq!(mux.manifests[&screen].last_message_since(mark), None);
+        assert_eq!(transcript(&mux, screen), None);
+        mux.ingest_signal(stop(&mux, screen, "conv-own"), None, None);
+        let own = mux.manifests[&screen].last_message_since(mark);
+        assert_eq!(own, Some("conv-own answer"));
+        assert_eq!(
+            transcript(&mux, screen).as_deref(),
+            Some("/t/conv-own.jsonl")
+        );
+
+        mux.ingest_signal(stop(&mux, hook, "conv-own"), None, None);
+        mux.note_prompt_delivered(hook);
+        let mark = mux.manifests[&hook].mark();
+        mux.ingest_signal(stop(&mux, hook, "conv-nested"), None, None);
+        assert_eq!(state_of(&mux, hook), PanelState::Idle, "it counts");
+        assert_eq!(mux.manifests[&hook].last_message_since(mark), None);
+        assert_eq!(transcript(&mux, hook).as_deref(), Some("/t/conv-own.jsonl"));
         mux.shutdown();
     }
 
