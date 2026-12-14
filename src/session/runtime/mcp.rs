@@ -2080,14 +2080,27 @@ mod tests {
 
     /// `id`'s turn stopped with `queued` prompts claude still held.
     fn stopped(mux: &mut Multiplexer, id: PanelId, queued: u32) {
+        stopped_turn(mux, id, None, queued, None);
+    }
+
+    /// `id`'s turn `prompt_id` stopped with `queued` prompts claude still
+    /// held, its transcript showing `taken` submitted prompts in the turn.
+    fn stopped_turn(
+        mux: &mut Multiplexer,
+        id: PanelId,
+        prompt_id: Option<&str>,
+        queued: u32,
+        taken: Option<u32>,
+    ) {
         let mut signal = crate::signal::TurnSignal::now(
             mux.session.id,
             id,
             crate::signal::TurnKind::Stop,
             None,
-            serde_json::Value::Null,
+            serde_json::json!({ "prompt_id": prompt_id }),
         );
         signal.queued_prompts = Some(queued);
+        signal.prompts_taken = taken;
         mux.handle_signal(signal);
     }
 
@@ -2141,7 +2154,83 @@ mod tests {
         submitted(&mut mux, id, "p1", "and the docs");
         assert_eq!(state_of(&mux, id), PanelState::Working);
 
-        stopped(&mut mux, id, 0);
+        stopped_turn(&mut mux, id, Some("p1"), 0, Some(2));
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A prompt submitted so close to the Stop that the transcript does not
+    /// show it queued yet is still queued: the turn it runs follows.
+    #[tokio::test]
+    async fn a_prompt_queued_just_before_the_stop_keeps_the_panel_working() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "write a story");
+        submitted(&mut mux, id, "p1", "then a poem");
+
+        stopped_turn(&mut mux, id, Some("p1"), 0, Some(1));
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        stopped_turn(&mut mux, id, Some("p2"), 0, Some(0));
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A prompt submitted while a turn claude took from its queue runs is
+    /// queued under that turn, though caucus never saw its id open.
+    #[tokio::test]
+    async fn a_submit_during_a_dequeued_turn_is_queued_under_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "first");
+        submitted(&mut mux, id, "p1", "second");
+        stopped_turn(&mut mux, id, Some("p1"), 1, Some(1));
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+
+        submitted(&mut mux, id, "p2", "third");
+        stopped_turn(&mut mux, id, Some("p2"), 0, Some(0));
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        stopped_turn(&mut mux, id, Some("p3"), 0, Some(0));
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// Submits count only against their own turn's Stop, and only when the
+    /// transcript says what that turn took in: otherwise the transcript's
+    /// queue alone decides.
+    #[tokio::test]
+    async fn submits_count_only_against_their_turns_read_stop() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "first");
+        submitted(&mut mux, id, "p1", "second");
+        stopped_turn(&mut mux, id, Some("p1"), 0, None);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+
+        submitted(&mut mux, id, "p2", "third");
+        submitted(&mut mux, id, "p2", "fourth");
+        stopped_turn(&mut mux, id, Some("p3"), 0, Some(0));
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A submit caucus counted that never reached claude's queue keeps the
+    /// panel working past its turn's Stop, but the next turn's own submit
+    /// is not read as queued: that turn's Stop ends it.
+    #[tokio::test]
+    async fn a_submit_that_never_queued_holds_one_turn_only() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "first");
+        submitted(&mut mux, id, "p1", "rejected by a hook");
+        stopped_turn(&mut mux, id, Some("p1"), 0, Some(1));
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+
+        submitted(&mut mux, id, "p2", "next");
+        stopped_turn(&mut mux, id, Some("p2"), 0, Some(1));
         assert_eq!(state_of(&mux, id), PanelState::Idle);
         mux.shutdown();
     }

@@ -667,7 +667,7 @@ impl Multiplexer {
         self.local_commands_without_turn.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
         self.submit_hooked.remove(&panel_id);
-        self.turn_ids.remove(&panel_id);
+        self.hooked_turns.remove(&panel_id);
         self.sent_prompts.remove(&panel_id);
         self.lost_turn_probe.remove(&panel_id);
 

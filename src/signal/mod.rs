@@ -63,9 +63,17 @@ pub struct TurnSignal {
     pub claude: Option<HookClaude>,
     /// Prompts claude still held queued when the turn stopped, read by the
     /// hook from its transcript: one or more runs as the next turn. `None`
-    /// when unknown, which reads as none.
+    /// when unknown, which reads as none. A prompt queued just before the Stop
+    /// can be missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_prompts: Option<u32>,
+    /// Submitted prompts the transcript shows in the stopping turn: its own
+    /// unless claude ran it from its queue, and each queued one claude took
+    /// in mid-turn. A submit carrying the turn's id that is not among them
+    /// is still queued. `None` when unread, or when claude pulled its queue
+    /// back into the input during the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts_taken: Option<u32>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -92,8 +100,14 @@ impl TurnSignal {
             wants_reply: false,
             claude: None,
             queued_prompts: None,
+            prompts_taken: None,
             raw_hook_payload,
         }
+    }
+
+    /// The turn that stopped, as the hook payload names it.
+    pub fn prompt_id(&self) -> Option<&str> {
+        self.raw_hook_payload.get("prompt_id")?.as_str()
     }
 
     /// Background work this session is still waiting on, as the hook payload

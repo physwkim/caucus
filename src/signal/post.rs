@@ -75,7 +75,14 @@ pub(crate) fn run(
     let mut signal = TurnSignal::now(session_id, panel_id, kind, last_message, raw_hook_payload);
     signal.wants_reply = wants_reply;
     signal.claude = hook_claude();
-    signal.queued_prompts = signal.transcript_path.as_deref().and_then(queued_prompts);
+    if let Some(view) = signal
+        .transcript_path
+        .as_deref()
+        .and_then(|path| read_queue(path, signal.prompt_id()))
+    {
+        signal.queued_prompts = Some(view.queued);
+        signal.prompts_taken = view.taken;
+    }
     if !wants_reply {
         return send_line(sock_path, &signal);
     }
@@ -264,42 +271,86 @@ fn lifecycle_kind(hook: LifecycleHook, raw: &mut serde_json::Value) -> Option<Li
     Some(kind)
 }
 
-/// How many prompts claude holds queued, from the `queue-operation` records of
-/// its transcript at `path`. Claude writes a turn's queue drain only after its
-/// Stop hooks run, so read from a Stop hook this counts the prompts that run
-/// as the next turn. `None` when the transcript cannot be read or holds a
-/// record this does not know.
-pub(crate) fn queued_prompts(path: &Path) -> Option<u32> {
+/// What claude's transcript at `path` shows of its queue as the turn
+/// `prompt_id` stops: how many prompts it holds queued, and how many
+/// submitted prompts are in that turn. Claude writes a turn's queue
+/// drain only after its Stop hooks run, so read from a Stop hook the queued
+/// ones run as the next turn. `None` when the transcript cannot be read or
+/// holds a queue record this does not know.
+pub(crate) fn read_queue(path: &Path, prompt_id: Option<&str>) -> Option<QueueView> {
     use std::io::BufRead;
     let mut transcript = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let mut line = Vec::new();
     let mut queued: u32 = 0;
+    let mut turn_seen = false;
+    let mut popped = false;
+    let mut taken: u32 = 0;
     loop {
         line.clear();
         if transcript.read_until(b'\n', &mut line).ok()? == 0 || line.last() != Some(&b'\n') {
-            return Some(queued);
+            return Some(QueueView {
+                queued,
+                taken: (turn_seen && !popped).then_some(taken),
+            });
         }
-        if !line
-            .windows(QUEUE_RECORD.len())
-            .any(|window| window == QUEUE_RECORD)
-        {
+        let names_turn = !turn_seen
+            && prompt_id.is_some_and(|id| !id.is_empty() && contains(&line, id.as_bytes()));
+        let absorbs = turn_seen && contains(&line, QUEUED_COMMAND);
+        if !names_turn && !absorbs && !contains(&line, QUEUE_RECORD) {
             continue;
         }
         let record: serde_json::Value = serde_json::from_slice(&line).ok()?;
-        if record.get("type").and_then(serde_json::Value::as_str) != Some("queue-operation") {
-            continue;
+        let field = |key: &str| record.get(key).and_then(serde_json::Value::as_str);
+        match field("type") {
+            Some("queue-operation") => {
+                queued = match field("operation")? {
+                    "enqueue" => queued.checked_add(1)?,
+                    "remove" | "dequeue" => queued.checked_sub(1)?,
+                    "popAll" => {
+                        popped |= turn_seen;
+                        0
+                    }
+                    _ => return None,
+                };
+            }
+            Some("user") if names_turn && field("promptId") == prompt_id => {
+                turn_seen = true;
+                // A turn claude ran from its queue had no submit of its own.
+                taken = u32::from(field("promptSource") != Some("queued"));
+            }
+            Some("attachment") if absorbs => {
+                let command = record.get("attachment");
+                let mode = |key| command?.get(key)?.as_str();
+                if mode("type") == Some("queued_command")
+                    && mode("commandMode") != Some("task-notification")
+                {
+                    taken += 1;
+                }
+            }
+            _ => {}
         }
-        queued = match record.get("operation")?.as_str()? {
-            "enqueue" => queued.checked_add(1)?,
-            "remove" | "dequeue" => queued.checked_sub(1)?,
-            "popAll" => 0,
-            _ => return None,
-        };
     }
+}
+
+/// [`read_queue`]'s reading: see [`TurnSignal::queued_prompts`] and
+/// [`TurnSignal::prompts_taken`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct QueueView {
+    pub(crate) queued: u32,
+    pub(crate) taken: Option<u32>,
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 /// The type tag that marks a queue record in a claude transcript.
 const QUEUE_RECORD: &[u8] = b"\"queue-operation\"";
+
+/// The attachment type of a queued prompt claude took into a running turn.
+const QUEUED_COMMAND: &[u8] = b"\"queued_command\"";
 
 /// The claude that ran this hook process: the one `CLAUDE_PID` names.
 fn hook_claude() -> Option<HookClaude> {
@@ -908,7 +959,7 @@ mod tests {
         let held = |ops: &[&str]| {
             let lines: Vec<String> = ops.iter().map(|op| queue(op)).collect();
             let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-            queued_prompts(transcript(&lines).path())
+            read_queue(transcript(&lines).path(), None).map(|view| view.queued)
         };
         assert_eq!(held(&[]), Some(0));
         assert_eq!(held(&["enqueue", "remove"]), Some(0));
@@ -928,8 +979,58 @@ mod tests {
             &queue("enqueue"),
             "{\"type\":\"queue-operation\",\"operation\":\"dequeue\"",
         ]);
-        assert_eq!(queued_prompts(file.path()), Some(1));
-        assert_eq!(queued_prompts(Path::new("/nonexistent/t.jsonl")), None);
+        let view = read_queue(file.path(), None);
+        assert_eq!(view.map(|view| view.queued), Some(1));
+        assert_eq!(read_queue(Path::new("/nonexistent/t.jsonl"), None), None);
+    }
+
+    fn user(prompt_id: &str, source: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"promptId\":\"{prompt_id}\",\"promptSource\":\"{source}\"}}\n"
+        )
+    }
+
+    fn taken(mode: &str) -> String {
+        format!(
+            "{{\"type\":\"attachment\",\"attachment\":{{\"type\":\"queued_command\",\"commandMode\":\"{mode}\"}}}}\n"
+        )
+    }
+
+    /// The submitted prompts in the stopping turn: its own when it was
+    /// submitted, not when claude ran it from its queue, and each it took in
+    /// from its first record on, a notification it took in aside.
+    #[test]
+    fn read_queue_counts_the_prompts_in_the_turn() {
+        let file = transcript(&[
+            &user("p0", "typed"),
+            &taken("prompt"),
+            &user("p1", "queued"),
+            &taken("prompt"),
+            &taken("task-notification"),
+            &user("p1", "queued"),
+            &taken("prompt"),
+        ]);
+        let taken = |id| read_queue(file.path(), Some(id)).unwrap().taken;
+        assert_eq!(taken("p1"), Some(2));
+        assert_eq!(taken("p0"), Some(4));
+    }
+
+    /// A turn whose records the transcript does not hold, or one in which
+    /// claude pulled its queue back into the input, tells nothing of what
+    /// is in it.
+    #[test]
+    fn read_queue_cannot_tell_what_an_unseen_or_popped_turn_holds() {
+        let file = transcript(&[&user("p1", "typed"), &taken("prompt")]);
+        assert_eq!(read_queue(file.path(), Some("p2")).unwrap().taken, None);
+        assert_eq!(read_queue(file.path(), None).unwrap().taken, None);
+
+        let popped = transcript(&[&queue("popAll"), &user("p1", "typed"), &queue("popAll")]);
+        assert_eq!(read_queue(popped.path(), Some("p1")).unwrap().taken, None);
+        let before = transcript(&[&queue("popAll"), &user("p1", "typed")]);
+        assert_eq!(
+            read_queue(before.path(), Some("p1")).unwrap().taken,
+            Some(1)
+        );
     }
 
     /// A submit posts its prompt and turn once, in the kind; past the cap it

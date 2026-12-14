@@ -182,7 +182,7 @@ impl Multiplexer {
         // Its hooks lost the panel's env, so its submits cannot reach caucus:
         // the panel counts its `\r`s again.
         if self.submit_hooked.remove(&panel_id) {
-            self.turn_ids.remove(&panel_id);
+            self.hooked_turns.remove(&panel_id);
             self.sent_prompts.remove(&panel_id);
         }
         let wants_reply = Some(panel_id) == self.main_panel_id;
@@ -196,6 +196,7 @@ impl Multiplexer {
             wants_reply,
             claude: None,
             queued_prompts: None,
+            prompts_taken: None,
             raw_hook_payload: sig.raw_hook_payload,
         };
         self.handle_signal_with_reply(bound, if wants_reply { reply } else { None });

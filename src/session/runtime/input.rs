@@ -159,6 +159,12 @@ pub(super) struct SentPrompt {
     pub(super) kind: Submission,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HookedTurn {
+    prompt_id: String,
+    submits: u32,
+}
+
 /// `text` as claude's submit hook carries it: line ends as `\n`, an ESC as
 /// the paste writes it, the ends trimmed.
 pub(super) fn submitted_form(text: &str) -> String {
@@ -468,8 +474,9 @@ impl Multiplexer {
         // making this *not* the panel's return to idle: a submit-hooked
         // panel's claude says so itself; any other panel's boundary consumes
         // the prompt it ends and reads what caucus delivered while it ran.
-        let queued_prompt_pending = if self.submit_hooked.contains(&signal.panel_id) {
-            signal.queued_prompts.is_some_and(|queued| queued > 0)
+        let hooked = self.submit_hooked.contains(&signal.panel_id);
+        let queued_prompt_pending = if hooked {
+            self.hooked_turn_continues(&signal)
         } else {
             self.consume_outstanding_prompt(signal.panel_id)
         };
@@ -537,7 +544,7 @@ impl Multiplexer {
             self.main_last_boundary_hook_continued = delivered_by_hook;
         }
         if !delivered_by_hook {
-            self.turn_ids.remove(&signal.panel_id);
+            self.hooked_turns.remove(&signal.panel_id);
         }
 
         // A turn signal means the agent is idle, waiting for the next prompt —
@@ -698,17 +705,23 @@ impl Multiplexer {
             self.settle_submitted_enter(panel_id, prompt);
         }
         let sent = self.take_sent_prompts(panel_id, prompt);
-        let interrupted = working
-            && prompt_id
-                .as_ref()
-                .zip(self.turn_ids.get(&panel_id))
-                .is_some_and(|(new, running)| new != running);
+        let prior = self.hooked_turns.remove(&panel_id);
+        let mut interrupted = false;
+        if let Some(prompt_id) = prompt_id {
+            let submits = match prior {
+                Some(prior) if prior.prompt_id == prompt_id => prior.submits + 1,
+                Some(_) => {
+                    interrupted = working;
+                    1
+                }
+                None => 1,
+            };
+            self.hooked_turns
+                .insert(panel_id, HookedTurn { prompt_id, submits });
+        }
         if interrupted && let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) {
             panel.end_turn();
             panel.begin_turn();
-        }
-        if let Some(prompt_id) = prompt_id {
-            self.turn_ids.insert(panel_id, prompt_id);
         }
         match sent {
             Some(kind) if !working => self.open_turn(panel_id, kind),
@@ -716,6 +729,23 @@ impl Multiplexer {
             None if !(first && working) => self.open_turn(panel_id, Submission::Work),
             _ => {}
         }
+    }
+
+    /// Whether another turn follows the submit-hooked panel's Stop `signal`:
+    /// claude still holds a queued prompt, or more submits carried the
+    /// stopping turn's id than its transcript shows in that turn. A submit
+    /// reaches caucus before claude writes it down as queued, so this sees
+    /// one queued just before the Stop.
+    fn hooked_turn_continues(&self, signal: &TurnSignal) -> bool {
+        let submitted = self
+            .hooked_turns
+            .get(&signal.panel_id)
+            .filter(|turn| Some(turn.prompt_id.as_str()) == signal.prompt_id())
+            .map_or(0, |turn| turn.submits);
+        let still_queued = signal
+            .prompts_taken
+            .map_or(0, |taken| submitted.saturating_sub(taken));
+        signal.queued_prompts.is_some_and(|queued| queued > 0) || still_queued > 0
     }
 
     /// Take the prompts caucus sent `panel` that the submitted `prompt`
@@ -906,7 +936,7 @@ impl Multiplexer {
     fn reconcile_lost_turn(&mut self, panel_id: PanelId, loss: LostTurn) {
         self.lost_turn_probe.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
-        self.turn_ids.remove(&panel_id);
+        self.hooked_turns.remove(&panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };

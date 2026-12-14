@@ -220,8 +220,9 @@ pub struct Multiplexer {
     /// count nothing. Every other panel (codex, a claude whose hooks predate
     /// the submit hook or lost the panel's env) counts its `\r`s.
     submit_hooked: HashSet<PanelId>,
-    /// The `prompt_id` of a submit-hooked panel's running turn, while known.
-    turn_ids: HashMap<PanelId, String>,
+    /// The `prompt_id` a submit-hooked panel's submits last carried, and how
+    /// many carried it: the running turn's own and those queued behind it.
+    hooked_turns: HashMap<PanelId, input::HookedTurn>,
     /// Prompts caucus pasted into a submit-hooked panel, opening their turns,
     /// whose submit hook has not arrived: the submit carrying one is that
     /// send's, not a prompt caucus has not seen.
@@ -478,7 +479,7 @@ impl Multiplexer {
                 local_commands_without_turn: HashSet::new(),
                 outstanding_prompts: HashMap::new(),
                 submit_hooked: HashSet::new(),
-                turn_ids: HashMap::new(),
+                hooked_turns: HashMap::new(),
                 sent_prompts: HashMap::new(),
                 lost_turn_probe: HashMap::new(),
                 main_stranded_last_nudge: None,
