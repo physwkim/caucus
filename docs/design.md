@@ -2038,7 +2038,9 @@ kill된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에 맡�
 닫는다(`close_orphaned_tasks`) — 재바인딩과 session record 쓰기 사이에 caucus가 죽으면 Task 파일은 새
 id를, record는 옛 id를 가리켜 아무도 그 Task를 되찾지 못하기 때문이다. 다만 `Exited` 패널은 그 id로 다시 돌지
 않으므로(재시작은 Task가 옮겨 가는 새 패널이다) envelope을 보내지 않고 새 Task도 받지 않는다 —
-화면에 없는 패널과 같다(`takes_envelopes`). 새 Task는 `invalid_request`("has exited")로 거부된다.
+화면에 없는 패널과 같다(`takes_envelopes`). 새 Task도, 열린 Task에 이어지는 메시지도
+`invalid_request`("has exited", 화면에 없으면 "is not on screen")로 거부된다(`takes_work`) — 아무것도 닿지
+않고, blocking 호출은 재시작이나 kill까지 기다리게 되므로.
 
 ### 13.4 바인딩: 제어 소켓 위의 A2A
 

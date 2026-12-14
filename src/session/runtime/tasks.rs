@@ -708,7 +708,10 @@ impl Multiplexer {
                         self.tasks.create(tenant, by, request.message, now)?
                     }
                     Some(task) => {
-                        self.check_tenant(&task, request.tenant.as_deref())?;
+                        let info = self.check_tenant(&task, request.tenant.as_deref())?;
+                        if !info.state.is_terminal() {
+                            self.takes_work(info.tenant)?;
+                        }
                         self.tasks.message(&task, by, request.message, now)?
                     }
                 };
@@ -865,8 +868,16 @@ impl Multiplexer {
                 "`tenant` is required: the id of the panel to address",
             )
         })?;
+        self.takes_work(panel)?;
+        Ok(panel)
+    }
+
+    /// Refuse new work, a task or a message on one, for a panel that takes no
+    /// envelopes: nothing would reach it, and a blocking call would wait on
+    /// it until a restart or a kill.
+    fn takes_work(&self, panel: PanelId) -> Result<(), Refusal> {
         if self.takes_envelopes(panel) {
-            Ok(panel)
+            Ok(())
         } else if self.panels.iter().any(|p| p.id == panel) {
             Err(Refusal::new(
                 ErrorCode::InvalidRequest,
@@ -875,7 +886,7 @@ impl Multiplexer {
         } else {
             Err(Refusal::new(
                 ErrorCode::InvalidRequest,
-                format!("tenant {panel} is not a panel of this session"),
+                format!("tenant {panel} is not on screen in this session"),
             ))
         }
     }
@@ -2014,6 +2025,33 @@ mod tests {
                 "{}",
                 refused.message
             );
+            let follow_up = A2aCall::SendMessage {
+                request: Box::new(crate::a2a::model::SendMessageRequest {
+                    tenant: None,
+                    message: crate::a2a::model::Message {
+                        message_id: "m-2".into(),
+                        context_id: None,
+                        task_id: Some(task.to_string()),
+                        role: crate::a2a::model::Role::User,
+                        parts: vec![crate::a2a::model::Part::text("and this")],
+                        metadata: None,
+                        extensions: Vec::new(),
+                        reference_task_ids: Vec::new(),
+                    },
+                    configuration: Some(crate::a2a::model::SendMessageConfiguration {
+                        return_immediately: true,
+                        ..Default::default()
+                    }),
+                    metadata: None,
+                }),
+                stream: false,
+            };
+            match mux.a2a_now(None, follow_up) {
+                ControlResponse::Fault { message, .. } => {
+                    assert!(message.contains("has exited"), "{message}")
+                }
+                other => panic!("a message to an exited assignee: {other:?}"),
+            }
 
             let restarted = agent(&mut mux, "worker");
             mux.rebind_tasks(Some(worker), restarted, true);
