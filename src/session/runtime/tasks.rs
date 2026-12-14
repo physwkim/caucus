@@ -459,13 +459,13 @@ impl Multiplexer {
             states: Some(ENVELOPE_STATES.iter().map(|s| s.to_string()).collect()),
             role: None,
         };
-        // The turn an envelope opens comes back as a task while the panel
-        // holds one not settled; otherwise (a report or cancel reaching a
-        // panel whose work came by keys) it is ordinary work, and watched.
-        let kind = if self.tasks.has_running_assigned_to(panel) {
-            Submission::TaskEnvelope
-        } else {
-            Submission::Work
+        // An instruction or notice is about a task the panel was handed, and
+        // what it does with it comes back as that task. A report reaches a
+        // delegator whose own work goes on: ordinary work, and watched,
+        // unless a task it holds carries that work's result.
+        let kind = match sent {
+            Sent::Report { .. } if !self.tasks.has_running_assigned_to(panel) => Submission::Work,
+            _ => Submission::TaskEnvelope,
         };
         self.begin_send_if(panel, &text, true, condition, tx, kind);
         self.outbox
@@ -2026,6 +2026,26 @@ mod tests {
                 "reported"
             );
             assert!(mux.worker_watched(lead), "the lead's own work goes on");
+
+            // A cancel reaching an assignee left with no task is about that
+            // task: no watch, so main does not hear the assignee's answer.
+            let other = delegate_as(&mut mux, Principal::User, helper, "more");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let cancel =
+                crate::mcp::protocol::A2aCall::CancelTask(crate::a2a::model::CancelTaskRequest {
+                    id: other.to_string(),
+                    tenant: None,
+                    metadata: None,
+                });
+            mux.a2a_now(None, cancel);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(
+                screen(&mut mux, helper).contains(&format!("[task {other} from user] canceled")),
+                "told to stop"
+            );
+            assert!(!mux.worker_watched(helper), "a cancel is about its task");
             mux.shutdown();
         }
 
