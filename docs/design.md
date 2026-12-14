@@ -2205,7 +2205,8 @@ Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 �
 status의 보고를 한 번 받는다. 빚은 저장된 Task에서 나온다: status는 설정될 때마다 번호(`status_seq`)를
 하나씩 올리고, Task 파일의 `reported`가 지금 번호와 다르면 보고할 빚이 있다(`TaskStore::owed_reports`).
 보고가 전해지면 `mark_reported(task, seq)`가 보낸 status의 번호를 적는다. 그 사이 status가 바뀌었으면 새
-status가 다시 빚이 된다. 시각(`status_at`)은 ms 단위라 한 ms 안의 두 status를 가르지 못하므로 쓰지 않는다. 별도의 watch나 메모리
+status가 다시 빚이 된다. 맡긴 쪽이 스스로 취소한 CANCELED는 빚이 아니다 — `cancel`이 그 번호를 바로
+적는다. 사용자가 취소했으면 맡긴 패널에 보고한다. 시각(`status_at`)은 ms 단위라 한 ms 안의 두 status를 가르지 못하므로 쓰지 않는다. 별도의 watch나 메모리
 큐가 없으므로 재시작해도 보고는 잃지도, 두 번 가지도 않는다. 보고는 envelope `[task <id> report from
 <맡은 패널 role>] <상태>[: <상태 메시지>]`에 Artifact마다 1 KiB teaser(전체는 `task_get`)를 붙인 것이고 패널
 화면이 아니다. 경로는 셋이다: envelope send(위 규칙, main에는 `main_deliverable`일 때), main의

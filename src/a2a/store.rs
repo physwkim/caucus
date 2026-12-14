@@ -854,7 +854,13 @@ impl TaskStore {
         };
         check_delegator(&open.common, by, "cancel it")?;
         let before: TaskState = open.state.into();
-        let entry = Entry::Closed(open.clone().close(TerminalState::Canceled, None, now));
+        let mut closed = open.clone().close(TerminalState::Canceled, None, now);
+        // A delegator that cancels knows it; only a cancel by someone else
+        // (the user) is a report it is owed.
+        if by == closed.common.delegator {
+            closed.common.reported = closed.common.status_seq;
+        }
+        let entry = Entry::Closed(closed);
         let delta = Delta {
             task_id: entry.common().id,
             tenant: entry.common().tenant,
@@ -1752,6 +1758,23 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    /// A cancel is owed to the delegator as a report only when someone else
+    /// made it: the delegator's own cancel is not reported back to it.
+    #[test]
+    fn a_delegator_is_not_told_of_its_own_cancel() {
+        let mut f = fixture();
+        let own = f.create();
+        f.store
+            .cancel(&own, Principal::Panel(f.main), Utc::now())
+            .unwrap();
+        assert!(f.store.owed_reports().is_empty(), "its own cancel");
+        let users = f.create();
+        f.store.cancel(&users, Principal::User, Utc::now()).unwrap();
+        let owed = f.store.owed_reports();
+        assert_eq!(owed.len(), 1, "the user's cancel");
+        assert_eq!(owed[0].id.to_string(), users);
     }
 
     /// A panel cannot be its own task's assignee, and the refusal writes
