@@ -3,6 +3,7 @@
 //! what the store changed (Invariant I-11).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use chrono::Utc;
 use serde::Serialize;
@@ -90,14 +91,26 @@ enum Sent {
     Notice(String),
 }
 
-/// `[task <id> from <sender>] <body>`, with any `[task ` in the body escaped
-/// so only caucus can start an envelope.
+/// `[task <id> from <sender>] <body>`: a task, a message on it or caucus's
+/// word on it, for the panel the task is handed to.
 fn envelope(task: TaskId, sender: &str, body: &str) -> String {
-    format!(
-        "[task {task} from {}] {}",
-        visible(sender),
-        visible(&body.replace("[task ", "\\[task "))
+    framed(format_args!("[task {task} from {}]", visible(sender)), body)
+}
+
+/// `[task <id> report from <assignee>] <body>`: a report, for the panel that
+/// handed the task out. Its header is not a task's, so a panel that both
+/// takes and hands out tasks never reads a report as work handed to it.
+fn report_envelope(task: TaskId, assignee: &str, body: &str) -> String {
+    framed(
+        format_args!("[task {task} report from {}]", visible(assignee)),
+        body,
     )
+}
+
+/// `head` and `body`, with any `[task ` in the body escaped so only caucus
+/// can start an envelope of either kind.
+fn framed(head: fmt::Arguments<'_>, body: &str) -> String {
+    format!("{head} {}", visible(&body.replace("[task ", "\\[task ")))
 }
 
 /// `task` as its delegator reads it: the state, the assignee's status
@@ -321,7 +334,7 @@ impl Multiplexer {
                 {
                     continue;
                 }
-                let text = self.report_envelope(&info);
+                let text = self.settle_report(&info);
                 self.send_envelope(
                     delegator,
                     text,
@@ -393,9 +406,9 @@ impl Multiplexer {
     }
 
     /// The settle report on `info` its delegator reads, from the assignee.
-    fn report_envelope(&self, info: &TaskInfo) -> String {
+    fn settle_report(&self, info: &TaskInfo) -> String {
         let from = self.sender_label(Principal::Panel(info.tenant));
-        envelope(info.id, &from, &task_report(&info.task))
+        report_envelope(info.id, &from, &task_report(&info.task))
     }
 
     /// Take every settle report main is owed and has not been sent, marking
@@ -424,7 +437,7 @@ impl Multiplexer {
                 if let Err(err) = self.tasks.mark_reported(info.id, info.status_seq) {
                     warn!(task = %info.id, %err, "task report not recorded; it may be sent again");
                 }
-                self.report_envelope(info)
+                self.settle_report(info)
             })
             .collect()
     }
@@ -1649,7 +1662,7 @@ mod tests {
             mux.poll_task_delivery();
             let lead_screen = screen(&mut mux, lead);
             assert!(
-                lead_screen.contains(&format!("[task {task} from worker] completed: done")),
+                lead_screen.contains(&format!("[task {task} report from worker] completed: done")),
                 "{lead_screen}"
             );
             assert!(
@@ -1706,7 +1719,7 @@ mod tests {
             let pulled = panel_text(mux.collect_workers());
             assert!(
                 pulled.contains(&format!(
-                    "[task {task} from worker] input required: which branch?"
+                    "[task {task} report from worker] input required: which branch?"
                 )),
                 "{pulled}"
             );
@@ -1759,7 +1772,7 @@ mod tests {
             mux.poll_task_delivery();
             assert!(
                 screen(&mut mux, main)
-                    .contains(&format!("[task {next} from worker] failed: no disk"))
+                    .contains(&format!("[task {next} report from worker] failed: no disk"))
             );
             assert!(mux.take_main_reports().is_empty(), "taken by the push");
 

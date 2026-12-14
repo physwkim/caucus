@@ -655,7 +655,8 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
                           <you>] <text>` when the panel is at its prompt, and \
                           the panel reports through `caucus task update`. When \
                           it completes, fails, is rejected or asks for input, \
-                          caucus brings you its report the way it brings \
+                          caucus brings you its report as `[task <id> report \
+                          from <panel>] <state>: <text>`, the way it brings \
                           worker results: a push when you are idle, your Stop \
                           hook, or collect_workers. The panel's last message is \
                           not the result; the report is. Use send_keys for \

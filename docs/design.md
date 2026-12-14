@@ -2130,7 +2130,9 @@ Task가 바뀌면 그 순간 `subscribe_events` 피드에 한 줄이 나간다. 
 쪽은 escape하지 않는다. 보낸 쪽 이름과 본문의 제어 문자(C0 중 `\n`·`\t` 말고 전부, DEL, C1)와 보이지
 않거나 방향을 바꾸는 서식 문자(U+200B–200F, U+202A–202E, U+2066–2069, U+FEFF)는 `\u{1b}`처럼 보이는
 escape로 쓴다(`runtime::visible::visible`). 받는 쪽은 보낸 것을 보고, 그중 어느 것도 동작하지 않는다.
-정착 보고도 envelope이라 같은 규칙을 탄다. caucus가 main에 넣는 다른 글 — 워커 배달(push·pull·hook
+정착 보고도 envelope이라 같은 규칙을 타지만 머리가 다르다: `[task <id> report from <맡은 패널 role>]`.
+Task를 받기도 하고 맡기기도 하는 패널(main, 위임하는 빔라인 패널)이 보고를 자기에게 온 일로 읽지 않게,
+두 머리는 모양으로 갈린다. caucus가 main에 넣는 다른 글 — 워커 배달(push·pull·hook
 reply 공용), question notice, blocked-prompt notice, stranded nudge, resume notice — 도 조립하는 자리에서
 같은 함수를 지난다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
 거부되고 다음 tick에 다시 시도한다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
@@ -2176,8 +2178,8 @@ status의 보고를 한 번 받는다. 빚은 저장된 Task에서 나온다: st
 하나씩 올리고, Task 파일의 `reported`가 지금 번호와 다르면 보고할 빚이 있다(`TaskStore::owed_reports`).
 보고가 전해지면 `mark_reported(task, seq)`가 보낸 status의 번호를 적는다. 그 사이 status가 바뀌었으면 새
 status가 다시 빚이 된다. 시각(`status_at`)은 ms 단위라 한 ms 안의 두 status를 가르지 못하므로 쓰지 않는다. 별도의 watch나 메모리
-큐가 없으므로 재시작해도 보고는 잃지도, 두 번 가지도 않는다. 보고는 envelope `[task <id> from <맡은
-패널 role>] <상태>[: <상태 메시지>]`에 Artifact마다 1 KiB teaser(전체는 `task_get`)를 붙인 것이고 패널
+큐가 없으므로 재시작해도 보고는 잃지도, 두 번 가지도 않는다. 보고는 envelope `[task <id> report from
+<맡은 패널 role>] <상태>[: <상태 메시지>]`에 Artifact마다 1 KiB teaser(전체는 `task_get`)를 붙인 것이고 패널
 화면이 아니다. 경로는 셋이다: envelope send(위 규칙, main에는 `main_deliverable`일 때), main의
 `collect_workers` pull, main의 hook-reply(§7.6). 뒤의 둘은 main에게 빚진 보고를 전부 가져가며, 지금
 타이핑 중인 하나는 건너뛴다. 맡긴 패널 자신의 blocking `SendMessage`가 그 status로 답을 받았으면 그것이

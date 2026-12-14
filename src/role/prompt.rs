@@ -144,7 +144,9 @@ pub fn subagent_task_contract(reports: &ReportsVia) -> String {
          - Report before your turn ends. A task left `submitted` or `working` when \
          your turn ends gets one reminder.\n\
          - `[task <id> from …] canceled` means stop work on that task and do not \
-         report on it."
+         report on it.\n\
+         - `[task <id> report from <panel>]` is the report on a task you handed \
+         out, not a task for you: read it, and report nothing on it."
     )
 }
 
