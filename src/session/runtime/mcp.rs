@@ -793,7 +793,7 @@ impl Multiplexer {
     }
 
     /// Whether `panel` holds a paste, by its marker in `sends`, whose Enter
-    /// is owed or was given up: a submit hook says another key submitted it.
+    /// is owed: a submit hook says another key submitted it.
     pub(super) fn settle_enter_submitted(&mut self, panel: PanelId, sends: &[SendId]) {
         if self.lanes.contains_key(&panel) {
             self.feed(

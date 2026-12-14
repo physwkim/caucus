@@ -27,11 +27,16 @@
 //! Enter was given up. A send whose turn comes while the line holds such
 //! text is refused; an Enter (a bare-Enter send, `send_key("enter")`, the
 //! user's) submits that text, Ctrl-C clears it, and any editing key makes it
-//! the user's own, whose Enter still submits the send its marker names. The
-//! user's own unsubmitted text is the exception: a send waits while the user
-//! is typing into the panel ([`View::composing`]) and is then pasted onto it,
-//! and what the user types between a paste and its Enter is submitted with
-//! it.
+//! the user's own. The user's own unsubmitted text is the exception: a send
+//! waits while the user is typing into the panel ([`View::composing`]) and
+//! is then pasted onto it, and what the user types between a paste and its
+//! Enter is submitted with it.
+//!
+//! **Markers.** A `\r` names as submitted ([`Note::Submit`]) only a marker
+//! the line holds as it was written: its own send's, or that of the paste
+//! whose Enter it is when nothing was typed into the line since. Text left
+//! in the input, edited or not, is submitted under its marker only by the
+//! submit hook that names it ([`Event::Submitted`]).
 //!
 //! **One answer.** Every input with an id MUST be answered exactly once:
 //! [`Answer::Submitted`], `Written`, `Unsubmitted`, `Refused`, `TimedOut`,
@@ -387,19 +392,10 @@ pub(crate) enum Command {
 enum Line {
     #[default]
     Empty,
-    /// Something the user typed, pasted or recalled; `edited` when it was
-    /// text caucus left there.
-    User { edited: Option<Edited> },
-    /// Text caucus wrote and did not submit.
+    /// Something the user typed, pasted or recalled, onto whatever was there.
+    User,
+    /// Text caucus wrote and did not submit, as it was written.
     Left(Left),
-}
-
-/// Caucus text the user edited: its submit still takes its send and opens
-/// its kind of turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Edited {
-    send: Option<SendId>,
-    kind: Submission,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,7 +404,6 @@ struct Left {
     prompt: bool,
     /// It is a local command a hook will close.
     local: bool,
-    send: Option<SendId>,
     kind: Submission,
 }
 
@@ -422,7 +417,11 @@ struct Owed {
     prompt: bool,
     /// Its line is a local command a hook will close.
     local: bool,
+    /// The paste's marker: a submit hook naming it took the paste.
     send: Option<SendId>,
+    /// Nothing was typed into the line since the paste: its `\r` submits the
+    /// marked text as written.
+    intact: bool,
     kind: Submission,
     /// The paste was written to a chooser, as its answer.
     on_chooser: bool,
@@ -802,7 +801,6 @@ impl Lane {
             Line::Left(Left {
                 prompt: prompt || *line != Line::Empty,
                 local,
-                send: None,
                 kind,
             })
         };
@@ -814,6 +812,7 @@ impl Lane {
                 prompt,
                 local,
                 send: marker,
+                intact: true,
                 kind,
                 on_chooser,
             });
@@ -831,9 +830,8 @@ impl Lane {
         } else if enter {
             // Typed, its `\r` with it: no paste mode to swallow it.
             let counts = !on_chooser && (prompt || self.line != Line::Empty);
-            let mut sends: Vec<SendId> = marker.into_iter().collect();
+            let sends: Vec<SendId> = marker.into_iter().collect();
             if !on_chooser {
-                sends.extend(self.line_send());
                 self.line = Line::Empty;
             }
             let mut bytes = line.into_bytes();
@@ -860,9 +858,8 @@ impl Lane {
 
     fn write_enter(&mut self, owed: Owed, out: &mut Out) {
         let counts = !owed.on_chooser && (owed.prompt || self.line != Line::Empty);
-        let mut sends: Vec<SendId> = owed.send.into_iter().collect();
+        let sends: Vec<SendId> = owed.send.filter(|_| owed.intact).into_iter().collect();
         if !owed.on_chooser {
-            sends.extend(self.line_send());
             self.line = Line::Empty;
         }
         let submit = self.submit(owed.local && !owed.on_chooser, counts, None, sends);
@@ -888,7 +885,6 @@ impl Lane {
             self.line = Line::Left(Left {
                 prompt: owed.prompt || self.line != Line::Empty,
                 local: owed.local,
-                send: owed.send,
                 kind: owed.kind,
             });
         }
@@ -912,15 +908,14 @@ impl Lane {
         if let Some(owed) = self.owed.take_if(|owed| !owed.on_chooser) {
             done.push((owed.id, Answer::Submitted));
             (counts, opened, local) = (owed.prompt, true, owed.local);
-            sends.extend(owed.send);
+            sends.extend(owed.send.filter(|_| owed.intact));
         }
-        sends.extend(self.line_send());
         let mut opens = None;
         match std::mem::take(&mut self.line) {
             Line::Empty => {}
-            Line::User { edited } => {
+            Line::User => {
                 counts = true;
-                opens = (!opened).then_some(edited.map_or(kind, |e| e.kind));
+                opens = (!opened).then_some(kind);
             }
             Line::Left(left) => {
                 counts |= left.prompt;
@@ -934,15 +929,6 @@ impl Lane {
             return Vec::new();
         }
         vec![note]
-    }
-
-    /// The marker of the caucus text the line holds, which its submit takes.
-    fn line_send(&self) -> Option<SendId> {
-        match &self.line {
-            Line::Empty => None,
-            Line::User { edited } => edited.and_then(|e| e.send),
-            Line::Left(left) => left.send,
-        }
     }
 
     /// The note of a `\r` that submits the line, which runs the local
@@ -1004,24 +990,17 @@ impl Lane {
     }
 
     /// An edit makes the input line the user's: what caucus wrote there is
-    /// no longer known to be a command, and its submit still takes its send.
+    /// no longer known to be a command, or to be as written.
     fn user_edits(&mut self, view: &View) {
         if view.chooser {
             return;
         }
-        let edited = match &self.line {
-            Line::Empty => None,
-            Line::User { edited } => *edited,
-            Line::Left(left) => Some(Edited {
-                send: left.send,
-                kind: left.kind,
-            }),
-        };
-        self.line = Line::User { edited };
+        self.line = Line::User;
         if let Some(owed) = &mut self.owed
             && !owed.on_chooser
         {
             owed.local = false;
+            owed.intact = false;
         }
     }
 
@@ -1041,17 +1020,14 @@ impl Lane {
         self.line = Line::Empty;
     }
 
-    /// A submit hook named `sends`: the paste whose Enter is owed, or text
-    /// left behind, was submitted by another key if its marker is there.
+    /// A submit hook named `sends`: the paste whose Enter is owed was
+    /// submitted by another key if its marker is there.
     fn submitted(&mut self, sends: &[SendId], out: &mut Out) {
         if let Some(owed) = self
             .owed
             .take_if(|owed| owed.send.is_some_and(|s| sends.contains(&s)))
         {
             out.answer(owed.id, Answer::Submitted);
-            self.line = Line::Empty;
-        }
-        if self.line_send().is_some_and(|s| sends.contains(&s)) {
             self.line = Line::Empty;
         }
     }
@@ -1186,6 +1162,28 @@ mod tests {
             let (lane, writes, mut answers) = step(lane, event, now, view);
             answers.extend(writes.iter().flat_map(|w| w.done.clone()));
             (lane, writes, answers)
+        }
+
+        /// The marked sends the writes name as submitted.
+        fn took(writes: &[Write]) -> Vec<SendId> {
+            writes
+                .iter()
+                .flat_map(|w| &w.notes)
+                .flat_map(|note| match note {
+                    Note::Submit { sends, .. } => sends.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
+
+        fn marker_of(writes: &[Write]) -> Option<SendId> {
+            writes
+                .iter()
+                .flat_map(|w| &w.notes)
+                .find_map(|note| match note {
+                    Note::Line { send, .. } => *send,
+                    _ => None,
+                })
         }
 
         fn counts(write: &Write) -> bool {
@@ -1466,50 +1464,78 @@ mod tests {
             assert_eq!(lane.command(), Command::None);
         }
 
-        /// Text left with its marker keeps it once the user edits it: the
-        /// Enter that submits it still takes the marked send.
+        /// Finding 4: a leftover the user replaced by recalling history or
+        /// cleared with Ctrl-U is submitted under no marker: its Enter
+        /// names none, and only a submit hook would.
         #[test]
-        fn an_edited_leftover_keeps_its_marker() {
+        fn a_replaced_leftover_is_submitted_under_no_marker() {
+            for edit in [&b"\x1b[A"[..], b"\x1b[B", b"\x15", b"\x7f"] {
+                let (t0, mut v) = (Instant::now(), view());
+                let (lane, writes, _) = go(
+                    Lane::default(),
+                    Event::Send(send(1, "fix the bug", true)),
+                    t0,
+                    &v,
+                );
+                assert!(marker_of(&writes).is_some());
+                v.chooser = true;
+                let late = t0 + submit_delay_for(0) + ENTER_HOLD_LIMIT;
+                let (lane, _, _) = go(lane, Event::Tick, late, &v);
+                v.chooser = false;
+                assert!(lane.holds_leftover());
+                let (lane, _, _) = go(
+                    lane,
+                    Event::User {
+                        bytes: edit.to_vec(),
+                    },
+                    late,
+                    &v,
+                );
+                assert!(!lane.holds_leftover());
+                let enter = Event::User {
+                    bytes: b"\r".to_vec(),
+                };
+                let (_, writes, _) = go(lane, enter, late, &v);
+                assert!(counts(&writes[0]), "the user's line is a prompt");
+                assert_eq!(took(&writes), [], "{edit:?}");
+            }
+        }
+
+        /// Finding 5: a send pasted onto an edited leftover names only its
+        /// own marker when its Enter submits them, and only while nothing was
+        /// typed after its paste; the leftover's marker is the submit
+        /// hook's to name.
+        #[test]
+        fn a_send_onto_an_edited_leftover_names_only_its_own_marker() {
             let (t0, mut v) = (Instant::now(), view());
-            let (lane, writes, _) = go(
+            let (lane, _, _) = go(
                 Lane::default(),
                 Event::Send(send(1, "fix the bug", true)),
                 t0,
                 &v,
             );
-            let marker = writes[0].notes.iter().find_map(|note| match note {
-                Note::Line { send, .. } => *send,
-                _ => None,
-            });
-            assert!(marker.is_some());
             v.chooser = true;
             let late = t0 + submit_delay_for(0) + ENTER_HOLD_LIMIT;
             let (lane, _, _) = go(lane, Event::Tick, late, &v);
             v.chooser = false;
             let (lane, _, _) = go(lane, Event::User { bytes: vec![0x7f] }, late, &v);
-            assert!(!lane.holds_leftover());
-            let took = |writes: &[Write]| -> Vec<SendId> {
-                writes
-                    .iter()
-                    .flat_map(|w| &w.notes)
-                    .flat_map(|note| match note {
-                        Note::Submit { sends, .. } => sends.clone(),
-                        _ => Vec::new(),
-                    })
-                    .collect()
-            };
-            let enter = Event::User {
-                bytes: b"\r".to_vec(),
-            };
-            let (_, writes, _) = go(lane.clone(), enter, late, &v);
-            assert_eq!(took(&writes), Vec::from_iter(marker), "{writes:?}");
-
-            // A send pasted onto it takes it with its own Enter.
             v.fresh = SendId::new();
             let (lane, _, _) = go(lane, Event::Send(send(2, "and test", true)), late, &v);
             let due = late + submit_delay_for(0) + Duration::from_secs(1);
-            let (_, writes, _) = go(lane, Event::Tick, due, &v);
-            assert_eq!(took(&writes), vec![v.fresh, marker.expect("marked")]);
+            let (_, writes, _) = go(lane.clone(), Event::Tick, due, &v);
+            assert_eq!(took(&writes), [v.fresh]);
+
+            let (lane, _, _) = go(
+                lane,
+                Event::User {
+                    bytes: b"x".to_vec(),
+                },
+                late,
+                &v,
+            );
+            let (lane, writes, _) = go(lane, Event::Tick, due, &v);
+            assert_eq!(took(&writes), [], "typed into after its paste");
+            assert!(lane.is_empty());
         }
 
         /// Finding 6: a send waits while the user is typing into its panel,

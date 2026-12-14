@@ -25,6 +25,8 @@ struct MEnter {
     prompt: bool,
     local: bool,
     marker: Option<SendId>,
+    /// Nothing typed into the line since the paste.
+    intact: bool,
     kind: Submission,
     chooser: bool,
 }
@@ -33,12 +35,12 @@ struct MEnter {
 enum MLine {
     #[default]
     Empty,
-    /// The user's, onto caucus text with this marker and kind when edited.
-    User(Option<(Option<SendId>, Submission)>),
+    /// The user's, onto whatever was there.
+    User,
+    /// Caucus text, as written.
     Ours {
         prompt: bool,
         local: bool,
-        marker: Option<SendId>,
         kind: Submission,
     },
 }
@@ -311,9 +313,6 @@ impl Model {
                     self.enter = None;
                     self.line = MLine::Empty;
                 }
-                if self.line_marker().is_some_and(|m| sends.contains(&m)) {
-                    self.line = MLine::Empty;
-                }
             }
             Event::CommandHook => self.command = Command::None,
             Event::CommandQuiet => {
@@ -341,9 +340,8 @@ impl Model {
             Action::Enter => {
                 let enter = self.enter.take().expect("an Enter is owed");
                 let counts = !enter.chooser && (enter.prompt || self.line != MLine::Empty);
-                let mut took: Vec<SendId> = enter.marker.into_iter().collect();
+                let took: Vec<SendId> = enter.marker.filter(|_| enter.intact).into_iter().collect();
                 if !enter.chooser {
-                    took.extend(self.line_marker());
                     self.line = MLine::Empty;
                 }
                 if enter.local && !enter.chooser {
@@ -366,7 +364,6 @@ impl Model {
                     self.line = MLine::Ours {
                         prompt: enter.prompt || self.line != MLine::Empty,
                         local: enter.local,
-                        marker: enter.marker,
                         kind: enter.kind,
                     };
                 }
@@ -453,6 +450,7 @@ impl Model {
                 prompt,
                 local,
                 marker,
+                intact: true,
                 kind: send.kind,
                 chooser: view.chooser,
             });
@@ -460,7 +458,6 @@ impl Model {
             write.counts = !view.chooser && (prompt || self.line != MLine::Empty);
             write.took.extend(marker);
             if !view.chooser {
-                write.took.extend(self.line_marker());
                 self.line = MLine::Empty;
             }
             if local {
@@ -472,7 +469,6 @@ impl Model {
                 self.line = MLine::Ours {
                     prompt: prompt || self.line != MLine::Empty,
                     local,
-                    marker: None,
                     kind: send.kind,
                 };
             }
@@ -496,17 +492,16 @@ impl Model {
         if self.enter.as_ref().is_some_and(|e| !e.chooser) {
             let enter = self.enter.take().expect("checked");
             (counts, local, opened) = (enter.prompt, enter.local, true);
-            took.extend(enter.marker);
+            took.extend(enter.marker.filter(|_| enter.intact));
             done.push((enter.id, Kind::Submitted));
         }
-        took.extend(self.line_marker());
         let mut opens = None;
         match std::mem::take(&mut self.line) {
             MLine::Empty => {}
-            MLine::User(edited) => {
+            MLine::User => {
                 counts = true;
                 if !opened {
-                    opens = Some(edited.map_or(kind, |(_, k)| k));
+                    opens = Some(kind);
                 }
             }
             MLine::Ours {
@@ -528,28 +523,16 @@ impl Model {
         (counts, opens, took, done)
     }
 
-    /// The marker of caucus text on the line.
-    fn line_marker(&self) -> Option<SendId> {
-        match &self.line {
-            MLine::Empty => None,
-            MLine::User(edited) => edited.and_then(|(m, _)| m),
-            MLine::Ours { marker, .. } => *marker,
-        }
-    }
-
-    /// The user's edit: the line is theirs, and no longer the command
-    /// caucus pasted into it, though its submit still takes its send.
+    /// The user's edit: the line is theirs, no longer the command caucus
+    /// pasted into it nor its text as written.
     fn edit(&mut self, view: &View) {
         if !view.chooser {
-            self.line = MLine::User(match &self.line {
-                MLine::Empty => None,
-                MLine::User(edited) => *edited,
-                MLine::Ours { marker, kind, .. } => Some((*marker, *kind)),
-            });
+            self.line = MLine::User;
             if let Some(enter) = &mut self.enter
                 && !enter.chooser
             {
                 enter.local = false;
+                enter.intact = false;
             }
         }
     }
@@ -618,8 +601,10 @@ const PASTES: &[&str] = &[
     "/compact\r",
     "esc \x1b[201~ inside",
 ];
+/// Keys, history recall (Up, Down) and Ctrl-U among them.
 const KEYS: &[&[u8]] = &[
-    b"\r", b"a", b"\x03", b"\x1b[A", b"\x1b[5~", b"\x1b", b"\n", b"\x1b\r", b"\x7f",
+    b"\r", b"a", b"\x03", b"\x1b[A", b"\x1b[B", b"\x15", b"\x1b[5~", b"\x1b", b"\n", b"\x1b\r",
+    b"\x7f",
 ];
 const ADVANCES_MS: &[u64] = &[0, 50, 150, 3_000, 130_000, 700_000];
 
@@ -662,8 +647,9 @@ enum Gen {
     Paste {
         text: usize,
     },
-    /// A submit hook naming the owed send (0), the text left (1), or
-    /// another send (2).
+    /// A submit hook naming the owed send (0), naming an earlier paste,
+    /// late (1), naming another send (2), or naming none (3). Any may never
+    /// come.
     Hook(u8),
     /// The hook that closes a local command.
     CommandHook,
@@ -710,7 +696,7 @@ fn gen_event() -> impl Strategy<Value = Gen> {
         1 => Just(Gen::Pick),
         2 => (0..KEYS.len()).prop_map(|key| Gen::User { key }),
         2 => (0..PASTES.len()).prop_map(|text| Gen::Paste { text }),
-        1 => (0u8..3).prop_map(Gen::Hook),
+        1 => (0u8..4).prop_map(Gen::Hook),
         1 => Just(Gen::CommandHook),
         1 => Just(Gen::CommandQuiet),
         4 => Just(Gen::Tick),
@@ -781,6 +767,9 @@ struct Checker {
     ours: Option<InputId>,
     /// The line holds something.
     nonempty: bool,
+    /// Something was typed into the line since the paste whose Enter is
+    /// owed.
+    edited: bool,
 }
 
 impl Checker {
@@ -846,9 +835,11 @@ impl Checker {
         // Whether a write in this step submitted a hook-closed command caucus
         // wrote, and whether any submitted at all yet.
         let (mut submitted_command, mut submitted) = (false, false);
-        // A hook submitted the line before anything this step writes.
+        // A hook submitted the paste whose Enter is owed before anything this
+        // step writes; text left in the input it does not clear.
         if let Event::Submitted { sends } = event
             && let Some(ours) = self.ours
+            && self.owed == Some(ours)
             && self
                 .pasted
                 .get(&ours)
@@ -916,6 +907,23 @@ impl Checker {
                 prop_assert!(!view.chooser, "counted an answer to a chooser");
                 prop_assert!(nonempty_before || own_text, "counted an empty line");
             }
+            // A `\r` names as submitted only its own send's marker, or that
+            // of the paste whose Enter it is, nothing typed since.
+            let owed_marker = self
+                .owed
+                .filter(|_| !self.edited)
+                .and_then(|id| self.pasted[&id].1);
+            for note in &write.notes {
+                if let Note::Submit { sends, .. } = note {
+                    for send in sends {
+                        let own = own_text && marker == Some(*send);
+                        prop_assert!(
+                            own || owed_marker == Some(*send),
+                            "a \\r named {send:?}, a marker the line may not hold as written"
+                        );
+                    }
+                }
+            }
             if submits(write, what) && !view.chooser {
                 // A send with text submits its own; any other `\r` the line's.
                 let line = if own_text { write.input } else { ours_before };
@@ -950,6 +958,7 @@ impl Checker {
                     }
                     if enter && !text.is_empty() && !write.bytes.ends_with(b"\r") {
                         self.owed = Some(id);
+                        self.edited = false;
                     }
                     if !text.is_empty() && !view.chooser {
                         prop_assert!(
@@ -990,6 +999,7 @@ impl Checker {
                             if write.bytes.len() > 12 && !view.chooser {
                                 self.ours = None;
                                 self.nonempty = true;
+                                self.edited = true;
                             }
                         }
                         KeyIs::CtrlC => {
@@ -1003,6 +1013,7 @@ impl Checker {
                         KeyIs::Types if !view.chooser => {
                             self.ours = None;
                             self.nonempty = true;
+                            self.edited = true;
                         }
                         _ => {}
                     }
@@ -1101,6 +1112,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         owed: None,
         ours: None,
         nonempty: false,
+        edited: false,
     };
     for step_gen in steps {
         now += Duration::from_millis(ADVANCES_MS[step_gen.advance]);
@@ -1177,8 +1189,13 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
             Gen::Hook(which) => {
                 let marker = match which {
                     0 => model.enter.as_ref().and_then(|e| e.marker),
-                    1 => model.line_marker(),
-                    _ => Some(SendId::new()),
+                    1 => checker
+                        .pasted
+                        .iter()
+                        .max_by_key(|(id, _)| **id)
+                        .and_then(|(_, (_, marker))| *marker),
+                    2 => Some(SendId::new()),
+                    _ => None,
                 };
                 Event::Submitted {
                     sends: marker.into_iter().collect(),

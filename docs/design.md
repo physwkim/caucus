@@ -1255,9 +1255,12 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
 - **사용자 paste는 paste mode가 꺼져 있으면 키다**: 에이전트가 bracketed paste를 켜지
   않은 패널에 사용자가 붙여 넣은 글은 `\r`마다 끊어 키로 쓴다 — `\r` 하나는 그 앞 줄의
   제출, 나머지는 편집. 키 하나의 `\r` 규칙(`lane::submits`)과 같은 판정이다.
-- **편집된 잔여는 marker를 지닌다**: caucus가 쓰고 제출하지 않은 글을 사용자가 고치면
-  그 줄은 사용자의 것이 되지만(`Line::User`), 그 send의 marker는 남아 나중의 Enter가
-  그 send를 제출한 것으로 친다. 지워지는 것은 로컬 커맨드 표시뿐이다.
+- **marker는 쓴 그대로의 줄에만 있다**: `\r`이 제출했다고 이름 대는 marker
+  (`Note::Submit`의 `sends`)는 자기 send의 것, 또는 그 Enter가 맡은 paste의 것뿐이고,
+  뒤의 것은 paste 뒤 입력창에 아무것도 치지 않았을 때만이다. 입력창에 남은 글
+  (`Line::Left`)과 사용자가 고친 줄(`Line::User`)은 marker를 지니지 않는다 — 불러오기·
+  Ctrl-U·지우기가 그 글을 바꿨는지 lane은 모른다. 그런 글이 제출된 것은 그 marker를
+  실은 제출 신호만이 말한다.
 - **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
   id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 다른 키가 그것을
   제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음) — 패널을 hook에 올리는
@@ -1268,7 +1271,8 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   Stop의 transcript만 말한다.
 - **send 기록**(`SendBook`): 기록은 paste할 때 생기고(hook 여부와 상관없이
   claude 패널마다), 상태는 둘이다. `Pasted`는 Enter를 아직 쓰지 않은 것,
-  `Entered`는 Enter를 썼거나 제출이 그 marker를 실은 것이다. 포기한 Enter
+  `Entered`는 caucus가 쓴 `\r`이 그 paste를 쓴 그대로 제출했거나 제출 신호가 그
+  marker를 실은 것이다. 포기한 Enter
   (`ENTER_HOLD_LIMIT`이 지난)의 send는 `Pasted`로 남고, 뒤에 다른 키가
   제출하면 그 제출이 `Entered`로 옮기고 턴에 종류를 준다. Stop에서 패널을
   `Working`에 두는 것은 `Entered` 기록뿐이다. 기록을 지우는 길은 셋뿐이다: 그것을
