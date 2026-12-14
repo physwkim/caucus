@@ -4892,7 +4892,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         mux.handle_signal_with_reply(stop_signal(&mux, main), Some(tx));
 
-        let StopDirective::Deliver { reason, .. } = rx.try_recv().expect("directive must be sent");
+        let StopDirective::Deliver { reason } = rx.try_recv().expect("directive must be sent");
         assert!(
             reason.contains(&format!("panel {sub}")),
             "the directive carries the panel's streamed delivery: {reason}"
@@ -5113,7 +5113,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         mux.handle_signal_with_reply(stop_signal(&mux, main), Some(tx));
 
-        let StopDirective::Deliver { reason, .. } = rx.try_recv().expect("directive must be sent");
+        let StopDirective::Deliver { reason } = rx.try_recv().expect("directive must be sent");
         assert!(reason.contains("which schema?"), "first notice: {reason}");
         assert!(
             reason.contains("and which port?"),
@@ -5146,7 +5146,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         mux.handle_signal_with_reply(stop_signal(&mux, main), Some(tx));
 
-        let StopDirective::Deliver { reason, .. } = rx.try_recv().expect("directive must be sent");
+        let StopDirective::Deliver { reason } = rx.try_recv().expect("directive must be sent");
         let round_at = reason
             .find(&format!("panel {sub}"))
             .expect("round in reason");

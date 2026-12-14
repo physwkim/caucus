@@ -736,7 +736,9 @@ shell로 보고하는(`reports_via = "shell"`, §6) 모든 sub-agent system prom
 reason을 피드백으로 받아 계속한다(공식 문서 검증). due인 round의 요약과 대기
 중인 question notice들을 그 reason으로 실어 보낸다. 키스트로크 push는 강등되지 않는다 — main이 먼저 idle이
 된 흔한 경우는 여전히 push가 전달하며, hook-reply는 "round가 main 턴 도중
-완료"된 경우를 턴 경계에서 닫는 보완이다.
+완료"된 경우를 턴 경계에서 닫는 보완이다. A2A Task 보고는 싣지 않는다(§13.7). reason 줄이 hook
+클라이언트의 한도(`MAX_REPLY_LINE_BYTES`, 256 KiB)를 넘으면 hook이 버리므로 처음부터 키스트로크로
+보낸다(`signal::deliver_fits`).
 
 **능력 협상 = env, 스크립트 불변**: `~/.claude/hooks/caucus-turn-signal` 본문은
 바뀌지 않는다. caucus가 **claude main 패널에만** `CAUCUS_HOOK_REPLY=1`을
@@ -2260,15 +2262,14 @@ status가 다시 빚이 된다. 맡긴 쪽이 스스로 취소한 CANCELED는 �
 적는다. 사용자가 취소했으면 맡긴 패널에 보고한다. 시각(`status_at`)은 ms 단위라 한 ms 안의 두 status를 가르지 못하므로 쓰지 않는다. 별도의 watch나 메모리
 큐가 없으므로 재시작해도 보고는 잃지도, 두 번 가지도 않는다. 보고는 envelope `[task <id> report from
 <맡은 패널 role>] <상태>[: <상태 메시지>]`에 Artifact마다 1 KiB teaser(전체는 `task_get`)를 붙인 것이고 패널
-화면이 아니다. 경로는 셋이다: envelope send(위 규칙, main에는 `main_deliverable`일 때), main의
-`collect_workers` pull, main의 hook-reply(§7.6). 뒤의 둘은 main에게 빚진 보고를 전부 가져가며, 지금
-타이핑 중인 하나는 건너뛴다. 맡긴 패널 자신의 blocking `SendMessage`가 그 status로 답을 받았으면 그것이
-보고다. 답(blocking 답, pull 답, hook 답)에 실린 보고는 그 답 줄이 실제로 쓰였을 때만 표시된다 — 제어
-서버는 `ControlJob::written`으로, signal 서버는 `StopDirective::Deliver`의 `written`으로 알린다(hook
-답이 keystroke fallback으로 가면 그 send의 결과). hook 답 줄이 hook 클라이언트의 한도
-(`MAX_REPLY_LINE_BYTES`, 256 KiB)를 넘으면 hook은 그 줄을 버리므로, 그런 답은 보내지 않고 처음부터
-keystroke fallback으로 간다(`signal::deliver_fits`). 쓰였는지 모르는 동안에는 표시도 envelope도 없고 다른
-답도 그 보고를 가져가지 않는다. 쓰이지 않았으면(읽는 쪽이 이미 끊김) 보고는 빚으로 남아 다음 경로로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
+화면이 아니다. 경로는 둘이다: envelope send(위 규칙, main에는 `main_deliverable`일 때)와 main의
+`collect_workers` pull. pull은 main에게 빚진 보고를 전부 가져가며, 지금 타이핑 중인 하나는 건너뛴다.
+main의 Stop hook 답(§7.6)은 보고를 싣지 않는다: hook의 block은 Claude Code가 "Stop hook reported a
+problem"으로 보여 주므로, 보고는 main의 턴이 끝나 idle이 된 뒤 다른 맡긴 패널처럼 Task 메시지로
+타이핑된다. 작업 중인 main에 들어가는 길이 hook뿐인 것도 아니다 — 보고는 그 턴이 끝나기를 기다리면 된다.
+맡긴 패널 자신의 blocking `SendMessage`가 그 status로 답을 받았으면 그것이 보고다. 답(blocking 답, pull
+답)에 실린 보고는 그 답 줄이 실제로 쓰였을 때만 표시된다 — 제어 서버가 `ControlJob::written`으로
+알린다. 쓰였는지 모르는 동안에는 표시도 envelope도 없고 다른 답도 그 보고를 가져가지 않는다. 쓰이지 않았으면(읽는 쪽이 이미 끊김) 보고는 빚으로 남아 다음 경로로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
 Task를 `task(s) still running`으로 함께 보여 준다. 정착하지 않은 Task를 맡은 패널이 `Working`이면 main은
 stranded가 아니다(§7.6의 nudge 대상에서 빠진다) — 그 보고가 깨우는 경로다.
 

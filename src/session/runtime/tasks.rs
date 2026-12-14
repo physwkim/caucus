@@ -555,8 +555,8 @@ impl Multiplexer {
     }
 
     /// Take every settle report main is owed and no envelope or reply is
-    /// carrying: the reports a pull (`collect_workers`) or main's own Stop
-    /// hook carries, told once `written` says that reply reached main.
+    /// carrying: the reports a pull (`collect_workers`) carries, told once
+    /// `written` says that reply reached main.
     pub(super) fn take_main_reports(&mut self, written: oneshot::Receiver<bool>) -> Vec<String> {
         let Some(main) = self.main_panel_id else {
             return Vec::new();
@@ -1535,9 +1535,8 @@ mod tests {
             }
         }
 
-        /// A report a blocking reply is carrying is not also handed to main's
-        /// Stop hook or `collect_workers`; once the reply is known unwritten,
-        /// it is.
+        /// A report a blocking reply is carrying is not also handed to
+        /// `collect_workers`; once the reply is known unwritten, it is.
         #[tokio::test]
         async fn main_is_not_handed_a_report_a_reply_is_carrying() {
             let mut p = panels();
@@ -2491,11 +2490,10 @@ mod tests {
             mux.shutdown();
         }
 
-        /// A report main pulls or its Stop hook carries is told only once that
-        /// reply is written: one that was not stays owed and is carried again.
+        /// A report main pulls is told only once that reply is written: one
+        /// that was not stays owed and goes the next way.
         #[tokio::test]
-        async fn a_report_main_takes_is_told_only_once_its_reply_is_written() {
-            use crate::signal::StopDirective;
+        async fn a_report_main_pulls_is_told_only_once_its_reply_is_written() {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let main = agent(&mut mux, "main");
@@ -2517,32 +2515,19 @@ mod tests {
             let pulled = panel_text(mux.collect_workers(written(false)));
             assert!(pulled.contains(&header), "{pulled}");
             mux.settle_reply_reports();
-
-            let (tx, mut rx) = tokio::sync::oneshot::channel();
-            let signal = TurnSignal::now(
-                mux.session.id,
-                main,
-                TurnKind::Stop,
-                None,
-                serde_json::Value::Null,
-            );
-            mux.handle_signal_with_reply(signal, Some(tx));
-            let StopDirective::Deliver { reason, written } = rx
-                .try_recv()
-                .expect("the unwritten pull's report rides the hook");
-            assert!(reason.contains(&header), "{reason}");
-            mux.settle_reply_reports();
-            assert_eq!(mux.tasks.owed_reports().len(), 1, "not told until written");
-            written.send(true).unwrap();
+            assert_eq!(mux.tasks.owed_reports().len(), 1, "not told: unwritten");
+            let pulled = panel_text(mux.collect_workers(written(true)));
+            assert!(pulled.contains(&header), "{pulled}");
             mux.settle_reply_reports();
             assert!(mux.tasks.owed_reports().is_empty(), "told once written");
             mux.shutdown();
         }
 
-        /// Reports past the hook's line cap ride no hook reply, which the hook
-        /// would drop: they are typed into main, and told once typed.
+        /// A report owed main is not carried by its Stop hook, whose block the
+        /// user sees as a hook problem: main's turn ends, and the report is
+        /// typed into it as a task message once it is idle.
         #[tokio::test]
-        async fn reports_too_long_for_the_hook_are_typed_into_main() {
+        async fn a_report_reaches_main_as_a_task_message_not_by_its_hook() {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let main = agent(&mut mux, "main");
@@ -2551,15 +2536,20 @@ mod tests {
             let task = delegate_as(&mut mux, Principal::Panel(main), worker, "do it");
             mux.poll_task_delivery();
             mux.poll_task_delivery();
-            let long = "x".repeat(crate::signal::MAX_REPLY_LINE_BYTES);
+            let panel = mux.panels.iter_mut().find(|p| p.id == main).unwrap();
+            crate::panel::lifecycle::transition(panel, PanelState::Working).unwrap();
             report(
                 &mut mux,
                 task,
                 worker,
                 Report::Completed,
-                Some(&long),
+                Some("done"),
                 Vec::new(),
             );
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let header = format!("[task {task} report from worker] completed: done");
+            assert!(!screen(&mut mux, main).contains(&header), "main is working");
 
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             let signal = TurnSignal::now(
@@ -2570,17 +2560,20 @@ mod tests {
                 serde_json::Value::Null,
             );
             mux.handle_signal_with_reply(signal, Some(tx));
-            assert!(rx.try_recv().is_err(), "no deliver directive");
-            mux.settle_reply_reports();
+            assert!(rx.try_recv().is_err(), "the hook allows the stop");
+            for _ in 0..4 {
+                mux.poll_task_delivery();
+            }
+            assert!(screen(&mut mux, main).contains(&header), "typed in");
             assert!(mux.tasks.owed_reports().is_empty(), "told once typed");
             mux.shutdown();
         }
 
         /// Main's tools run as main; each settled report reaches main exactly
-        /// once whichever path takes it — a pull, its Stop hook, or the push
-        /// when it is idle — and running tasks are listed by the pull.
+        /// once whichever path takes it — a pull, or the push when it is
+        /// idle — and running tasks are listed by the pull.
         #[tokio::test]
-        async fn main_hears_each_report_once_across_pull_hook_and_push() {
+        async fn main_hears_each_report_once_across_pull_and_push() {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let main = agent(&mut mux, "main");
@@ -2627,7 +2620,7 @@ mod tests {
             let again = panel_text(mux.collect_workers(written(true)));
             assert!(!again.contains(&format!("[task {task}")), "{again}");
 
-            // Hook reply.
+            // Second pull.
             let replied = main_tool(
                 &mut mux,
                 "task_reply",
