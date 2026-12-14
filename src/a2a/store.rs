@@ -232,12 +232,6 @@ struct Common {
     /// order `created_at` cannot give within a millisecond. 0 on a task from
     /// before it was kept, which sorts first, as it is older.
     created_seq: u64,
-    /// The id the assignee had before its last move to a new id, which a
-    /// session record not yet rewritten still names: a resume cut short
-    /// between the move and the record's write finds the task from it.
-    tenant_was: Option<PanelId>,
-    /// The same for a panel delegator.
-    delegator_was: Option<PanelId>,
 }
 
 impl Common {
@@ -249,25 +243,19 @@ impl Common {
 
     /// Re-address the task after its panel came back under a new id (resume,
     /// restart). Touches the panel ids only — never the A2A task.
-    /// Whether a panel known as `old`, now or before its last move, holds
-    /// or delegated this task.
-    fn names(&self, old: PanelId) -> bool {
-        self.tenant == old
-            || self.tenant_was == Some(old)
-            || self.delegator == Principal::Panel(old)
-            || self.delegator_was == Some(old)
+    /// Whether `panel` holds or delegated this task.
+    fn names(&self, panel: PanelId) -> bool {
+        self.tenant == panel || self.delegator == Principal::Panel(panel)
     }
 
     fn rebind(&mut self, old: PanelId, new: PanelId) -> bool {
         let mut changed = false;
-        if self.tenant == old || self.tenant_was == Some(old) {
+        if self.tenant == old {
             self.tenant = new;
-            self.tenant_was = Some(old);
             changed = true;
         }
-        if self.delegator == Principal::Panel(old) || self.delegator_was == Some(old) {
+        if self.delegator == Principal::Panel(old) {
             self.delegator = Principal::Panel(new);
-            self.delegator_was = Some(old);
             changed = true;
         }
         changed
@@ -529,10 +517,6 @@ struct TaskFile {
     reported: u64,
     #[serde(default)]
     created_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tenant_was: Option<PanelId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    delegator_was: Option<PanelId>,
 }
 
 impl TaskFile {
@@ -552,8 +536,6 @@ impl TaskFile {
             status_seq: c.status_seq,
             reported: c.reported,
             created_seq: c.created_seq,
-            tenant_was: c.tenant_was,
-            delegator_was: c.delegator_was,
         }
     }
 
@@ -576,8 +558,6 @@ impl TaskFile {
             status_seq: self.status_seq,
             reported: self.reported,
             created_seq: self.created_seq,
-            tenant_was: self.tenant_was,
-            delegator_was: self.delegator_was,
         };
         let open = |state| {
             Ok(Entry::Open(OpenTask {
@@ -614,7 +594,16 @@ pub struct TaskStore {
     tasks: HashMap<TaskId, Entry>,
     /// The `created_seq` the next task gets.
     next_created: u64,
+    /// Tasks moved to a panel's new id, `(old, new)`, that no session record
+    /// names yet: kept in [`REBINDS_FILE`] until [`Self::confirm_rebinds`].
+    rebinds: Vec<(PanelId, PanelId)>,
 }
+
+/// The moves of tasks to new panel ids not yet in a session record. Tasks
+/// move before the record is written, so a crash in between leaves them on
+/// ids no record names; [`TaskStore::open`] moves them back from this file.
+/// Not `.json`, so it is not read as a task.
+const REBINDS_FILE: &str = "rebinds";
 
 impl TaskStore {
     /// Open the store under `session_root`, creating `tasks/` and reading
@@ -646,11 +635,53 @@ impl TaskStore {
             .max()
             .unwrap_or(0)
             + 1;
-        Ok(Self {
+        let mut store = Self {
             dir,
             tasks,
             next_created,
-        })
+            rebinds: Vec::new(),
+        };
+        store.undo_unconfirmed_rebinds();
+        Ok(store)
+    }
+
+    /// Move back the tasks of every rebind a crash left unconfirmed, newest
+    /// first, so they name the ids the session record last saved; tasks
+    /// created on a new id meanwhile go back with them. The resume that
+    /// follows rebinds them again from those ids.
+    fn undo_unconfirmed_rebinds(&mut self) {
+        let path = self.dir.join(REBINDS_FILE);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let moves: Vec<(PanelId, PanelId)> = match serde_json::from_str(&raw) {
+            Ok(moves) => moves,
+            Err(err) => {
+                warn!(path = %path.display(), %err, "unreadable task rebind journal; ignored");
+                Vec::new()
+            }
+        };
+        for (old, new) in moves.into_iter().rev() {
+            let moved = self.move_tasks(new, old);
+            warn!(%new, %old, moved, "moved tasks back from an unconfirmed rebind");
+        }
+        if let Err(err) = std::fs::remove_file(&path) {
+            warn!(path = %path.display(), %err, "task rebind journal not removed");
+        }
+    }
+
+    /// The session record now names every panel's current id: the rebinds
+    /// so far need no undoing.
+    pub fn confirm_rebinds(&mut self) {
+        if self.rebinds.is_empty() {
+            return;
+        }
+        let path = self.dir.join(REBINDS_FILE);
+        match std::fs::remove_file(&path) {
+            Ok(()) => self.rebinds.clear(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.rebinds.clear(),
+            Err(err) => warn!(path = %path.display(), %err, "task rebind journal not removed"),
+        }
     }
 
     fn path(&self, id: TaskId) -> PathBuf {
@@ -722,8 +753,6 @@ impl TaskStore {
                 status_seq: 0,
                 reported: 0,
                 created_seq: self.next_created,
-                tenant_was: None,
-                delegator_was: None,
             },
             state: OpenState::Submitted,
             delivered: 0,
@@ -1009,6 +1038,35 @@ impl TaskStore {
     /// Returns how many tasks were moved; a task whose write fails keeps the
     /// old id and is logged.
     pub fn rebind(&mut self, old: PanelId, new: PanelId, resumed: bool) -> usize {
+        self.rebinds.push((old, new));
+        if let Err(err) = self.write_rebinds() {
+            warn!(%old, %new, %err, "task rebind journal not written; a crash now strands the tasks");
+        }
+        let moved = self.move_tasks(old, new);
+        if !resumed {
+            let fresh: Vec<Entry> = self
+                .tasks
+                .values()
+                .filter(|e| matches!(e, Entry::Open(t) if t.common.tenant == new))
+                .cloned()
+                .collect();
+            for mut entry in fresh {
+                if let Entry::Open(task) = &mut entry {
+                    task.delivered = 0;
+                    task.reminded = 0;
+                }
+                let id = entry.common().id;
+                if let Err(err) = self.commit(entry) {
+                    warn!(task = %id, %err, "could not owe a fresh panel its instructions again");
+                }
+            }
+        }
+        moved
+    }
+
+    /// Re-address every task naming `old` to `new`. Returns how many moved;
+    /// a task whose write fails keeps `old` and is logged.
+    fn move_tasks(&mut self, old: PanelId, new: PanelId) -> usize {
         let named: Vec<Entry> = self
             .tasks
             .values()
@@ -1018,13 +1076,6 @@ impl TaskStore {
         let mut moved = 0;
         for mut entry in named {
             entry.common_mut().rebind(old, new);
-            if !resumed
-                && let Entry::Open(task) = &mut entry
-                && task.common.tenant == new
-            {
-                task.delivered = 0;
-                task.reminded = 0;
-            }
             let id = entry.common().id;
             match self.commit(entry) {
                 Ok(()) => moved += 1,
@@ -1034,6 +1085,13 @@ impl TaskStore {
             }
         }
         moved
+    }
+
+    fn write_rebinds(&self) -> std::io::Result<()> {
+        let path = self.dir.join(REBINDS_FILE);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&self.rebinds)?)?;
+        std::fs::rename(&tmp, &path)
     }
 
     /// Every instruction not yet sent to its assignee, oldest task first and
@@ -1698,25 +1756,34 @@ mod tests {
         assert_eq!(f.store.owed_reminder(fresh), vec![tid], "its reminder too");
     }
 
-    /// A resume cut short after moving a task to its panels' new ids, before
-    /// the session record named them, finds the task again from the old ids
-    /// the record still names; once the record names the new ids, from those.
+    /// Rebinds no session record confirmed are undone when the store is
+    /// opened again, a task made on the new id meanwhile included; confirmed
+    /// ones are kept.
     #[test]
-    fn a_rebind_is_found_again_from_the_id_the_record_still_names() {
+    fn unconfirmed_rebinds_are_undone_on_open() {
         let mut f = fixture();
-        let task = f.create();
-        f.store.rebind(f.worker, PanelId::new(), true);
-        f.store.rebind(f.main, PanelId::new(), true);
-        let mut again = TaskStore::open(f._tmp.path()).unwrap();
+        let moved = f.create();
         let (worker, main) = (PanelId::new(), PanelId::new());
-        assert_eq!(again.rebind(f.worker, worker, true), 1);
-        assert_eq!(again.rebind(f.main, main, true), 1);
-        let info = again.get(&task).unwrap();
-        assert_eq!(info.tenant, worker);
-        assert_eq!(info.delegator, Principal::Panel(main));
-        let next = PanelId::new();
-        assert_eq!(again.rebind(worker, next, true), 1);
-        assert_eq!(again.get(&task).unwrap().tenant, next);
+        f.store.rebind(f.worker, worker, true);
+        f.store.rebind(f.main, main, true);
+        let made = f
+            .store
+            .create(worker, Principal::Panel(main), msg("later"), Utc::now())
+            .unwrap()
+            .task_id
+            .to_string();
+        let again = TaskStore::open(f._tmp.path()).unwrap();
+        for task in [&moved, &made] {
+            let info = again.get(task).unwrap();
+            assert_eq!(info.tenant, f.worker, "{task}");
+            assert_eq!(info.delegator, Principal::Panel(f.main), "{task}");
+        }
+
+        let mut again = again;
+        again.rebind(f.worker, worker, true);
+        again.confirm_rebinds();
+        let last = TaskStore::open(f._tmp.path()).unwrap();
+        assert_eq!(last.get(&moved).unwrap().tenant, worker, "confirmed: kept");
     }
 
     /// Rebinding moves assignee and delegator ids, open or closed, and the

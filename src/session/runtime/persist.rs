@@ -52,10 +52,13 @@ impl Multiplexer {
     /// after every roster change so a relaunch can resume from the latest
     /// state. A write failure is logged, not fatal — a stale record is better
     /// than aborting the session.
-    pub fn persist_record(&self) {
+    pub fn persist_record(&mut self) {
         let record = self.build_record();
-        if let Err(err) = record.write(&self.session.root_dir) {
-            warn!(error = %err, "session record write failed");
+        match record.write(&self.session.root_dir) {
+            // The record names every panel's current id: tasks moved to one
+            // no longer need moving back after a crash.
+            Ok(()) => self.tasks.confirm_rebinds(),
+            Err(err) => warn!(error = %err, "session record write failed"),
         }
     }
 
