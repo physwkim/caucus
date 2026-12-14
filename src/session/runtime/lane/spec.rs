@@ -267,8 +267,8 @@ impl Model {
                 )
             }
             Event::Paste { text } => {
-                if !text.is_empty() && !view.chooser && self.line == MLine::Empty {
-                    self.line = MLine::User;
+                if !text.is_empty() {
+                    self.edit(view);
                 }
                 writes.push(MWrite {
                     input: None,
@@ -452,6 +452,13 @@ impl Model {
         (counts, done)
     }
 
+    /// The user's edit: the line is theirs.
+    fn edit(&mut self, view: &View) {
+        if !view.chooser {
+            self.line = MLine::User;
+        }
+    }
+
     fn ctrl_c(&mut self, answers: &mut Vec<(InputId, Kind)>) {
         if let Some(enter) = self.enter.take() {
             answers.push((enter.id, Kind::Interrupted));
@@ -475,9 +482,7 @@ impl Model {
             }
             KeyIs::Enter => self.press_enter(view),
             KeyIs::Types => {
-                if !view.chooser && self.line == MLine::Empty {
-                    self.line = MLine::User;
-                }
+                self.edit(view);
                 (false, Vec::new())
             }
             KeyIs::Nothing => (false, Vec::new()),
@@ -644,6 +649,8 @@ struct Checker {
     written: HashSet<InputId>,
     pasted: HashMap<InputId, (Instant, Option<SendId>)>,
     last_queued: Option<InputId>,
+    /// The send whose paste is written and whose Enter is owed.
+    owed: Option<InputId>,
     /// Caucus text written onto the line and not submitted.
     ours: Option<InputId>,
     /// The line holds something.
@@ -674,6 +681,9 @@ impl Checker {
             self.answered.insert(id, answer).is_none(),
             "input {id} answered twice"
         );
+        if self.owed == Some(id) {
+            self.owed = None;
+        }
         let info = &self.inputs[&id];
         if matches!(answer, Kind::Submitted | Kind::Written) {
             prop_assert!(
@@ -706,6 +716,29 @@ impl Checker {
         {
             self.ours = None;
             self.nonempty = false;
+        }
+        // Answers given without a write come first: each settles what it
+        // answers before anything after it in the step is written.
+        for (id, answer) in answers {
+            let answer = kind(answer);
+            self.answer(*id, answer)?;
+            match answer {
+                Kind::TimedOut => {
+                    let waited = now.duration_since(self.inputs[id].at);
+                    prop_assert!(waited >= START_LIMIT, "{id} timed out after {waited:?}");
+                    prop_assert!(!view.bracketed, "{id} timed out on a started panel");
+                }
+                Kind::Unsubmitted => {
+                    let (at, _) = self.pasted[id];
+                    prop_assert!(now >= at + ENTER_HOLD_LIMIT, "{id} given up early");
+                }
+                Kind::Interrupted => prop_assert!(self.pasted.contains_key(id)),
+                Kind::Submitted => {
+                    let by_hook = matches!(event, Event::Submitted { .. });
+                    prop_assert!(by_hook, "{id} submitted outside a write or hook");
+                }
+                _ => {}
+            }
         }
         for write in writes {
             let what = self.what(write, event);
@@ -754,6 +787,14 @@ impl Checker {
                     if marker.is_some() {
                         prop_assert!(!view.chooser && enter && self.claude);
                     }
+                    if let Some(owed) = self.owed {
+                        return Err(TestCaseError::fail(format!(
+                            "text of {id} written while the Enter of {owed} is owed"
+                        )));
+                    }
+                    if enter && !text.is_empty() && !write.bytes.ends_with(b"\r") {
+                        self.owed = Some(id);
+                    }
                     if !text.is_empty() && !view.chooser {
                         prop_assert!(
                             self.ours.is_none(),
@@ -776,7 +817,7 @@ impl Checker {
                     let (at, _) = self.pasted[&id];
                     prop_assert!(now >= at + SUBMIT_DELAY_BASE, "Enter of {id} before due");
                     if !view.chooser {
-                        prop_assert_eq!(self.ours, Some(id), "Enter shared");
+                        prop_assert!(self.ours.is_none_or(|o| o == id), "Enter shared");
                         self.ours = None;
                         self.nonempty = false;
                     }
@@ -791,6 +832,7 @@ impl Checker {
                     match key_is(&write.bytes) {
                         _ if bracketed_paste => {
                             if write.bytes.len() > 12 && !view.chooser {
+                                self.ours = None;
                                 self.nonempty = true;
                             }
                         }
@@ -802,34 +844,16 @@ impl Checker {
                             self.ours = None;
                             self.nonempty = false;
                         }
-                        KeyIs::Types if !view.chooser => self.nonempty = true,
+                        KeyIs::Types if !view.chooser => {
+                            self.ours = None;
+                            self.nonempty = true;
+                        }
                         _ => {}
                     }
                 }
             }
             for (id, answer) in &write.done {
                 self.answer(*id, kind(answer))?;
-            }
-        }
-        for (id, answer) in answers {
-            let answer = kind(answer);
-            self.answer(*id, answer)?;
-            match answer {
-                Kind::TimedOut => {
-                    let waited = now.duration_since(self.inputs[id].at);
-                    prop_assert!(waited >= START_LIMIT, "{id} timed out after {waited:?}");
-                    prop_assert!(!view.bracketed, "{id} timed out on a started panel");
-                }
-                Kind::Unsubmitted => {
-                    let (at, _) = self.pasted[id];
-                    prop_assert!(now >= at + ENTER_HOLD_LIMIT, "{id} given up early");
-                }
-                Kind::Interrupted => prop_assert!(self.pasted.contains_key(id)),
-                Kind::Submitted => {
-                    let by_hook = matches!(event, Event::Submitted { .. });
-                    prop_assert!(by_hook, "{id} submitted outside a write or hook");
-                }
-                _ => {}
             }
         }
         if let Some(id) = accepted
@@ -895,6 +919,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         written: HashSet::new(),
         pasted: HashMap::new(),
         last_queued: None,
+        owed: None,
         ours: None,
         nonempty: false,
     };

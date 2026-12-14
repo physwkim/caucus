@@ -26,10 +26,11 @@
 //! caucus wrote and did not submit: a send without Enter, or a paste whose
 //! Enter was given up. A send whose turn comes while the line holds such
 //! text is refused; an Enter (a bare-Enter send, `send_key("enter")`, the
-//! user's) submits that text, and Ctrl-C clears it. The user's own
-//! unsubmitted text is the exception: sends are pasted onto it (the round
-//! code holds main's deliveries for a grace after the user's last key), and
-//! what the user types between a paste and its Enter is submitted with it.
+//! user's) submits that text, Ctrl-C clears it, and any editing key makes it
+//! the user's own. The user's own unsubmitted text is the exception: sends
+//! are pasted onto it (the round code holds main's deliveries for a grace
+//! after the user's last key), and what the user types between a paste and
+//! its Enter is submitted with it.
 //!
 //! **One answer.** Every input with an id MUST be answered exactly once:
 //! [`Answer::Submitted`], `Written`, `Unsubmitted`, `Refused`, `TimedOut`,
@@ -863,9 +864,7 @@ impl Lane {
             }
             KeyEffect::Submit => self.submit_line(Submission::Work, view, &mut done),
             KeyEffect::Edit => {
-                if !view.chooser && self.line == Line::Empty {
-                    self.line = Line::User;
-                }
+                self.user_edits(view);
                 Vec::new()
             }
             KeyEffect::Move => Vec::new(),
@@ -887,10 +886,17 @@ impl Lane {
             self.write_key(None, text.as_bytes().to_vec(), view, out);
             return;
         }
-        if !text.is_empty() && !view.chooser && self.line == Line::Empty {
-            self.line = Line::User;
+        if !text.is_empty() {
+            self.user_edits(view);
         }
         out.write(paste(&text), None, Vec::new(), Vec::new());
+    }
+
+    /// An edit makes the input line the user's.
+    fn user_edits(&mut self, view: &View) {
+        if !view.chooser {
+            self.line = Line::User;
+        }
     }
 
     /// Ctrl-C reaches the panel: it clears the line, and an owed Enter
@@ -1232,6 +1238,29 @@ mod tests {
             let (_, writes, answers) = go(lane, Event::Tick, t0 + submit_delay_for(0), &v);
             assert_eq!(writes.iter().map(counts).collect::<Vec<_>>(), [true]);
             assert_eq!(answers, [(1, Answer::Submitted)]);
+        }
+
+        /// Text caucus left in the input becomes the user's once edited:
+        /// sends are pasted onto it, never refused for it.
+        #[test]
+        fn an_edited_leftover_is_the_users_text() {
+            let (t0, v) = (Instant::now(), view());
+            let (lane, _, _) = go(
+                Lane::default(),
+                Event::Send(send(1, "draft", false)),
+                t0,
+                &v,
+            );
+            assert!(lane.holds_leftover());
+            let erase = Event::User { bytes: vec![0x7f] };
+            let (lane, _, _) = go(lane, erase, t0, &v);
+            assert!(!lane.holds_leftover());
+            let (_, writes, answers) = go(lane, Event::Send(send(2, "task", true)), t0, &v);
+            assert_eq!(
+                writes.iter().map(|w| w.input).collect::<Vec<_>>(),
+                [Some(2)]
+            );
+            assert!(answers.is_empty(), "{answers:?}");
         }
 
         /// An envelope queued behind an Enter is checked for readiness when
