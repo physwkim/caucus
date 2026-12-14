@@ -1666,7 +1666,8 @@ bracketed paste로 감쌀 때 본문의 ESC는 보이는 `␛`(U+241B)로 쓴다
 붙여진 텍스트를 입력창에 남겨 다음 send가 함께 제출하게 두지 않기 위해서다. 다만
 기다리는 호출자가 있는 동안, 2분(`HELD_ENTER_TIMEOUT`)까지만 쥔다 — 호출자가 모두
 끊었거나 시간이 지나면 `\r`을 버리고(텍스트는 입력창에 남는다) 남은 호출자에게
-`failed`로 알린다. 조건 없는 send의 `\r`은 쥐지 않는다: 앞서 붙은 조건부 send의
+`failed`로 알린다. caucus 안에서는 이 답이 따로 구분된다(`ControlResponse::Unsubmitted`):
+텍스트가 이미 쓰였으니 같은 send를 다시 보내면 두 번 쳐진다. 조건 없는 send의 `\r`은 쥐지 않는다: 앞서 붙은 조건부 send의
 텍스트와 한 `\r`로 합쳐져도 제때 쓰여 둘 다 제출하고, 둘 다 `ok`로 답한다. reply는
 입력이 `\r`까지 다 쓰였을 때 `ok`, 텍스트를 쓰기 전에 거부되면 그때의 상태로
 `condition_failed`(아무것도 쓰지 않음)다. 패널이 사라지거나 종료하거나 caucus가
@@ -2237,7 +2238,8 @@ reply 공용), question notice, blocked-prompt notice, stranded nudge, resume no
 `[task … report from …]` 줄을 지어내도 main에는 `\[task `로 보인다. 읽는 쪽에게 같은 머리로 보이는
 변형도 escape한다: `[` 뒤에 공백(탭·NBSP 포함)이 얼마든 오고 대소문자 상관없이 `task`가 오면 그 `[`를
 `\[`로 쓴다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
-거부되고 다음 tick에 다시 시도한다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
+거부되고 다음 tick에 다시 시도한다. 붙여진 뒤 `\r`을 버린 send(`Unsubmitted`)는 다시 치지 않는다 —
+그 envelope은 입력창에 있으므로, 패널이 다시 받을 수 있을 때 `\r`만 보낸다(`Stage::Pasted`). main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
 입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
 메시지)와 정착 보고, 리마인더는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림 큐(취소,
 리마인더)는 메모리에만 있다 — 세션 재시작으로 잃은 취소는 Task 자체가 다시 말해 주고(닫힌 Task에 대한

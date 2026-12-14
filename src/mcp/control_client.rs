@@ -103,6 +103,7 @@ fn render_response(resp: ControlResponse) -> ToolOutcome {
         }
         // Never a `result`: a reply decodes them as errors.
         ControlResponse::Error { message }
+        | ControlResponse::Unsubmitted { message }
         | ControlResponse::Refused { message, .. }
         | ControlResponse::Fault { message, .. } => ToolOutcome::Err(message),
     }

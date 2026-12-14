@@ -870,6 +870,12 @@ pub enum ControlResponse {
     /// [`ControlReply::response`] sends it as an error.
     #[serde(skip)]
     Error { message: String },
+    /// A conditional `send_keys` wrote its text but gave up its Enter: the
+    /// text is in the panel's input, not submitted, so sending it again would
+    /// type it twice. Never a `result`: sent as an [`ErrorCode::Failed`]
+    /// error, like [`Self::Error`].
+    #[serde(skip)]
+    Unsubmitted { message: String },
     /// A conditional `send_keys` found its panel in `state` with `role`,
     /// outside its condition, and did not write. Never a `result`: sent as an
     /// [`ErrorCode::ConditionFailed`] error carrying both.
@@ -979,11 +985,13 @@ impl ControlReply {
     /// [`ControlResponse::Error`] becomes a [`ErrorCode::Failed`] error.
     pub fn response(id: Option<String>, response: ControlResponse) -> Self {
         let body = match response {
-            ControlResponse::Error { message } => ReplyBody::Error(ReplyError {
-                code: ErrorCode::Failed,
-                message,
-                refusal: None,
-            }),
+            ControlResponse::Error { message } | ControlResponse::Unsubmitted { message } => {
+                ReplyBody::Error(ReplyError {
+                    code: ErrorCode::Failed,
+                    message,
+                    refusal: None,
+                })
+            }
             ControlResponse::Fault { code, message } => ReplyBody::Error(ReplyError {
                 code,
                 message,

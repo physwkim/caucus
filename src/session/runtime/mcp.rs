@@ -635,6 +635,18 @@ impl SendWaiter {
     }
 }
 
+#[cfg(test)]
+impl Multiplexer {
+    /// Put every held Enter past [`HELD_ENTER_TIMEOUT`].
+    pub(super) fn held_enters_overdue(&mut self) {
+        for s in &mut self.pending_submits {
+            if let SubmitStage::Enter { due, .. } = &mut s.stage {
+                *due = Instant::now() - HELD_ENTER_TIMEOUT - Duration::from_millis(1);
+            }
+        }
+    }
+}
+
 /// A delivery that failed, and the waiter it was carrying, for the caller to
 /// answer.
 pub(crate) struct Undelivered {
@@ -978,11 +990,13 @@ impl Multiplexer {
                     });
                 }
                 for waiter in waiters {
-                    waiter.answer(ControlResponse::error(format!(
-                        "send_keys: panel {panel} did not meet the send's condition again \
-                         within {}s of its paste; the text is in its input, not submitted",
-                        HELD_ENTER_TIMEOUT.as_secs()
-                    )));
+                    waiter.answer(ControlResponse::Unsubmitted {
+                        message: format!(
+                            "send_keys: panel {panel} did not meet the send's condition again \
+                             within {}s of its paste; the text is in its input, not submitted",
+                            HELD_ENTER_TIMEOUT.as_secs()
+                        ),
+                    });
                 }
                 self.note_submit_abandoned(panel);
                 return None;
@@ -1802,14 +1816,10 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         mux.begin_send_keys_if(id, "timed-out", true, either(), tx);
         show_menu(&mut mux, id);
-        for s in &mut mux.pending_submits {
-            if let SubmitStage::Enter { due, .. } = &mut s.stage {
-                *due = Instant::now() - HELD_ENTER_TIMEOUT - Duration::from_millis(1);
-            }
-        }
+        mux.held_enters_overdue();
         mux.poll_pending_submits();
         match rx.try_recv().unwrap() {
-            ControlResponse::Error { message } => {
+            ControlResponse::Unsubmitted { message } => {
                 assert!(message.contains("not submitted"), "{message}")
             }
             other => panic!("{other:?}"),

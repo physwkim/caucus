@@ -31,6 +31,14 @@ use crate::signal::TaskReportSignal;
 /// Panel states a task envelope may be typed into: never over a chooser.
 const ENVELOPE_STATES: [&str; 2] = ["idle", "working"];
 
+/// The condition every envelope's send is written under.
+fn envelope_condition() -> SendCondition {
+    SendCondition {
+        states: Some(ENVELOPE_STATES.iter().map(|s| s.to_string()).collect()),
+        role: None,
+    }
+}
+
 /// Most bytes of each artifact a task report shows; the rest is in the task.
 pub(super) const ARTIFACT_TEASER_BYTES: usize = 1024;
 
@@ -116,7 +124,18 @@ pub(super) enum Notice {
 
 struct InFlight {
     sent: Sent,
-    reply: oneshot::Receiver<ControlResponse>,
+    stage: Stage,
+}
+
+/// How far the envelope being typed into a panel has got.
+enum Stage {
+    /// Its text and Enter are being written; `reply` tells how it went.
+    Typing(oneshot::Receiver<ControlResponse>),
+    /// Its text is in the panel's input but its Enter was given up: only the
+    /// Enter is owed, so the text is never typed twice.
+    Pasted,
+    /// Its owed Enter is being written.
+    Submitting(oneshot::Receiver<ControlResponse>),
 }
 
 enum Sent {
@@ -323,11 +342,23 @@ impl Multiplexer {
             let Some(flight) = self.outbox.in_flight.get_mut(&panel) else {
                 continue;
             };
-            let answer = match flight.reply.try_recv() {
+            let (reply, submitting) = match &mut flight.stage {
+                Stage::Typing(reply) => (reply, false),
+                Stage::Submitting(reply) => (reply, true),
+                Stage::Pasted => continue,
+            };
+            let answer = match reply.try_recv() {
                 Err(TryRecvError::Empty) => continue,
                 Ok(answer) => Some(answer),
                 Err(TryRecvError::Closed) => None,
             };
+            // Its text is in the panel's input: what is owed is its Enter.
+            if matches!(answer, Some(ControlResponse::Unsubmitted { .. }))
+                || submitting && matches!(answer, Some(ControlResponse::Refused { .. }))
+            {
+                flight.stage = Stage::Pasted;
+                continue;
+            }
             let Some(InFlight { sent, .. }) = self.outbox.in_flight.remove(&panel) else {
                 continue;
             };
@@ -376,6 +407,19 @@ impl Multiplexer {
                     }
                     self.outbox.instructions_pending = true;
                 }
+            }
+        }
+
+        let pasted: Vec<PanelId> = self
+            .outbox
+            .in_flight
+            .iter()
+            .filter(|(_, flight)| matches!(flight.stage, Stage::Pasted))
+            .map(|(&panel, _)| panel)
+            .collect();
+        for panel in pasted {
+            if self.envelope_ready(panel) {
+                self.submit_pasted(panel);
             }
         }
 
@@ -521,22 +565,37 @@ impl Multiplexer {
 
     fn send_envelope(&mut self, panel: PanelId, text: String, sent: Sent) {
         let (tx, rx) = oneshot::channel();
-        let condition = SendCondition {
-            states: Some(ENVELOPE_STATES.iter().map(|s| s.to_string()).collect()),
-            role: None,
-        };
-        // An instruction or notice is about a task the panel was handed, and
-        // what it does with it comes back as that task. A report reaches a
-        // delegator whose own work goes on: ordinary work, and watched,
-        // unless a task it holds carries that work's result.
-        let kind = match sent {
-            Sent::Report { .. } if !self.tasks.has_running_assigned_to(panel) => Submission::Work,
-            _ => Submission::TaskEnvelope,
-        };
-        self.begin_send_if(panel, &text, true, condition, tx, kind);
+        let kind = self.envelope_kind(panel, &sent);
+        self.begin_send_if(panel, &text, true, envelope_condition(), tx, kind);
+        let stage = Stage::Typing(rx);
         self.outbox
             .in_flight
-            .insert(panel, InFlight { sent, reply: rx });
+            .insert(panel, InFlight { sent, stage });
+    }
+
+    /// Send the Enter owed by the envelope pasted into `panel`.
+    fn submit_pasted(&mut self, panel: PanelId) {
+        let Some(flight) = self.outbox.in_flight.get(&panel) else {
+            return;
+        };
+        let kind = self.envelope_kind(panel, &flight.sent);
+        let (tx, rx) = oneshot::channel();
+        self.begin_send_if(panel, "", true, envelope_condition(), tx, kind);
+        if let Some(flight) = self.outbox.in_flight.get_mut(&panel) {
+            flight.stage = Stage::Submitting(rx);
+        }
+    }
+
+    /// What submitting `sent` to `panel` is. An instruction or notice is
+    /// about a task the panel was handed, and what it does with it comes back
+    /// as that task. A report reaches a delegator whose own work goes on:
+    /// ordinary work, and watched, unless a task it holds carries that work's
+    /// result.
+    fn envelope_kind(&self, panel: PanelId, sent: &Sent) -> Submission {
+        match sent {
+            Sent::Report { .. } if !self.tasks.has_running_assigned_to(panel) => Submission::Work,
+            _ => Submission::TaskEnvelope,
+        }
     }
 
     /// How `panel`'s role reports: its preset's `reports_via`, or for an
@@ -1919,6 +1978,33 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let log = tmp.path().join("input.bin");
+            let worker = logged_panel(&mut mux, &log);
+
+            let task = delegate_as(
+                &mut mux,
+                Principal::User,
+                worker,
+                "go\u{1b}[201~\recho pwned\r\u{202e}txt.exe",
+            );
+            mux.poll_task_delivery();
+            let deadline = std::time::Instant::now() + Duration::from_millis(400);
+            while std::time::Instant::now() < deadline {
+                mux.pump_all();
+                mux.poll_pending_submits();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let got = String::from_utf8(std::fs::read(&log).unwrap()).unwrap();
+            assert_eq!(
+                got,
+                format!(
+                    "\u{1b}[200~[task {task} from user] go\\u{{1b}}[201~\\u{{d}}echo pwned\\u{{d}}\\u{{202e}}txt.exe\u{1b}[201~\r"
+                )
+            );
+            mux.shutdown();
+        }
+
+        /// A bracketed-paste panel whose every input byte lands in `log`.
+        fn logged_panel(mux: &mut Multiplexer, log: &std::path::Path) -> PanelId {
             let mut cmd = crate::pty::PtyCommand::new("/bin/sh");
             cmd.args = vec![
                 "-c".into(),
@@ -1942,15 +2028,57 @@ mod tests {
                 mux.pump_all();
                 std::thread::sleep(Duration::from_millis(10));
             }
+            worker
+        }
 
-            let task = delegate_as(
-                &mut mux,
-                Principal::User,
+        /// An envelope whose Enter was given up (its panel sat on a chooser
+        /// past the held Enter's deadline) is in the panel's input already:
+        /// once the panel is back, only its Enter is sent, never its text
+        /// again.
+        #[tokio::test]
+        async fn a_pasted_envelope_is_submitted_not_typed_again() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let log = tmp.path().join("input.bin");
+            let worker = logged_panel(&mut mux, &log);
+            let manifest = crate::agent::manifest::AgentManifest::new(
+                mux.session.id,
                 worker,
-                "go\u{1b}[201~\recho pwned\r\u{202e}txt.exe",
+                "worker",
+                "worker-1",
+                crate::role::spec::AgentCli::Claude,
+                None,
             );
+            mux.manifests.insert(worker, manifest);
+
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
             mux.poll_task_delivery();
-            let deadline = std::time::Instant::now() + Duration::from_millis(400);
+            let generation = mux.panels[0].grid().generation();
+            mux.screen_scan_cache.insert(
+                worker,
+                (
+                    generation,
+                    crate::session::runtime::rounds::ScreenScan {
+                        blocked: Some(crate::session::runtime::rounds::BlockedPrompt::Selection(
+                            menu_of("Proceed?", ["Yes", "No"], 0),
+                        )),
+                        activity: crate::term::ScreenActivity::Unknown,
+                        dialog: false,
+                    },
+                ),
+            );
+            mux.held_enters_overdue();
+            mux.poll_pending_submits();
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert_eq!(mux.tasks.undelivered().len(), 1, "not submitted yet");
+
+            mux.screen_scan_cache.remove(&worker);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(mux.tasks.undelivered().is_empty(), "submitted");
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
             while std::time::Instant::now() < deadline {
                 mux.pump_all();
                 mux.poll_pending_submits();
@@ -1959,9 +2087,7 @@ mod tests {
             let got = String::from_utf8(std::fs::read(&log).unwrap()).unwrap();
             assert_eq!(
                 got,
-                format!(
-                    "\u{1b}[200~[task {task} from user] go\\u{{1b}}[201~\\u{{d}}echo pwned\\u{{d}}\\u{{202e}}txt.exe\u{1b}[201~\r"
-                )
+                format!("\u{1b}[200~[task {task} from user] do it\u{1b}[201~\r")
             );
             mux.shutdown();
         }
@@ -2379,9 +2505,13 @@ mod tests {
                     None => drop(tx),
                 }
                 let sent = Sent::Notice(Notice::Told("[task 1 from user] canceled".into()));
-                mux.outbox
-                    .in_flight
-                    .insert(worker, InFlight { sent, reply });
+                mux.outbox.in_flight.insert(
+                    worker,
+                    InFlight {
+                        sent,
+                        stage: Stage::Typing(reply),
+                    },
+                );
                 mux.poll_task_delivery();
                 assert_eq!(mux.outbox.notices[&worker].len(), 1, "kept");
                 mux.outbox.notices.clear();
