@@ -1189,14 +1189,13 @@ impl TaskStore {
     /// Open tasks `delegator` delegated that have not settled — still in
     /// the assignee's hands — oldest first.
     pub fn running_delegated_by(&self, delegator: Principal) -> Vec<TaskInfo> {
-        let mut running: Vec<TaskInfo> = self
+        let mut running: Vec<&Entry> = self
             .tasks
             .values()
             .filter(|e| e.common().delegator == delegator && !e.state().is_settled())
-            .map(Entry::info)
             .collect();
-        running.sort_by_key(|t| (t.status_at, t.id));
-        running
+        running.sort_by_key(|e| (e.common().status_at, e.common().creation_order()));
+        running.into_iter().map(Entry::info).collect()
     }
 
     /// Record that the delegator has been told of `task`'s status number
@@ -2008,6 +2007,13 @@ mod tests {
             store.undelivered().iter().map(|u| u.task_id).collect()
         };
         assert_eq!(order(&f.store), created);
+        let running: Vec<TaskId> = f
+            .store
+            .running_delegated_by(Principal::Panel(f.main))
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(running, created, "running, same status time");
         let mut again = TaskStore::open(f._tmp.path()).unwrap();
         assert_eq!(order(&again), created, "reopened");
         let next = again
