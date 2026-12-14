@@ -137,11 +137,14 @@ fn detail(last_error: &Option<String>) -> String {
 }
 
 /// A turn-signal line a panel on `host` posted, as the daemon parsed it.
-/// It parses like a line from the local signal socket.
+/// It parses like a line from the local signal socket. `fired_ns` is when
+/// its hook fired on this machine's monotonic clock, rebased from the age
+/// the host sent; the line's own stamp is the host's clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSignal {
     pub host: String,
     pub line: String,
+    pub fired_ns: Option<u64>,
 }
 
 /// A connection to one sub-host daemon, kept alive across drops. Cheap to
@@ -721,7 +724,13 @@ impl Inner {
                     let _ = out.send(Chunk::Exited(reason)).await;
                 }
             }
-            DaemonFrame::Signal { panel, seq, line } => {
+            DaemonFrame::Signal {
+                panel,
+                seq,
+                line,
+                age_ns,
+            } => {
+                let fired_ns = age_ns.map(|age| crate::signal::mono_ns().saturating_sub(age));
                 let fresh = {
                     let mut state = self.lock();
                     let next = match panel {
@@ -742,6 +751,7 @@ impl Inner {
                     let _ = signals.send(RemoteSignal {
                         host: self.name.clone(),
                         line,
+                        fired_ns,
                     });
                 }
                 {

@@ -60,6 +60,7 @@ pub(crate) fn run(
     panel_id: PanelId,
     kind: TurnKind,
     wants_reply: bool,
+    fired_ns: u64,
 ) -> Result<()> {
     let mut payload_text = String::new();
     std::io::stdin()
@@ -74,6 +75,7 @@ pub(crate) fn run(
     let last_message = extract_last_message(&raw_hook_payload);
 
     let mut signal = TurnSignal::now(session_id, panel_id, kind, last_message, raw_hook_payload);
+    signal.fired_ns = Some(fired_ns);
     signal.wants_reply = wants_reply;
     signal.claude = hook_claude();
     if let Some(path) = signal.transcript_path.as_deref() {
@@ -114,7 +116,7 @@ pub(crate) fn run(
 /// (at most one server can own a conversation). Sockets that fail to connect
 /// (stale files, another user's) are skipped; no socket at all is a quiet
 /// no-op, matching the hook's behaviour on machines with no live caucus.
-pub(crate) fn run_discover(kind: TurnKind) -> Result<()> {
+pub(crate) fn run_discover(kind: TurnKind, fired_ns: u64) -> Result<()> {
     let mut payload_text = String::new();
     std::io::stdin()
         .read_to_string(&mut payload_text)
@@ -123,6 +125,7 @@ pub(crate) fn run_discover(kind: TurnKind) -> Result<()> {
         serde_json::from_str(payload_text.trim()).unwrap_or(serde_json::Value::Null);
     let last_message = extract_last_message(&raw_hook_payload);
     let mut signal = UnboundSignal::now(kind, last_message, raw_hook_payload);
+    signal.fired_ns = Some(fired_ns);
     if let Some(path) = signal.transcript_path.as_deref() {
         signal.sends_taken = sends_taken(path);
     }
@@ -213,6 +216,7 @@ pub(crate) fn run_lifecycle(
     session_id: SessionId,
     panel_id: PanelId,
     hook: LifecycleHook,
+    fired_ns: u64,
 ) -> Result<()> {
     let mut payload_text = String::new();
     std::io::stdin()
@@ -224,6 +228,7 @@ pub(crate) fn run_lifecycle(
         return Ok(());
     };
     let mut signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
+    signal.fired_ns = Some(fired_ns);
     signal.claude = hook_claude();
     send_line(sock_path, &signal)
 }

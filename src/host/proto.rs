@@ -34,8 +34,9 @@ use crate::session::id::{PanelId, SessionId};
 /// names what started its claude as `no_claude` or `{claude: pid}`, where a
 /// build of 4 may send a bare pid, which fails the whole signal. 6: a
 /// `prompt_submit` lifecycle signal, a kind a build of 5 fails to read. 7:
-/// the welcome says whether the host's claude hooks are installed.
-pub const PROTO_VERSION: u32 = 7;
+/// the welcome says whether the host's claude hooks are installed. 8: a
+/// signal carries how long ago its hook fired, on the host's clock.
+pub const PROTO_VERSION: u32 = 8;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's
@@ -266,6 +267,10 @@ pub enum DaemonFrame {
         panel: Option<PanelId>,
         seq: u64,
         line: String,
+        /// How long before this frame was sent its hook fired, by the
+        /// host's monotonic clock: main rebases the fire time onto its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        age_ns: Option<u64>,
     },
     /// The answer to worktree request `req`: the worktree's absolute path on
     /// the host, or why the request failed.

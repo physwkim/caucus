@@ -295,8 +295,13 @@ impl Model {
                     done,
                 });
             }
-            Event::Hook { submitted } => {
-                self.command = None;
+            Event::Hook { submitted, fired } => {
+                if self
+                    .command
+                    .is_some_and(|since| fired.is_some_and(|fired| fired > since))
+                {
+                    self.command = None;
+                }
                 if let Some(enter) = &self.enter
                     && enter.marker.is_some_and(|m| submitted.contains(&m))
                 {
@@ -558,6 +563,10 @@ const KEYS: &[&[u8]] = &[
 ];
 const ADVANCES_MS: &[u64] = &[0, 50, 150, 3_000, 130_000, 700_000];
 
+/// How long before it comes a hook fired: within a step, across one, across
+/// several.
+const FIRED_AGO_MS: &[u64] = &[0, 1, 100, 4_000, 200_000];
+
 fn condition(index: u8) -> Option<SendCondition> {
     let states = |s: &[&str]| SendCondition {
         states: Some(s.iter().map(|s| s.to_string()).collect()),
@@ -599,8 +608,13 @@ enum Gen {
     },
     /// A hook: a submit naming the owed send (0), naming an earlier paste,
     /// late (1), or naming another send (2); or a hook naming none, a Stop
-    /// or a lifecycle hook (3). Any hook may never come.
-    Hook(u8),
+    /// or a lifecycle hook (3). Any hook may never come. It fired `ago` an
+    /// index of [`FIRED_AGO_MS`] before it came, or at an unknown time:
+    /// before or after a `\r` written meanwhile.
+    Hook {
+        which: u8,
+        ago: Option<usize>,
+    },
     Tick,
 }
 
@@ -641,7 +655,8 @@ fn gen_event() -> impl Strategy<Value = Gen> {
         1 => Just(Gen::Pick),
         2 => (0..KEYS.len()).prop_map(|key| Gen::User { key }),
         2 => (0..PASTES.len()).prop_map(|text| Gen::Paste { text }),
-        2 => (0u8..4).prop_map(Gen::Hook),
+        2 => (0u8..4, prop::option::of(0..FIRED_AGO_MS.len()))
+            .prop_map(|(which, ago)| Gen::Hook { which, ago }),
         4 => Just(Gen::Tick),
     ]
 }
@@ -785,7 +800,11 @@ impl Checker {
         let mut command = match event {
             _ if view.presence != Presence::Live => None,
             Event::Broken { .. } | Event::Shutdown => None,
-            Event::Hook { .. } | Event::Interrupt { .. } => None,
+            Event::Interrupt { .. } => None,
+            // Only a hook fired after the command's `\r` ends it.
+            Event::Hook {
+                fired: Some(fired), ..
+            } if command_before.is_some_and(|since| *fired > since) => None,
             _ => command_before.filter(|since| now < *since + COMMAND_LIMIT),
         };
         // Whether any write submitted the line yet in this step, and whether
@@ -799,7 +818,9 @@ impl Checker {
         }
         // A hook submitted the paste whose Enter is owed before anything this
         // step writes.
-        if let Event::Hook { submitted: sends } = event
+        if let Event::Hook {
+            submitted: sends, ..
+        } = event
             && let Some(owed) = self.owed
             && self.pasted[&owed]
                 .marker
@@ -1193,7 +1214,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
             Gen::Paste { text } => Event::Paste {
                 text: PASTES[*text].to_owned(),
             },
-            Gen::Hook(which) => {
+            Gen::Hook { which, ago } => {
                 let marker = match which {
                     0 => model.enter.as_ref().and_then(|e| e.marker),
                     1 => checker
@@ -1206,6 +1227,8 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
                 };
                 Event::Hook {
                     submitted: marker.into_iter().collect(),
+                    fired: ago
+                        .and_then(|ago| now.checked_sub(Duration::from_millis(FIRED_AGO_MS[ago]))),
                 }
             }
         };

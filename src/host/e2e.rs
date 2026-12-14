@@ -555,8 +555,11 @@ async fn a_panel_signal_on_the_host_reaches_main() {
     let mut out = String::new();
     read_until(&mut pty, &mut out, "ready").await;
 
-    // What `caucus signal post` writes for a Stop hook in that panel.
-    let signal = TurnSignal::now(session, panel, TurnKind::Stop, None, serde_json::json!({}));
+    // What `caucus signal post` writes for a Stop hook in that panel, its
+    // hook fired five seconds ago.
+    let mut signal = TurnSignal::now(session, panel, TurnKind::Stop, None, serde_json::json!({}));
+    let fired = crate::signal::mono_ns() - 5_000_000_000;
+    signal.fired_ns = Some(fired);
     let mut post = UnixStream::connect(&paths.signal_sock).await.unwrap();
     let mut line = serde_json::to_string(&signal).unwrap();
     line.push('\n');
@@ -572,6 +575,13 @@ async fn a_panel_signal_on_the_host_reaches_main() {
         ingest(&got.line).unwrap(),
         SignalEvent::Turn(sig) if sig.panel_id == panel && sig.session_id == session
     ));
+    // Rebased from the age the host sent; one clock here, so the stamp comes
+    // back within the link's latency.
+    let rebased = got.fired_ns.expect("the host sends the hook's age");
+    assert!(
+        rebased.abs_diff(fired) < 1_000_000_000,
+        "{rebased} vs {fired}"
+    );
 
     link.close(WAIT).await;
     host.stop().await;
@@ -864,6 +874,7 @@ async fn a_signal_seen_while_the_queue_is_full_is_still_confirmed() {
         panel: Some(panel),
         seq: 0,
         line: "{}".into(),
+        age_ns: None,
     });
     // The load report goes after the signal, so once main holds it, main
     // has dealt with the signal while the queue was still full.

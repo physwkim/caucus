@@ -444,11 +444,11 @@ enum Attachment {
 
 /// Signals for one receiver, kept until main confirms them: a line handed to
 /// a connection that dies goes out again on the next. `lines[0]` is signal
-/// `base`.
+/// `base`, each with when its hook fired on this host's monotonic clock.
 #[derive(Default)]
 struct SignalLog {
     base: u64,
-    lines: VecDeque<String>,
+    lines: VecDeque<(String, Option<u64>)>,
     /// Next to send on the current connection.
     sent: u64,
 }
@@ -458,7 +458,7 @@ impl SignalLog {
         self.base + self.lines.len() as u64
     }
 
-    fn push(&mut self, line: String) {
+    fn push(&mut self, line: (String, Option<u64>)) {
         if self.lines.len() >= SIGNAL_BACKLOG {
             self.lines.pop_front();
             self.base += 1;
@@ -490,10 +490,12 @@ impl SignalLog {
             if !client.has_room() {
                 return false;
             }
+            let (line, fired_ns) = &self.lines[(self.sent - self.base) as usize];
             client.send_now(&DaemonFrame::Signal {
                 panel,
                 seq: self.sent,
-                line: self.lines[(self.sent - self.base) as usize].clone(),
+                line: line.clone(),
+                age_ns: fired_ns.map(|fired| crate::signal::mono_ns().saturating_sub(fired)),
             });
             self.sent += 1;
         }
@@ -1095,7 +1097,7 @@ impl Daemon {
     /// Route a signal posted on this host to the connections of its session.
     fn on_signal(&mut self, event: &SignalEvent) {
         let line = match serde_json::to_string(event) {
-            Ok(line) => line,
+            Ok(line) => (line, event.fired_ns()),
             Err(err) => {
                 warn!(error = %err, "signal does not re-serialise");
                 return;
@@ -1456,10 +1458,17 @@ mod tests {
                 .iter()
                 .all(|f| matches!(f, DaemonFrame::Output { .. }))
         );
-        let DaemonFrame::Signal { panel, seq, line } = &rest[3] else {
+        let DaemonFrame::Signal {
+            panel,
+            seq,
+            line,
+            age_ns,
+        } = &rest[3]
+        else {
             panic!("expected the signal last, got {:?}", rest[3]);
         };
         assert_eq!((*panel, *seq), (Some(id), 0));
+        assert!(age_ns.is_some_and(|age| age < 60_000_000_000), "{age_ns:?}");
         assert!(matches!(
             crate::signal::server::ingest(line).unwrap(),
             SignalEvent::Turn(sig) if sig.panel_id == id

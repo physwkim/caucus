@@ -509,9 +509,17 @@ impl Multiplexer {
     /// Apply a batch from [`Multiplexer::take_remote_signals`], after the PTY
     /// pump. The host released each hook already, so none carries a reply.
     pub fn ingest_remote_signals(&mut self, batch: Vec<RemoteSignal>) {
-        for RemoteSignal { host, line } in batch {
+        for RemoteSignal {
+            host,
+            line,
+            fired_ns,
+        } in batch
+        {
             match crate::signal::server::ingest(&line) {
-                Ok(event) => self.ingest_signal(event, None, Some(&host)),
+                Ok(mut event) => {
+                    event.set_fired_ns(fired_ns);
+                    self.ingest_signal(event, None, Some(&host));
+                }
                 Err(err) => warn!(%host, error = %err, "unreadable sub-host signal"),
             }
         }

@@ -794,16 +794,28 @@ impl Multiplexer {
         self.lanes.get(&panel).is_some_and(Lane::owes_enter)
     }
 
-    /// A hook of `panel`'s claude came, a submit naming the marked sends
-    /// `submitted`: its lane learns the claude is past any local command
-    /// caucus submitted, and which owed paste another key submitted
-    /// ([`Event::Hook`]). Only a Hook-mode panel's hooks reach it.
-    pub(super) fn hook_came(&mut self, panel: PanelId, submitted: &[SendId]) {
+    /// A hook of `panel`'s claude came, fired at `fired_ns` on this
+    /// machine's monotonic clock, a submit naming the marked sends
+    /// `submitted`: its lane learns whether the claude is past a local
+    /// command caucus submitted before the hook fired, and which owed paste
+    /// another key submitted ([`Event::Hook`]). Only a Hook-mode panel's
+    /// hooks reach it.
+    pub(super) fn hook_came(
+        &mut self,
+        panel: PanelId,
+        submitted: &[SendId],
+        fired_ns: Option<u64>,
+    ) {
         if self.hook_mode(panel) && self.lanes.contains_key(&panel) {
+            let fired = fired_ns.and_then(|fired| {
+                let age = crate::signal::mono_ns().saturating_sub(fired);
+                Instant::now().checked_sub(std::time::Duration::from_nanos(age))
+            });
             self.feed(
                 panel,
                 Event::Hook {
                     submitted: submitted.to_vec(),
+                    fired,
                 },
             );
         }
@@ -2857,6 +2869,48 @@ mod tests {
         let (_, _, message) = refused(clear.try_recv().unwrap());
         assert!(message.contains("nothing was written"), "{message}");
         assert!(!settled(&mut mux, id).contains("/clear"));
+        mux.shutdown();
+    }
+
+    /// A Stop that fired before a `/compact`'s `\r`, the previous turn's
+    /// arriving late, leaves the command running: slash commands are still
+    /// refused. Its own `PostCompact`, fired after the `\r`, ends it.
+    #[tokio::test]
+    async fn a_stop_fired_before_a_commands_enter_leaves_it_running() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        let late = crate::signal::mono_ns();
+        let mut compact = send(&mut mux, id, "/compact", true);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(compact.try_recv(), Ok(ControlResponse::Ok));
+
+        let mut stop = crate::signal::TurnSignal::now(
+            mux.session.id,
+            id,
+            crate::signal::TurnKind::Stop,
+            None,
+            serde_json::Value::Null,
+        );
+        stop.fired_ns = Some(late);
+        mux.handle_signal(stop);
+        assert!(mux.command_of(id).is_some(), "ended by a late Stop");
+        let mut clear = send(&mut mux, id, "/clear", true);
+        assert!(matches!(
+            clear.try_recv(),
+            Ok(ControlResponse::Refused { .. })
+        ));
+
+        mux.handle_lifecycle(crate::signal::LifecycleSignal::now(
+            mux.session.id,
+            id,
+            crate::signal::LifecycleKind::PostCompact {
+                trigger: crate::signal::CompactTrigger::Manual,
+            },
+            serde_json::Value::Null,
+        ));
+        assert!(mux.command_of(id).is_none());
         mux.shutdown();
     }
 

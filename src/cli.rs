@@ -789,6 +789,9 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
             discover,
             kind,
         } => {
+            // When the hook fired, before anything is read: a hook ends a
+            // local command only if it fired after that command's Enter.
+            let fired_ns = crate::signal::mono_ns();
             if discover {
                 // No env, no identity: broadcast the payload as an unbound
                 // signal; each live caucus server resolves ownership itself
@@ -804,7 +807,7 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
                 let Some(kind) = kind.turn_kind() else {
                     return Ok(ExitCode::SUCCESS);
                 };
-                crate::signal::post::run_discover(kind)?;
+                crate::signal::post::run_discover(kind, fired_ns)?;
                 return Ok(ExitCode::SUCCESS);
             }
             // clap enforces the three flags whenever --discover is absent.
@@ -821,7 +824,7 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
                 // A lifecycle hook (`PostCompact` / `SessionStart`) posts a
                 // fire-and-forget lifecycle signal; its payload's own
                 // `trigger` / `source` field is read from stdin.
-                crate::signal::post::run_lifecycle(&sock, session_id, panel_id, hook)?;
+                crate::signal::post::run_lifecycle(&sock, session_id, panel_id, hook, fired_ns)?;
                 return Ok(ExitCode::SUCCESS);
             }
             let kind = kind.turn_kind().expect("non-lifecycle kind is a turn kind");
@@ -831,7 +834,7 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
             // claude main panel alone — any other combination of binary ages
             // degrades to today's fire-and-forget post.
             let wants_reply = std::env::var("CAUCUS_HOOK_REPLY").as_deref() == Ok("1");
-            crate::signal::post::run(&sock, session_id, panel_id, kind, wants_reply)?;
+            crate::signal::post::run(&sock, session_id, panel_id, kind, wants_reply, fired_ns)?;
             Ok(ExitCode::SUCCESS)
         }
         SignalCommand::Note {

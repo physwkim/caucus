@@ -406,7 +406,7 @@ impl Multiplexer {
             debug!(panel = %signal.panel_id, "turn signal of a Screen-mode panel; ignored");
             return;
         }
-        self.hook_came(signal.panel_id, &[]);
+        self.hook_came(signal.panel_id, &[], signal.fired_ns);
 
         // A Stop fired while the session still has backgrounded work in flight
         // is a *pause*, not a completion — Claude Code says so on the payload
@@ -607,7 +607,7 @@ impl Multiplexer {
     /// `compact` a compaction also emits — already handled above) is an agent
     /// (re)launch, not a local-command completion — ignored.
     pub fn handle_lifecycle(&mut self, sig: LifecycleSignal) {
-        self.hook_came(sig.panel_id, &[]);
+        self.hook_came(sig.panel_id, &[], sig.fired_ns);
         match sig.kind {
             LifecycleKind::PostCompact {
                 trigger: CompactTrigger::Manual,
@@ -643,6 +643,7 @@ impl Multiplexer {
         panel_id: PanelId,
         prompt_id: Option<String>,
         sends: &[SendId],
+        fired_ns: Option<u64>,
     ) {
         let Some(working) = self
             .panels
@@ -655,7 +656,7 @@ impl Multiplexer {
         if !self.hook_mode(panel_id) {
             return;
         }
-        self.hook_came(panel_id, sends);
+        self.hook_came(panel_id, sends, fired_ns);
         let sent = self.sends.enter(panel_id, sends);
         let prior = self.hooked_turns.remove(&panel_id);
         let interrupted = working

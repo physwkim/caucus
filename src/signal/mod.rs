@@ -108,6 +108,11 @@ pub struct TurnSignal {
     /// not be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends_taken: Vec<SendId>,
+    /// When the hook fired, on this machine's monotonic clock ([`mono_ns`]):
+    /// stamped by `caucus signal post` before it reads anything, and rebased
+    /// onto main's clock for a sub-host's signal. `None` from an older poster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_ns: Option<u64>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -134,6 +139,7 @@ impl TurnSignal {
             wants_reply: false,
             claude: None,
             sends_taken: Vec::new(),
+            fired_ns: Some(mono_ns()),
             raw_hook_payload,
         }
     }
@@ -301,6 +307,9 @@ pub struct LifecycleSignal {
     /// The claude that ran the hook ([`TurnSignal::claude`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<HookClaude>,
+    /// When the hook fired ([`TurnSignal::fired_ns`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_ns: Option<u64>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -319,6 +328,7 @@ impl LifecycleSignal {
             ts: Utc::now(),
             kind,
             claude: None,
+            fired_ns: Some(mono_ns()),
             raw_hook_payload,
         }
     }
@@ -350,6 +360,28 @@ pub enum SignalEvent {
     Lifecycle(LifecycleSignal),
     /// An assignee's report on an A2A task ([`TaskReportSignal`]).
     TaskReport(TaskReportSignal),
+}
+
+impl SignalEvent {
+    /// When the hook that posted it fired, if it is a hook's.
+    pub fn fired_ns(&self) -> Option<u64> {
+        match self {
+            Self::Turn(s) => s.fired_ns,
+            Self::Unbound(s) => s.fired_ns,
+            Self::Lifecycle(s) => s.fired_ns,
+            Self::Note(_) | Self::TaskReport(_) => None,
+        }
+    }
+
+    /// Restamp its fire time onto another machine's clock.
+    pub fn set_fired_ns(&mut self, fired_ns: Option<u64>) {
+        match self {
+            Self::Turn(s) => s.fired_ns = fired_ns,
+            Self::Unbound(s) => s.fired_ns = fired_ns,
+            Self::Lifecycle(s) => s.fired_ns = fired_ns,
+            Self::Note(_) | Self::TaskReport(_) => {}
+        }
+    }
 }
 
 /// `caucus task update` (`docs/design.md` §13.7): a panel's report on a
@@ -407,6 +439,9 @@ pub struct UnboundSignal {
     /// [`TurnSignal`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends_taken: Vec<SendId>,
+    /// When the hook fired ([`TurnSignal::fired_ns`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_ns: Option<u64>,
     /// The raw Claude hook payload, retained verbatim — and re-used by
     /// `record_turn_completed` to heal the manifest's conversation id.
     pub raw_hook_payload: serde_json::Value,
@@ -435,9 +470,24 @@ impl UnboundSignal {
             cwd,
             last_message,
             sends_taken: Vec::new(),
+            fired_ns: Some(mono_ns()),
             raw_hook_payload,
         }
     }
+}
+
+/// This machine's monotonic clock in nanoseconds: what a hook's fire time is
+/// stamped with, comparable only with readings on the same machine.
+pub fn mono_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec for the call to write.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let secs = u64::try_from(ts.tv_sec).unwrap_or_default();
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or_default();
+    secs * 1_000_000_000 + nanos
 }
 
 /// What the runtime tells a waiting main-panel Stop hook to do

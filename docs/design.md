@@ -670,6 +670,12 @@ env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus
 id(§7.11) — 프롬프트 텍스트를 담은 `user` 기록과 턴에 흡수된 `queued_command`
 attachment의 marker 줄에서. 하나도 없거나 읽지 못했으면 필드가 없다.
 
+`fired_ns`: hook이 발화한 때, 그 머신의 monotonic clock(`signal::mono_ns`) 나노초 —
+`caucus signal post`가 무엇을 읽기 전에 찍는다. 같은 머신의 값끼리만 비교된다.
+서브호스트의 신호는 daemon이 보낼 때의 나이(`DaemonFrame::Signal.age_ns`, 링크 프로토콜
+8)를 함께 보내고, main의 링크가 받는 순간 자기 clock으로 옮겨 이 필드를 덮어쓴다. 오차는
+링크 지연이다. 구버전 poster의 줄에는 없다. lifecycle·unbound 신호도 같은 필드를 싣는다.
+
 `transcript_path`는 hook payload의 동명 필드에서 `TurnSignal::now`가 승격한
 값 — agent의 대화 전체가 담긴 JSONL 경로다. main worker는 `list_panels`로
 이 경로를 얻어 터미널 스크래핑 없이 대화를 직접 읽는다. payload에 경로가
@@ -1011,10 +1017,12 @@ fallback 경로에서만 나는 지연이라 수용한다.
    - `HOOK_CLOSED_LOCAL_COMMANDS`(`/compact`·`/clear`) — 턴을 열지 않는다.
      패널은 두 모드 가운데 하나이고 spawn 뒤 바뀌지 않는다. **Hook 모드**(caucus가
      띄운 claude, §7.11)에서는 그것을 제출한 `\r`부터 lane이 커맨드를 돈다고 표시한다
-     (`Lane::command`, 시작 시각). 끝은 넷 가운데 먼저 오는 것이다: 그 claude의
-     아무 hook(자기 lifecycle hook, 제출, Stop — `Event::Hook`), 쓰인 Esc나
-     Ctrl-C, `COMMAND_LIMIT`(10분). 실패하거나 취소된 `/compact`처럼 자기 hook이
-     끝내 오지 않아도 표시는 남지 않는다. **Screen 모드**(codex와 그 밖의 CLI)
+     (`Lane::command`, 시작 시각). 끝은 넷 가운데 먼저 오는 것이다: 그 `\r` 뒤에
+     발화한 그 claude의 아무 hook(자기 lifecycle hook, 제출, Stop — `Event::Hook`의
+     `fired`가 시작 시각보다 늦은 것), 쓰인 Esc나 Ctrl-C, `COMMAND_LIMIT`(10분).
+     `\r` 전에 발화해 늦게 온 hook(앞 턴의 Stop)이나 발화 시각을 모르는 hook은
+     끝내지 않는다. 실패하거나 취소된 `/compact`처럼 자기 hook이 끝내 오지 않아도
+     표시는 남지 않는다. **Screen 모드**(codex와 그 밖의 CLI)
      에서는 커맨드를 추적하지 않고, 어떤 hook도 턴을 닫지 않는다. 묘비는 어디에도 없다.
    - `HOOKLESS_LOCAL_COMMANDS`(`/model`·`/status`·`/cost`·`/help`·`/config`
      ·`/agents`·`/mcp`·… ) — 아무 hook도 오지 않는다. 표시를 남기면 끝낼
@@ -1244,8 +1252,8 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
   send(`now_only`)는 그동안 거부한다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
   때만 쓰고, 차례가 왔을 때 바쁘면 쥐지 않고 거부한다 — 뒤의 send를 막지 않는다.
   hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 hook 모드 패널에서만, 그것을
-  제출한 Enter부터 그 claude의 다음 hook, 쓰인 Esc·Ctrl-C, `COMMAND_LIMIT`(10분)
-  가운데 먼저 오는 것까지 돈다. hook 없는 것은 그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 셋뿐이다: 시작하지 않은 agent(
+  제출한 Enter부터 그 Enter 뒤에 발화한 그 claude의 hook, 쓰인 Esc·Ctrl-C,
+  `COMMAND_LIMIT`(10분) 가운데 먼저 오는 것까지 돈다. hook 없는 것은 그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 셋뿐이다: 시작하지 않은 agent(
   `Spawning`, 또는 bracketed paste가 꺼진 claude에 Enter로 제출하는 줄)에 보낸 send는
   받아들인 때부터 `START_LIMIT`(10분)이 지나면 쓰지 않고 답하고, 사용자가 치는 패널에
   보낸 send는 그 grace가 지나기를 기다리고, 빚진 Enter는 아래 조건부 send 규칙대로
@@ -2121,8 +2129,8 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   재무장), `after_handoff`(경보를 넘기면 `Alarmed`), `queue_tasks`의 `fallback_secs`(창 재설정)만
   쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. lane의
   로컬 커맨드 표시는 `step`만 바꾼다: hook 모드 패널에 hook이 닫는 로컬 커맨드를 제출한
-  `\r`을 쓸 때 켜고, `Event::Hook`(그 claude의 아무 hook — `Multiplexer::hook_came`), 쓰인
-  Esc·Ctrl-C, `COMMAND_LIMIT`, 패널을 잃은 것에 끈다.
+  `\r`을 쓸 때 켜고, 그 `\r` 뒤에 발화한 `Event::Hook`(그 claude의 아무 hook —
+  `Multiplexer::hook_came`), 쓰인 Esc·Ctrl-C, `COMMAND_LIMIT`, 패널을 잃은 것에 끈다.
   Hook 모드 패널의 `\r`은 `apply_write`에서 턴을 열지 않는다. `sends` 기록은 paste가 만들고,
   그것을 받았다고 보고한 Stop, 대화의 변경, `reconcile_lost_turn`만 지우며, `detach_panel`에서
   패널과 함께 사라진다.

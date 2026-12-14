@@ -60,9 +60,10 @@
 //! never holds up the sends behind it. On a claude, whose hooks report its
 //! submits, turns and local commands for life, a hook-closed local command
 //! (`/compact`, `/clear`) caucus submits runs from the `\r` that submits it
-//! until the first of: a hook of its claude ([`Event::Hook`]: its own, a
-//! submit, a Stop), a written Esc or Ctrl-C, or [`COMMAND_LIMIT`]. A
-//! hookless command runs while its picker or dialog is on screen.
+//! until the first of: a hook of its claude that fired after that `\r`
+//! ([`Event::Hook`]: its own, a submit, a Stop), a written Esc or Ctrl-C, or
+//! [`COMMAND_LIMIT`]. A hook whose fire time is unknown ends none. A hookless
+//! command runs while its picker or dialog is on screen.
 //!
 //! **Submits.** A `\r` that submits a line the user typed or recalled opens
 //! its turn ([`Note::Submit`]); one on a line known to be empty opens none.
@@ -264,9 +265,10 @@ pub(crate) enum Event {
     },
     /// A hook of the panel's claude came: a submit naming the marked sends
     /// it took (`submitted`), a Stop, or a lifecycle hook. Its claude is
-    /// past any local command caucus submitted.
+    /// past a local command caucus submitted before the hook `fired`.
     Hook {
         submitted: Vec<SendId>,
+        fired: Option<Instant>,
     },
     Tick,
     /// A write to the panel failed.
@@ -560,7 +562,7 @@ pub(crate) fn step(
         }
         Event::User { bytes } => lane.write_key(None, bytes, now, view, &mut out),
         Event::Paste { text } => lane.user_paste(&text, now, view, &mut out),
-        Event::Hook { submitted } => lane.hook(&submitted, &mut out),
+        Event::Hook { submitted, fired } => lane.hook(&submitted, fired, &mut out),
         Event::Tick | Event::Broken { .. } | Event::Shutdown => {}
     }
     lane.advance(now, view, &mut out);
@@ -938,8 +940,14 @@ impl Lane {
     /// A hook of the panel's claude came: the local command caucus submitted
     /// is over, and a submit naming the marker of the paste whose Enter is
     /// owed took that paste, by another key.
-    fn hook(&mut self, submitted: &[SendId], out: &mut Out) {
-        self.command = None;
+    fn hook(&mut self, submitted: &[SendId], fired: Option<Instant>, out: &mut Out) {
+        // A Stop of the turn before a command, late, fired before its `\r`.
+        if self
+            .command
+            .is_some_and(|since| fired.is_some_and(|fired| fired > since))
+        {
+            self.command = None;
+        }
         if let Some(owed) = self
             .owed
             .take_if(|owed| owed.send.is_some_and(|s| submitted.contains(&s)))
@@ -1382,6 +1390,7 @@ mod tests {
             let (t0, v) = (Instant::now(), view());
             let hook = Event::Hook {
                 submitted: Vec::new(),
+                fired: Some(t0 + Duration::from_millis(1)),
             };
             let esc = Event::User { bytes: vec![0x1b] };
             let ctrl_c = Event::Key {
@@ -1410,6 +1419,26 @@ mod tests {
                 &v,
             );
             assert_eq!(writes.len(), 1, "written once the limit passed");
+            assert_eq!(lane.command(), None);
+        }
+
+        /// A hook ends a running command only if it fired after the
+        /// command's `\r`: one fired before it (a late Stop of the turn
+        /// before) or at an unknown time leaves it running.
+        #[test]
+        fn a_hook_fired_before_a_commands_enter_leaves_it_running() {
+            let (t0, v) = (Instant::now(), view());
+            let hook = |fired| Event::Hook {
+                submitted: Vec::new(),
+                fired,
+            };
+            let before = t0.checked_sub(Duration::from_millis(1));
+            for fired in [before, None, Some(t0)] {
+                let (lane, _, _) = go(running(t0, &v), hook(fired), t0, &v);
+                assert_eq!(lane.command(), Some(t0), "{fired:?}");
+            }
+            let after = Some(t0 + Duration::from_millis(1));
+            let (lane, _, _) = go(running(t0, &v), hook(after), t0, &v);
             assert_eq!(lane.command(), None);
         }
 
