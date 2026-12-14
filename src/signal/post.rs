@@ -263,6 +263,32 @@ pub(crate) fn run_note(
     send_line(sock_path, &note)
 }
 
+/// Post `caucus task update`'s report ([`crate::task_cli`]): one line, like
+/// a note, then wait for the server to close the connection. The server
+/// closes only after it has queued the line, so a report made inside a turn
+/// is on the queue before that turn's Stop signal, and the reminder check
+/// sees it. A server that does not close within
+/// [`TASK_REPORT_QUEUED_TIMEOUT`] still has the line in the socket buffer.
+pub(crate) fn run_task_report(
+    sock_path: &Path,
+    report: &crate::signal::TaskReportSignal,
+) -> Result<()> {
+    use std::io::Read;
+    let mut stream = send_line_on(sock_path, report)?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .context("finish the report line")?;
+    stream
+        .set_read_timeout(Some(TASK_REPORT_QUEUED_TIMEOUT))
+        .context("set the report wait")?;
+    let mut sink = [0u8; 256];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+    Ok(())
+}
+
+/// Longest `caucus task update` waits for the server to take its line.
+const TASK_REPORT_QUEUED_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Run `caucus signal codex-notify` — the codex counterpart of [`run`].
 ///
 /// codex has no `Stop` hook; it invokes its `notify` program on

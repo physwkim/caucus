@@ -531,6 +531,7 @@ impl Multiplexer {
             SignalEvent::Turn(s) => Some(s.panel_id),
             SignalEvent::Note(n) => Some(n.panel_id),
             SignalEvent::Lifecycle(l) => Some(l.panel_id),
+            SignalEvent::TaskReport(r) => Some(r.panel_id),
             SignalEvent::Unbound(_) => None,
         };
         if let Some(panel) = panel
@@ -546,6 +547,7 @@ impl Multiplexer {
             SignalEvent::Unbound(sig) => self.handle_unbound_signal(sig, reply, source),
             SignalEvent::Note(note) => self.handle_note(note),
             SignalEvent::Lifecycle(sig) => self.handle_bound_lifecycle(sig),
+            SignalEvent::TaskReport(report) => self.handle_task_report(report),
         }
     }
 

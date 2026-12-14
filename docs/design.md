@@ -682,6 +682,7 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
 `SignalEvent`로 파싱된다 — turn signal과 note는 shape로 구분되며 충돌할 수
 없다(`kind` 어휘가 서로소이고, `raw_hook_payload` vs `body`로 각자 상대에게
 없는 필드를 요구한다). 따라서 기존 hook 라인은 변경 없이 그대로 파싱된다.
+`caucus task update`의 줄(§13.7)은 `kind` 없이 `report`를 요구하므로 역시 겹치지 않는다.
 
 수신(`Multiplexer::handle_note`)은:
 
@@ -1543,9 +1544,10 @@ caucus signal note [--kind progress|artifact|question] <body>
                                     # sub-agent가 턴 중에 호출 (§7.5). sock/session/
                                     # panel은 CAUCUS_* env에서 기본값
 caucus task update <id> --state <state> [--text <line>] [--artifact <text>]... [--artifact-file <path>]...
-                                    # 맡은 A2A Task를 보고 (§13.7). 제어 소켓의
-                                    # task_update를 CAUCUS_PANEL_ID로 부른다.
-                                    # 거부되면 2, 소켓에 못 닿으면 3
+                                    # 맡은 A2A Task를 보고 (§13.7). signal note처럼
+                                    # signal 소켓에 한 줄(서브호스트도 같다).
+                                    # sock/session/panel은 CAUCUS_* env.
+                                    # 보고가 틀리면 2, 소켓에 못 닿으면 3
 
 caucus mcp-serve --control-sock <p> # main worker용 stdio MCP 서버
                                     # (main worker의 Claude Code가 spawn, 내부용)
@@ -2062,8 +2064,9 @@ custom binding이고 URI는 `urn:caucus:a2a:control-socket:v1`이다(§5.8). TCP
 ```
 
 `state`는 WORKING·INPUT_REQUIRED·AUTH_REQUIRED·COMPLETED·FAILED·REJECTED 중 하나다. `caller`가 그
-Task의 맡은 패널이 아니면 `permission_denied`. `caucus task update`(13.7)가 쓰고, 패널의 도구 통로인
-게이트는 그 패널 id로 보낸다.
+Task의 맡은 패널이 아니면 `permission_denied`. 패널의 도구 통로인 게이트가 그 패널 id로 보낸다.
+`caucus task update`(13.7)는 같은 params(`a2a::store::ReportParams`)를 signal 소켓으로 보낸다. 둘 다
+`ReportParams::decode` 하나로 풀고 `Multiplexer::report_task` 하나로 적용한다.
 
 **오류 매핑** (§5.4):
 
@@ -2151,9 +2154,16 @@ caucus task update <id> --state working|input-required|auth-required|completed|f
     [--text <한 줄>] [--artifact <텍스트>]... [--artifact-file <경로>]...
 ```
 
-호출 패널은 `CAUCUS_PANEL_ID`, 소켓은 `CAUCUS_SESSION_ID`의 제어 소켓이다(`caucus ctl`과 같은 해석).
-`--artifact-file`은 파일 내용을 UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
-제어 소켓은 caucus가 도는 머신에만 있으므로 서브호스트 패널은 이 명령을 쓸 수 없다.
+이 명령은 `caucus signal note`와 같은 통로로 간다: `CAUCUS_SOCK`의 signal 소켓에 한 줄
+`{"session_id","panel_id","ts","report":<task_update params>}`(`signal::TaskReportSignal`)을 쓴다. 서브호스트
+패널의 `CAUCUS_SOCK`은 그 호스트 daemon의 소켓이고, daemon은 다른 신호처럼 번호를 붙여 main에 넘긴다 —
+호스트가 어디든 보고 경로는 하나다. 신호처럼 그 패널이 도는 호스트를 거쳐 온 줄만 받는다. 명령은 줄을
+쓴 뒤 서버가 연결을 닫을 때까지(최대 2초) 기다린다. 서버는 줄을 큐에 넣은 뒤에야 닫으므로, 턴 안에서
+쓴 보고는 그 턴의 Stop 신호보다 먼저 같은 큐에 있고 리마인더 판정이 그것을 본다. 판정 결과는 기다리지
+않으므로 caucus는 거부된 보고를 그 패널에 `[task <id> from caucus] your report was refused: <이유>`
+envelope으로 알린다. 명령이 직접 거부하는 것은 보고 자체가 틀린 경우뿐이다:
+task id 꼴이 아님, 읽을 수 없거나 UTF-8이 아닌 파일, 1 MiB 넘는 줄. `--artifact-file`은 파일 내용을
+UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
 
 **리마인더.** 패널의 턴이 Stop 신호로 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
 Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 끝낸 것이다 — 리마인더 envelope 하나를

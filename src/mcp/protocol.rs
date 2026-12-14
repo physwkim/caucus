@@ -26,10 +26,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::a2a::model::{
-    CancelTaskRequest, GetTaskRequest, ListTasksRequest, Message, PROTOCOL_VERSION, Part,
+    CancelTaskRequest, GetTaskRequest, ListTasksRequest, Message, PROTOCOL_VERSION,
     SendMessageConfiguration, SendMessageRequest, SubscribeToTaskRequest, TaskState,
 };
-use crate::a2a::store::{NewArtifact, Report};
+use crate::a2a::store::{AssigneeReport, ReportParams};
 use crate::config::hosts::LOCAL_HOST;
 use crate::role::spec::AgentCli;
 use crate::session::id::{PanelId, SessionId};
@@ -135,12 +135,7 @@ pub enum A2aCall {
         tenant: String,
     },
     /// `task_update` — the assignee's report (not an A2A method).
-    TaskUpdate {
-        task: String,
-        report: Report,
-        text: Option<String>,
-        artifacts: Vec<NewArtifact>,
-    },
+    TaskUpdate(AssigneeReport),
 }
 
 /// What a conditional `send_keys` requires of its panel: checked when the
@@ -411,42 +406,8 @@ impl ControlRequest {
                 ));
             }
             A2aMethod::TaskUpdate => {
-                #[derive(Deserialize)]
-                struct P {
-                    task: String,
-                    state: TaskState,
-                    #[serde(default)]
-                    text: Option<String>,
-                    #[serde(default)]
-                    artifacts: Vec<NewArtifactParams>,
-                }
-                #[derive(Deserialize)]
-                struct NewArtifactParams {
-                    #[serde(default)]
-                    name: Option<String>,
-                    parts: Vec<Part>,
-                }
-                let p: P = parse(name, params)?;
-                let report = Report::from_state(p.state).ok_or_else(|| {
-                    invalid(format!(
-                        "task_update cannot report {}; an assignee reports working, \
-                         input-required, auth-required, completed, failed or rejected",
-                        p.state.as_str()
-                    ))
-                })?;
-                A2aCall::TaskUpdate {
-                    task: p.task,
-                    report,
-                    text: p.text.filter(|t| !t.is_empty()),
-                    artifacts: p
-                        .artifacts
-                        .into_iter()
-                        .map(|a| NewArtifact {
-                            name: a.name,
-                            parts: a.parts,
-                        })
-                        .collect(),
-                }
+                let params: ReportParams = parse(name, params)?;
+                A2aCall::TaskUpdate(params.decode().map_err(invalid)?)
             }
         };
         Ok(Self::A2a { caller, call })

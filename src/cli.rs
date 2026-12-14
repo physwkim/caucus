@@ -188,11 +188,13 @@ pub enum OutputFormat {
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
     /// Report a task's state, with a one-line status and artifacts. Run by
-    /// the panel's agent from its own shell: the panel and session come
-    /// from the `CAUCUS_*` env caucus injects, so the agent just runs
-    /// `caucus task update <id> --state completed --text "…"`. Exits 2 when
-    /// caucus refuses the report, 3 when its control socket cannot be
-    /// reached.
+    /// the panel's agent from its own shell: the socket, session and panel
+    /// come from the `CAUCUS_*` env caucus injects, so the agent just runs
+    /// `caucus task update <id> --state completed --text "…"`. The report
+    /// goes out on the signal socket like `caucus signal note`, from a
+    /// sub-host too; caucus answers a refused one with a `[task <id> from
+    /// caucus]` message in the panel. Exits 2 when the report itself is wrong,
+    /// 3 when the socket cannot be reached.
     Update {
         /// The task id, from the `[task <id> from …]` message.
         task: String,
@@ -209,12 +211,12 @@ pub enum TaskCommand {
         /// A UTF-8 file sent as a text artifact; repeat for more.
         #[arg(long = "artifact-file")]
         artifact_files: Vec<PathBuf>,
-        /// Control socket path; overrides `--session`.
-        #[arg(long)]
-        sock: Option<PathBuf>,
-        /// Session whose control socket to call (`CAUCUS_SESSION_ID`).
+        /// Path to the caucus turn-signal socket (`CAUCUS_SOCK`).
+        #[arg(long, env = "CAUCUS_SOCK")]
+        sock: PathBuf,
+        /// Session id (`CAUCUS_SESSION_ID`).
         #[arg(long, env = "CAUCUS_SESSION_ID")]
-        session: Option<String>,
+        session: String,
         /// The reporting panel (`CAUCUS_PANEL_ID`).
         #[arg(long, env = "CAUCUS_PANEL_ID")]
         panel: String,
@@ -532,19 +534,25 @@ fn run_mcp_serve(control_sock: &std::path::Path) -> Result<ExitCode> {
 /// `caucus task update <id> --state … [--text …] [--artifact …]… [--artifact-file …]…`.
 fn run_task_update(
     update: crate::task_cli::Update,
-    sock: Option<PathBuf>,
-    session: Option<String>,
+    sock: PathBuf,
+    session: String,
     panel: String,
 ) -> Result<ExitCode> {
-    let Some(sock) = control_sock(sock, session, "caucus task update") else {
+    let (Ok(session_id), Ok(panel_id)) = (SessionId::from_str(&session), PanelId::from_str(&panel))
+    else {
+        eprintln!("caucus task update: invalid --session '{session}' or --panel '{panel}'");
         return Ok(ExitCode::from(EXIT_USER_ERROR));
     };
-    match crate::task_cli::run(&sock, &panel, &update) {
-        Ok(task) => {
-            println!("task {} is {}", task.id, task.status.state.words());
+    match crate::task_cli::run(&sock, session_id, panel_id, &update) {
+        Ok(()) => {
+            println!(
+                "report on task {} sent; caucus answers a refused report with a \
+                 [task {} from caucus] message",
+                update.task, update.task
+            );
             Ok(ExitCode::SUCCESS)
         }
-        Err(crate::task_cli::Failure::Refused(message)) => {
+        Err(crate::task_cli::Failure::Invalid(message)) => {
             eprintln!("caucus task update: {message}");
             Ok(ExitCode::from(EXIT_USER_ERROR))
         }
@@ -1082,6 +1090,8 @@ mod tests {
             "p",
             "--sock",
             "/tmp/c.sock",
+            "--session",
+            "s",
         ])
         .unwrap();
         match cli.command {

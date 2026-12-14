@@ -397,10 +397,53 @@ pub struct Delta {
 }
 
 /// An artifact as an assignee reports it; caucus assigns its id.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewArtifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub parts: Vec<Part>,
+}
+
+/// An assignee's report on the wire, the one shape both ways in carry
+/// (`docs/design.md` §13.7): the control socket's `task_update` params and
+/// the signal line `caucus task update` posts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportParams {
+    pub task: String,
+    pub state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<NewArtifact>,
+}
+
+/// A report caucus can apply: [`ReportParams`] with a state an assignee
+/// may report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssigneeReport {
+    pub task: String,
+    pub report: Report,
+    pub text: Option<String>,
+    pub artifacts: Vec<NewArtifact>,
+}
+
+impl ReportParams {
+    /// The report, or why an assignee cannot make it.
+    pub fn decode(self) -> Result<AssigneeReport, String> {
+        let report = Report::from_state(self.state).ok_or_else(|| {
+            format!(
+                "an assignee cannot report {}; it reports working, input-required, \
+                 auth-required, completed, failed or rejected",
+                self.state.as_str()
+            )
+        })?;
+        Ok(AssigneeReport {
+            task: self.task,
+            report,
+            text: self.text.filter(|t| !t.is_empty()),
+            artifacts: self.artifacts,
+        })
+    }
 }
 
 /// An instruction the assignee has not been sent yet.

@@ -280,6 +280,20 @@ pub enum SignalEvent {
     Unbound(UnboundSignal),
     /// A session-lifecycle event ([`LifecycleSignal`]).
     Lifecycle(LifecycleSignal),
+    /// An assignee's report on an A2A task ([`TaskReportSignal`]).
+    TaskReport(TaskReportSignal),
+}
+
+/// `caucus task update` (`docs/design.md` §13.7): a panel's report on a
+/// task it was handed. It rides the signal socket like a note, so a panel
+/// on a sub-host reports through its daemon exactly as a local one does.
+/// The required `report` member is what routes a line here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskReportSignal {
+    pub session_id: SessionId,
+    pub panel_id: PanelId,
+    pub ts: DateTime<Utc>,
+    pub report: crate::a2a::store::ReportParams,
 }
 
 /// A turn-completion signal posted **without** panel identity

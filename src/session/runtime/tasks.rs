@@ -17,11 +17,12 @@ use crate::a2a::model::{
     AgentCapabilities, AgentCard, AgentInterface, AgentSkill, BINDING_URI, ListTasksResponse,
     PROTOCOL_VERSION, Part, SendMessageResponse, StreamResponse, Task,
 };
-use crate::a2a::store::{Delta, Principal, TaskError, TaskId, TaskInfo};
+use crate::a2a::store::{AssigneeReport, Delta, Principal, TaskError, TaskId, TaskInfo};
 use crate::agent::lane_event::LaneEventKind;
 use crate::mcp::protocol::{A2aCall, ControlResponse, ErrorCode, SendCondition};
 use crate::role::spec::ReportsVia;
 use crate::session::id::PanelId;
+use crate::signal::TaskReportSignal;
 
 /// Panel states a task envelope may be typed into: never over a chooser.
 const ENVELOPE_STATES: [&str; 2] = ["idle", "working"];
@@ -657,25 +658,52 @@ impl Multiplexer {
                 let panel = self.live_tenant(Some(&tenant))?;
                 Ok(Now(a2a_response(self.agent_card(panel))))
             }
-            A2aCall::TaskUpdate {
-                task,
-                report,
-                text,
-                artifacts,
-            } => {
+            A2aCall::TaskUpdate(report) => {
                 let Principal::Panel(panel) = by else {
                     return Err(Refusal::new(
                         ErrorCode::PermissionDenied,
                         "task_update is the assignee's report: pass its panel id as `caller`",
                     ));
                 };
-                let delta = self
-                    .tasks
-                    .report(&task, panel, report, text, artifacts, now)?;
-                let task = delta.task_id;
-                self.apply_task_delta(delta);
+                let task = self.report_task(panel, report)?;
                 Ok(Now(a2a_response(self.task_copy(task))))
             }
+        }
+    }
+
+    /// Apply `panel`'s report: the one path both the control socket's
+    /// `task_update` and the `caucus task update` signal line take.
+    fn report_task(&mut self, panel: PanelId, r: AssigneeReport) -> Result<TaskId, Refusal> {
+        let delta = self
+            .tasks
+            .report(&r.task, panel, r.report, r.text, r.artifacts, Utc::now())?;
+        let task = delta.task_id;
+        self.apply_task_delta(delta);
+        Ok(task)
+    }
+
+    /// A report `caucus task update` posted on the signal socket, here or
+    /// through a sub-host. Its poster is gone by now, so a refusal is told to
+    /// the panel as a `[task <id> from caucus]` message.
+    pub(super) fn handle_task_report(&mut self, signal: TaskReportSignal) {
+        let panel = signal.panel_id;
+        let raw = signal.report.task.clone();
+        let outcome = signal
+            .report
+            .decode()
+            .map_err(|message| Refusal::new(ErrorCode::InvalidRequest, message))
+            .and_then(|report| self.report_task(panel, report));
+        let Err(Refusal { message, .. }) = outcome else {
+            return;
+        };
+        warn!(%panel, task = %raw, %message, "task report refused");
+        match raw.parse::<TaskId>() {
+            Ok(task) => {
+                let body =
+                    format!("your report was refused: {message}. Nothing changed on the task.");
+                self.outbox.notice(panel, envelope(task, "caucus", &body));
+            }
+            Err(_) => warn!(%panel, task = %raw, "task report names no task id; dropped"),
         }
     }
 
@@ -1041,12 +1069,12 @@ mod tests {
         }
 
         fn update(task: &str, report: Report) -> A2aCall {
-            A2aCall::TaskUpdate {
+            A2aCall::TaskUpdate(AssigneeReport {
                 task: task.into(),
                 report,
                 text: Some(format!("{report:?}")),
                 artifacts: Vec::new(),
-            }
+            })
         }
 
         impl Panels {
@@ -1126,7 +1154,7 @@ mod tests {
             assert!(rx.try_recv().is_err(), "the reply resumed working");
             p.now(
                 Some(worker),
-                A2aCall::TaskUpdate {
+                A2aCall::TaskUpdate(AssigneeReport {
                     task: id.clone(),
                     report: Report::Completed,
                     text: Some("done".into()),
@@ -1134,7 +1162,7 @@ mod tests {
                         name: Some("report.md".into()),
                         parts: vec![Part::text("# result")],
                     }],
-                },
+                }),
             );
             let task = task_of(rx.try_recv().unwrap());
             assert_eq!(task.status.state, TaskState::Completed);
@@ -1827,6 +1855,63 @@ mod tests {
                 "{notice}"
             );
             assert!(!notice.contains("caucus task update"), "{notice}");
+            mux.shutdown();
+        }
+
+        fn report_line(
+            mux: &Multiplexer,
+            panel: PanelId,
+            task: TaskId,
+            state: TaskState,
+        ) -> crate::signal::SignalEvent {
+            crate::signal::SignalEvent::TaskReport(TaskReportSignal {
+                session_id: mux.session.id,
+                panel_id: panel,
+                ts: Utc::now(),
+                report: crate::a2a::store::ReportParams {
+                    task: task.to_string(),
+                    state,
+                    text: Some("done".into()),
+                    artifacts: Vec::new(),
+                },
+            })
+        }
+
+        /// `caucus task update` on the signal socket reports like
+        /// `task_update`; a refusal goes back to the panel as a message,
+        /// and a line from a host the panel does not run on is dropped.
+        #[tokio::test]
+        async fn a_report_on_the_signal_socket_is_applied_or_told_back() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let other = agent(&mut mux, "other");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+
+            let line = report_line(&mux, worker, task, TaskState::Working);
+            mux.ingest_signal(line, None, Some("sub-1"));
+            let state = |mux: &Multiplexer| mux.tasks.get(&task.to_string()).unwrap().state;
+            assert_eq!(state(&mux), TaskState::Submitted, "wrong host: dropped");
+
+            let line = report_line(&mux, other, task, TaskState::Completed);
+            mux.ingest_signal(line, None, None);
+            assert_eq!(state(&mux), TaskState::Submitted, "not the assignee");
+            let notice = mux.outbox.notices[&other].front().unwrap().clone();
+            assert!(
+                notice.starts_with(&format!(
+                    "[task {task} from caucus] your report was refused:"
+                )),
+                "{notice}"
+            );
+
+            let line = report_line(&mux, worker, task, TaskState::Completed);
+            mux.ingest_signal(line, None, None);
+            assert_eq!(state(&mux), TaskState::Completed);
+            assert!(!mux.outbox.notices.contains_key(&worker));
+            let line = report_line(&mux, worker, task, TaskState::Failed);
+            mux.ingest_signal(line, None, None);
+            assert_eq!(state(&mux), TaskState::Completed, "final");
+            assert!(mux.outbox.notices[&worker][0].contains("refused"));
             mux.shutdown();
         }
 

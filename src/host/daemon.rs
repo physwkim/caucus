@@ -1099,6 +1099,7 @@ impl Daemon {
             SignalEvent::Turn(s) => Some((s.session_id, s.panel_id)),
             SignalEvent::Note(n) => Some((n.session_id, n.panel_id)),
             SignalEvent::Lifecycle(l) => Some((l.session_id, l.panel_id)),
+            SignalEvent::TaskReport(r) => Some((r.session_id, r.panel_id)),
             SignalEvent::Unbound(_) => None,
         };
         match target {

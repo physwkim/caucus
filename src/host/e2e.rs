@@ -564,6 +564,51 @@ async fn a_panel_signal_on_the_host_reaches_main() {
     host.stop().await;
 }
 
+/// `caucus task update` in a panel on the host posts to the daemon's
+/// signal socket, and the report reaches main like any other signal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_report_on_the_host_reaches_main() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = test_paths(&tmp);
+    let mut host = TestDaemon::start(&paths).await;
+    let session = SessionId::new();
+    let (link, mut signals) = link(&paths, session);
+    link.wait_connected(WAIT).await.unwrap();
+    let panel = PanelId::new();
+    let mut pty = link
+        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, false)
+        .unwrap();
+    let mut out = String::new();
+    read_until(&mut pty, &mut out, "ready").await;
+
+    let update = crate::task_cli::Update {
+        task: uuid::Uuid::new_v4().to_string(),
+        state: crate::a2a::model::TaskState::Completed,
+        text: Some("done".into()),
+        artifacts: vec!["result".into()],
+        files: Vec::new(),
+    };
+    let task = update.task.clone();
+    let sock = paths.signal_sock.clone();
+    tokio::task::spawn_blocking(move || crate::task_cli::run(&sock, session, panel, &update))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let got = tokio::time::timeout(WAIT, signals.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.host, "sub-1");
+    assert!(matches!(
+        ingest(&got.line).unwrap(),
+        SignalEvent::TaskReport(r) if r.panel_id == panel && r.report.task == task
+    ));
+
+    link.close(WAIT).await;
+    host.stop().await;
+}
+
 /// A daemon that restarted has none of the old panels; re-attaching one
 /// reports it gone instead of leaving main waiting on it.
 #[tokio::test(flavor = "multi_thread")]
