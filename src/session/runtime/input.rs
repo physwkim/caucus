@@ -1113,6 +1113,7 @@ impl Multiplexer {
         {
             warn!(panel = %panel_id, error = %err, "withdrawn turn manifest write failed");
         }
+        self.watch_past_withdrawn_turn(panel_id);
     }
 
     /// Single owner of lane-event appends for a live panel (Invariant I-2).

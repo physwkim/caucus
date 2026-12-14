@@ -1245,7 +1245,9 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
   Esc까지 모두)는 줄을 통째로 사용자에게 넘긴다: send는 `Unsubmitted`로 답하고, lane은
   `Note::Dropped`를 내어 그 marker 기록을 지우고 그 paste가 연 턴을 닫고, 그 paste가
   무장한 watch를 거둔다 — 그 watch만, id로(`WatchId`): main이 그 뒤 `queue_tasks`로
-  설정한 watch는 새 id를 받아 main의 것이 되므로 남는다. Ctrl-C는 줄을
+  설정한 watch는 새 id를 받아 main의 것이 되므로 남되, 그 시작 표시가 거둔 턴 뒤로
+  옮겨져(`watch_past_withdrawn_turn`) 그 턴의 어떤 것도 결과로 읽지 않는다 — 쉬는
+  패널에 건 watch처럼 곧 출력 없이 정착한다. Ctrl-C는 줄을
   지우고 send를 `Interrupted`로 답하며 같은 note를 낸다. 선택 메뉴가 떠 있는 동안의
   키는 메뉴에 답하고 줄은 그대로 둔다. Enter 없는 send는 쓴 글을 사용자에게 넘긴다.
   키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다. 사용자가 친 글 위에는 붙인다: send는

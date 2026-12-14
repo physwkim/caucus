@@ -705,6 +705,19 @@ impl Multiplexer {
         }
     }
 
+    /// The panel's turn was withdrawn, its prompt never submitted: a watch
+    /// still on it that has not settled reads nothing of that turn.
+    pub(super) fn watch_past_withdrawn_turn(&mut self, panel: PanelId) {
+        let mark = self.panel_turn_mark(panel);
+        if let Some(w) = self
+            .watches
+            .iter_mut()
+            .find(|w| w.panel == panel && w.settled.is_none())
+        {
+            w.turn_start = mark;
+        }
+    }
+
     /// Whether a live watch still owes the main worker this panel's result.
     /// A panel whose watch was delivered reads `false` — delivery removes the
     /// watch — so the next prompt re-arms it
@@ -2513,6 +2526,35 @@ mod tests {
         mux.manifests.insert(id, manifest);
         crate::session::runtime::test_support::input_up(mux, id);
         id
+    }
+
+    /// A watch main configured on a worker whose prompt the user then took
+    /// reads nothing of the turn that prompt opened and that was withdrawn.
+    #[tokio::test]
+    async fn a_watch_main_kept_reads_nothing_of_a_withdrawn_turn() {
+        use crate::session::runtime::input::{PastedTurn, Submission};
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = push_cat_panel(&mut mux, "main", PanelState::Working);
+        mux.main_panel_id = Some(main);
+        let worker = push_claude_panel(&mut mux, "worker", PanelState::Idle);
+
+        let opened = mux.open_turn(worker, Submission::Work);
+        let turns = mux.panels[1].capture().total_turns();
+        let pasted = PastedTurn {
+            turn: Some(turns),
+            watch: opened.watch,
+        };
+        mux.pasted_turn.insert(worker, pasted);
+        let mode = Some(ReadPanelMode::SinceLastTurn);
+        mux.queue_tasks(worker, Vec::new(), mode, None, None);
+        mux.withdraw_pasted_turn(worker);
+        assert_eq!(mux.panels[1].state(), PanelState::Idle);
+        mux.poll_worker_watches();
+
+        let w = &mux.watches[watch_of(&mux, worker)];
+        assert!(w.captured.is_empty(), "{:?}", w.captured);
+        mux.shutdown();
     }
 
     /// A codex worker's notify reports its message without ending its turn;
