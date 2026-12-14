@@ -224,9 +224,9 @@ pub struct Multiplexer {
     /// many carried it: the running turn's own and those queued behind it.
     hooked_turns: HashMap<PanelId, input::HookedTurn>,
     /// Prompts caucus pasted into a submit-hooked panel, opening their turns,
-    /// whose submit hook has not arrived: the submit carrying one is that
+    /// whose submit hook has not arrived: the submit holding one is that
     /// send's, not a prompt caucus has not seen.
-    sent_prompts: HashMap<PanelId, Vec<input::SentPrompt>>,
+    written_sends: HashMap<PanelId, input::WrittenSends>,
     /// Per-panel evidence for lost-turn reconciliation
     /// ([`Multiplexer::poll_lost_turns`], [`input::LostTurnProbe`]). Only
     /// panels currently `Working` carry an entry; it is dropped when the panel
@@ -480,7 +480,7 @@ impl Multiplexer {
                 outstanding_prompts: HashMap::new(),
                 submit_hooked: HashSet::new(),
                 hooked_turns: HashMap::new(),
-                sent_prompts: HashMap::new(),
+                written_sends: HashMap::new(),
                 lost_turn_probe: HashMap::new(),
                 main_stranded_last_nudge: None,
                 layout_mode,

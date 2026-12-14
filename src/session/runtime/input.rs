@@ -151,12 +151,76 @@ impl LostTurnProbe {
     }
 }
 
-/// Pastes a written Enter submitted on a submit-hooked panel, in
-/// [`submitted_form`], and what their turn was opened as, until their
-/// submit binds them ([`Multiplexer::bind_submit`]).
-pub(super) struct SentPrompt {
-    pub(super) text: String,
+/// The sends caucus wrote to a panel that no submit has bound yet, oldest
+/// first ([`Multiplexer::bind_submit`]). A send is the pastes one Enter
+/// submits. A panel not on its submit hooks keeps one only while its Enter
+/// is owed, for the submit that may put it on them: once written, its `\r`
+/// is the panel's count.
+#[derive(Default)]
+pub(super) struct WrittenSends {
+    /// The panel's turn: one more each time one opens on it.
+    turn: u64,
+    next_id: u64,
+    sends: Vec<WrittenSend>,
+}
+
+pub(super) struct WrittenSend {
+    pub(super) id: u64,
+    /// The pastes, in [`submitted_form`].
+    form: String,
+    /// What their turn was opened as.
     pub(super) kind: Submission,
+    /// The panel's turn when the first of them was written.
+    turn: u64,
+}
+
+impl WrittenSends {
+    pub(super) fn opened_turn(&mut self) {
+        self.turn += 1;
+    }
+
+    /// Write `form`, opening its turn as `kind`, into the send whose Enter
+    /// is `owed`, or as a new send. Returns the send's id.
+    pub(super) fn write(&mut self, owed: Option<u64>, form: &str, kind: Submission) -> u64 {
+        if let Some(send) = owed.and_then(|id| self.sends.iter_mut().find(|s| s.id == id)) {
+            send.form.push_str(form);
+            if kind == Submission::Work {
+                send.kind = Submission::Work;
+            }
+            return send.id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sends.push(WrittenSend {
+            id,
+            form: form.to_string(),
+            kind,
+            turn: self.turn,
+        });
+        id
+    }
+
+    /// Take the oldest send a submitted `prompt`, in [`submitted_form`],
+    /// contains: one send to a submit. A prompt that came without its text
+    /// takes the oldest whose Enter is written, not the one `owed`.
+    pub(super) fn bind(&mut self, prompt: Option<&str>, owed: Option<u64>) -> Option<WrittenSend> {
+        let at = self.sends.iter().position(|s| match prompt {
+            Some(prompt) => prompt.contains(s.form.as_str()),
+            None => Some(s.id) != owed,
+        })?;
+        Some(self.sends.remove(at))
+    }
+
+    pub(super) fn forget(&mut self, id: u64) {
+        self.sends.retain(|s| s.id != id);
+    }
+
+    /// The turn open now was lost: the sends written before it opened
+    /// belong to it or to earlier turns, and no submit will bind them.
+    pub(super) fn lost_turn(&mut self) {
+        let turn = self.turn;
+        self.sends.retain(|s| s.turn >= turn);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,9 +761,9 @@ impl Multiplexer {
     /// Claude took a prompt on `panel_id` (`UserPromptSubmit`) into the turn
     /// `prompt_id` names. The first puts the panel on its hooks: from then on
     /// its `\r`s count nothing, and what they counted is dropped. A prompt
-    /// carrying a send's text is that send's, whose paste opened its turn
-    /// (again, if a Stop closed it before the send's `\r`); any other is one
-    /// caucus has not seen, which opens one. Under a `prompt_id` new to a
+    /// holding a send's text is that send's ([`Multiplexer::bind_submit`]),
+    /// whose paste opened its turn (again, if a Stop closed it before the
+    /// send's `\r`); any other is one caucus has not seen, which opens one. Under a `prompt_id` new to a
     /// running turn, that turn ended without a Stop, interrupted, so its
     /// capture closes.
     pub(super) fn handle_prompt_submit(
@@ -931,7 +995,9 @@ impl Multiplexer {
         self.lost_turn_probe.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);
-        self.sent_prompts.remove(&panel_id);
+        if let Some(sends) = self.written_sends.get_mut(&panel_id) {
+            sends.lost_turn();
+        }
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
@@ -1167,6 +1233,9 @@ impl Multiplexer {
         let opened = matches!(panel.state(), PanelState::Spawning | PanelState::Idle);
         if opened {
             let _ = lifecycle::transition(panel, PanelState::Working);
+            if let Some(sends) = self.written_sends.get_mut(&panel_id) {
+                sends.opened_turn();
+            }
             // The phase starts here, so its effect is timed: from now when the
             // `\r` went inline, from once no Enter is owed otherwise.
             let generation = panel.grid().generation();
