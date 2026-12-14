@@ -1922,14 +1922,16 @@ mod tests {
             screen(mux, id)
         }
 
+        /// A Stop of `panel` that reports every send submitted to it taken.
         fn stop(mux: &mut Multiplexer, panel: PanelId) {
-            let signal = TurnSignal::now(
+            let mut signal = TurnSignal::now(
                 mux.session.id,
                 panel,
                 TurnKind::Stop,
                 None,
                 serde_json::Value::Null,
             );
+            signal.sends_taken = mux.sends.entered(panel);
             mux.handle_signal(signal);
         }
 
@@ -2187,7 +2189,6 @@ mod tests {
 
             stop(&mut mux, worker);
             assert_eq!(state(&mux), PanelState::Idle);
-            assert!(!mux.outstanding_prompts.contains_key(&worker));
             mux.shutdown();
         }
 

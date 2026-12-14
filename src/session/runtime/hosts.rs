@@ -799,6 +799,40 @@ mod tests {
         }
     }
 
+    /// A claude is not started on a sub-host whose caucus hooks are not
+    /// installed: the spawn is refused with the host's reason.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claude_is_not_started_on_a_host_without_its_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let there = host_tmp.path().join("checkout");
+        init_repo(tmp.path());
+        init_repo(&there);
+        let paths = crate::host::HostPaths {
+            claude_dir: Some(host_tmp.path().join("bare-claude-config")),
+            ..test_paths(&host_tmp)
+        };
+        let mut daemon = TestDaemon::start(&paths).await;
+        let mut mux = mux(&tmp);
+        mux.connect_host(HostConfig {
+            dir: there,
+            ..socket_host("box", paths.control_sock.clone())
+        });
+        until("box to connect", || mux.remote_target("box").is_ok()).await;
+
+        let err = error_of(spawn_on(&mut mux, "box"));
+        assert!(
+            err.contains("cannot start claude for role 'reviewer'"),
+            "{err}"
+        );
+        assert!(err.contains("on host"), "{err}");
+        assert!(err.contains("caucus init --install-hook"), "{err}");
+        assert!(mux.panels().is_empty());
+        mux.shutdown();
+        mux.close_hosts().await;
+        daemon.stop().await;
+    }
+
     /// A panel spawned on a sub-host names that host from its manifest's
     /// first write: the lane events it publishes and the manifest on disk.
     /// Spawning needs a real agent CLI; the test is skipped when none is on

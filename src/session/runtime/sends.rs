@@ -90,4 +90,16 @@ impl SendBook {
     pub(super) fn forget(&mut self, panel: PanelId) {
         self.0.remove(&panel);
     }
+
+    /// The sends of `panel` submitted and not yet reported taken.
+    #[cfg(test)]
+    pub(super) fn entered(&self, panel: PanelId) -> Vec<SendId> {
+        self.0.get(&panel).map_or_else(Vec::new, |records| {
+            records
+                .iter()
+                .filter(|r| r.state == State::Entered)
+                .map(|r| r.id)
+                .collect()
+        })
+    }
 }

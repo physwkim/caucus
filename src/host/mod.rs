@@ -48,6 +48,9 @@ pub struct HostPaths {
     /// host. An unbound hook's broadcast (`caucus signal post --discover`)
     /// posts to the default one too.
     pub signal_sock: PathBuf,
+    /// The Claude Code config this host's claude panels run their hooks
+    /// from: `~/.claude`. `None` when `$HOME` is not set.
+    pub claude_dir: Option<PathBuf>,
 }
 
 /// Bytes a Unix socket address holds for its path, the closing NUL included.
@@ -72,6 +75,7 @@ impl HostPaths {
             control_sock: control_sock.unwrap_or_else(|| state_dir.join("daemon.sock")),
             signal_sock: signal_sock.unwrap_or_else(|| state_dir.join("signal.sock")),
             state_dir,
+            claude_dir: crate::hook::home_claude_dir(),
         };
         for sock in [&paths.control_sock, &paths.signal_sock] {
             let len = sock.as_os_str().len();

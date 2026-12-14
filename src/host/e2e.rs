@@ -54,11 +54,15 @@ impl TestDaemon {
     }
 }
 
+/// A daemon's paths in `tmp`, its claude panels' hooks installed there.
 pub(crate) fn test_paths(tmp: &tempfile::TempDir) -> HostPaths {
+    let claude_dir = tmp.path().join("claude");
+    crate::init::install_claude_hook(&claude_dir).unwrap();
     HostPaths {
         state_dir: tmp.path().join("state"),
         control_sock: tmp.path().join("ctl").join("daemon.sock"),
         signal_sock: tmp.path().join("signal.sock"),
+        claude_dir: Some(claude_dir),
     }
 }
 
@@ -723,6 +727,7 @@ fn fake_welcome() -> String {
         signal_sock: "/nonexistent".into(),
         session_dir: "/nonexistent".into(),
         panels: Vec::new(),
+        claude_hooks: Ok(()),
     }))
 }
 

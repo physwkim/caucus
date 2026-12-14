@@ -86,8 +86,8 @@ enum SignalOwner {
     /// A claude the panel's agent started: dropped.
     Nested,
     /// The hook could not tell, or the panel's agent is not known: its turn
-    /// signals count for the panel, but its `SessionStart` moves no
-    /// conversation and its submit is dropped.
+    /// signals and submits count for the panel, but its `SessionStart` moves
+    /// no conversation.
     Unproven,
 }
 
@@ -132,9 +132,8 @@ impl Multiplexer {
 
     /// Ingest a lifecycle signal, under the same rule as
     /// [`Self::handle_bound_signal`]. Only the panel's own claude, proven,
-    /// can put it on its submit hooks or, by its `SessionStart`, move it to
-    /// another conversation: `/clear` began one, a resume continued one, or
-    /// the panel had none recorded.
+    /// can by its `SessionStart` move it to another conversation: `/clear`
+    /// began one, a resume continued one, or the panel had none recorded.
     pub(super) fn handle_bound_lifecycle(&mut self, sig: LifecycleSignal) {
         let owner = self.signal_owner(sig.panel_id, sig.claude);
         if owner == SignalOwner::Nested {
@@ -146,15 +145,7 @@ impl Multiplexer {
             return;
         }
         if let LifecycleKind::PromptSubmit { prompt_id, sends } = sig.kind {
-            if owner == SignalOwner::Panel {
-                self.handle_prompt_submit(sig.panel_id, prompt_id, &sends);
-            } else {
-                debug!(
-                    panel = %sig.panel_id,
-                    claude = ?sig.claude,
-                    "submit of a claude not proven the panel's own; dropped"
-                );
-            }
+            self.handle_prompt_submit(sig.panel_id, prompt_id, &sends);
             return;
         }
         if owner == SignalOwner::Panel
@@ -189,11 +180,6 @@ impl Multiplexer {
         if matched_by == UnboundMatch::Lineage {
             self.log_lineage_claim(panel_id, &sig);
         }
-        // Its hooks lost the panel's env, so its submits cannot reach caucus:
-        // the panel counts its `\r`s again.
-        if self.submit_hooked.remove(&panel_id) {
-            self.hooked_turns.remove(&panel_id);
-        }
         let wants_reply = Some(panel_id) == self.main_panel_id;
         let bound = TurnSignal {
             session_id: self.session.id,
@@ -204,7 +190,7 @@ impl Multiplexer {
             transcript_path: sig.transcript_path,
             wants_reply,
             claude: None,
-            sends_taken: Vec::new(),
+            sends_taken: sig.sends_taken,
             raw_hook_payload: sig.raw_hook_payload,
         };
         self.handle_signal_with_reply(bound, if wants_reply { reply } else { None });
@@ -950,29 +936,32 @@ mod tests {
         env_stop(mux, panel, claude, payload)
     }
 
-    /// A claude the panel runs submits under the panel's env too: that puts
-    /// nothing on hooks, so the panel still counts its `\r`s, and the second
-    /// of two keeps it working past the first's Stop.
+    /// A claude the panel runs submits and stops under the panel's env too:
+    /// neither opens nor ends the panel's turn.
     #[tokio::test]
-    async fn a_nested_claudes_submit_leaves_the_panel_counting() {
+    async fn a_nested_claudes_hooks_leave_the_panel_alone() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = panel_with_known_id(&mut mux, "conv-main");
-        mux.note_prompt_delivered(id);
-        mux.note_prompt_delivered(id);
+        mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Idle;
         let (own, nested) = claudes();
 
         mux.ingest_signal(env_submit(&mux, id, nested, "n1"), None, None);
-        mux.ingest_signal(env_stop_main(&mux, id, own), None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.ingest_signal(env_submit(&mux, id, own, "p1"), None, None);
         assert_eq!(state_of(&mux, id), PanelState::Working);
+        mux.ingest_signal(env_stop_main(&mux, id, nested), None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        mux.ingest_signal(env_stop_main(&mux, id, own), None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
         mux.shutdown();
     }
 
-    /// A submit whose claude the hook could not prove the panel's own puts
-    /// nothing on hooks, on a claude panel or a codex one, nor does a proven
-    /// one on a panel not known to run claude: each stays counting.
+    /// A submit whose claude the hook could not prove the panel's own counts
+    /// for a claude panel, as its Stop does; on a codex panel or one not
+    /// known to run claude no submit opens a turn, proven or not.
     #[tokio::test]
-    async fn only_a_proven_own_submit_of_a_claude_panel_puts_it_on_hooks() {
+    async fn a_submit_counts_only_for_a_claude_panel() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let (own, _) = claudes();
@@ -989,33 +978,64 @@ mod tests {
         mux.manifests.insert(codex, mf);
         let unknown = push_cat_panel(&mut mux, "worker", PanelState::Working);
 
-        for (id, claude) in [(claude, None), (codex, None), (unknown, own)] {
-            mux.note_prompt_delivered(id);
-            mux.note_prompt_delivered(id);
-            mux.ingest_signal(env_submit(&mux, id, claude, "p1"), None, None);
-            mux.ingest_signal(env_stop_main(&mux, id, claude), None, None);
-            assert_eq!(state_of(&mux, id), PanelState::Working);
+        for (id, hook, opens) in [
+            (claude, None, true),
+            (codex, None, false),
+            (codex, own, false),
+            (unknown, own, false),
+        ] {
+            mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Idle;
+            mux.ingest_signal(env_submit(&mux, id, hook, "p1"), None, None);
+            let state = if opens {
+                PanelState::Working
+            } else {
+                PanelState::Idle
+            };
+            assert_eq!(state_of(&mux, id), state, "{hook:?}");
+            mux.ingest_signal(env_stop_main(&mux, id, hook), None, None);
+            assert_eq!(state_of(&mux, id), PanelState::Idle, "{hook:?}");
         }
         mux.shutdown();
     }
 
-    /// A Stop that reaches caucus without the panel's env means its submits
-    /// cannot either: the panel counts its `\r`s again.
+    /// A Stop that reaches caucus without the panel's env reports the sends
+    /// its transcript shows taken, as a bound one does: the send it took is
+    /// done, and the one still owed keeps the turn open.
     #[tokio::test]
-    async fn an_unbound_stop_returns_the_panel_to_counting() {
+    async fn an_unbound_stop_takes_the_sends_it_reports() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = panel_with_known_id(&mut mux, "conv-known");
         let cwd = mux.session.repo_path.clone();
         let (own, _) = claudes();
         mux.ingest_signal(env_submit(&mux, id, own, "p1"), None, None);
-        mux.note_prompt_delivered(id);
-        assert!(!mux.outstanding_prompts.contains_key(&id));
+        use crate::session::id::SendId;
+        let (taken, queued) = (SendId::new(), SendId::new());
+        for send in [taken, queued] {
+            mux.sends.paste(
+                id,
+                send,
+                crate::session::runtime::input::Submission::Work,
+                0,
+            );
+        }
+        mux.sends.enter(id, &[taken, queued]);
 
-        mux.handle_unbound_signal(unbound_stop("conv-known", None, &cwd), None, None);
+        let mut stop = unbound_stop("conv-known", None, &cwd);
+        stop.sends_taken = vec![taken];
+        mux.handle_unbound_signal(stop, None, None);
+        assert_eq!(mux.sends.entered(id), [queued]);
+        assert_eq!(
+            state_of(&mux, id),
+            PanelState::Working,
+            "the queued send's turn"
+        );
+
+        let mut stop = unbound_stop("conv-known", None, &cwd);
+        stop.sends_taken = vec![queued];
+        mux.handle_unbound_signal(stop, None, None);
+        assert!(mux.sends.entered(id).is_empty());
         assert_eq!(state_of(&mux, id), PanelState::Idle);
-        mux.note_prompt_delivered(id);
-        assert_eq!(mux.outstanding_prompts.get(&id), Some(&1));
         mux.shutdown();
     }
 
@@ -1035,7 +1055,6 @@ mod tests {
         mux.ingest_signal(env_stop_main(&mux, main, own), Some(tx), None);
         assert!(rx.try_recv().is_ok(), "the notice rides the Stop");
         assert_eq!(state_of(&mux, main), PanelState::Working);
-        assert!(!mux.outstanding_prompts.contains_key(&main));
 
         mux.ingest_signal(env_stop_main(&mux, main, own), None, None);
         assert_eq!(state_of(&mux, main), PanelState::Idle);
@@ -1045,8 +1064,8 @@ mod tests {
     /// `claude -p /clear` run inside a panel starts a conversation from its
     /// own pid, which moves nothing. The panel's own `/clear` moves it to the
     /// new conversation as its `SessionStart` arrives, with no `SessionEnd`
-    /// before it and no transcript to read. Without submit hooks the hook
-    /// closes no turn: the screen does.
+    /// before it and no transcript to read. The hook closes no turn: claude
+    /// submitted none for the `/clear`.
     #[tokio::test]
     async fn only_the_panels_own_clear_moves_its_conversation() {
         let tmp = TempDir::new().unwrap();
@@ -1152,11 +1171,10 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A codex panel runs no Claude conversation: a Claude hook's Stop under
-    /// its env is a `claude` codex started, even one started from no other
-    /// claude, while codex's own notify (from no claude) settles it.
+    /// A codex panel is in Screen mode: no Stop ends its turn, a Claude
+    /// hook's under its env nor codex's own notify.
     #[tokio::test]
-    async fn a_claude_hook_does_not_count_for_a_codex_panel() {
+    async fn no_stop_ends_a_codex_panels_turn() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = push_cat_panel(&mut mux, "worker", PanelState::Working);
@@ -1177,7 +1195,7 @@ mod tests {
 
         let notify = serde_json::json!({ "type": "agent-turn-complete", "thread-id": "t-1" });
         mux.ingest_signal(env_stop(&mux, id, None, notify), None, None);
-        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
         mux.shutdown();
     }
 

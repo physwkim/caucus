@@ -403,6 +403,10 @@ pub struct UnboundSignal {
     pub cwd: Option<PathBuf>,
     /// The agent's final assistant message, as on [`TurnSignal`].
     pub last_message: Option<String>,
+    /// The caucus sends the transcript shows claude took, as on
+    /// [`TurnSignal`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends_taken: Vec<SendId>,
     /// The raw Claude hook payload, retained verbatim — and re-used by
     /// `record_turn_completed` to heal the manifest's conversation id.
     pub raw_hook_payload: serde_json::Value,
@@ -430,6 +434,7 @@ impl UnboundSignal {
             transcript_path,
             cwd,
             last_message,
+            sends_taken: Vec::new(),
             raw_hook_payload,
         }
     }

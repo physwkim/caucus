@@ -437,6 +437,7 @@ impl CopiedDaemon {
             state_dir: dir.join("state"),
             control_sock: dir.join("ctl").join("daemon.sock"),
             signal_sock: dir.join("signal.sock"),
+            claude_dir: None,
         };
         let child = Command::new(&bin)
             .args(["host", "serve", "--state-dir"])

@@ -33,8 +33,9 @@ use crate::session::id::{PanelId, SessionId};
 /// speaking another version instead of misreading its frames. 5: a signal
 /// names what started its claude as `no_claude` or `{claude: pid}`, where a
 /// build of 4 may send a bare pid, which fails the whole signal. 6: a
-/// `prompt_submit` lifecycle signal, a kind a build of 5 fails to read.
-pub const PROTO_VERSION: u32 = 6;
+/// `prompt_submit` lifecycle signal, a kind a build of 5 fails to read. 7:
+/// the welcome says whether the host's claude hooks are installed.
+pub const PROTO_VERSION: u32 = 7;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's
@@ -208,6 +209,9 @@ pub struct HostInfo {
     /// This session's panels here, exited or not. A resumed main re-adopts
     /// a running one instead of starting it again.
     pub panels: Vec<HostPanel>,
+    /// Whether caucus's claude hooks are installed for the daemon's user, or
+    /// why not: a claude panel is started here only when they are.
+    pub claude_hooks: Result<(), String>,
 }
 
 /// A panel the welcome lists.

@@ -868,6 +868,12 @@ impl Daemon {
                 hostname: self.hostname.clone(),
                 machine_id: self.machine_id.clone(),
                 home: std::env::var_os("HOME").map(PathBuf::from),
+                claude_hooks: self
+                    .paths
+                    .claude_dir
+                    .as_deref()
+                    .ok_or_else(|| "$HOME is not set".to_owned())
+                    .and_then(crate::hook::check_installed),
                 caucus_bin: self.caucus_bin.clone(),
                 signal_sock: self.paths.signal_sock.clone(),
                 session_dir,
@@ -1391,6 +1397,7 @@ mod tests {
                 state_dir: tmp.path().join("state"),
                 control_sock: tmp.path().join("unused.sock"),
                 signal_sock: tmp.path().join("unused-signal.sock"),
+                claude_dir: None,
             },
             chores_done,
         );

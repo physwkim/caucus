@@ -30,18 +30,15 @@ pub struct CaucusMcp {
 
 /// codex turn-completion wiring for one panel.
 ///
-/// codex has no equivalent of claude's `Stop` hook (the turn-signal mechanism
-/// in `docs/design.md` §7), so without this a codex panel never reports its
-/// turn as done: caucus would keep it `Working` forever and its watch would
-/// report it only through the stall alarm. codex *does* invoke a `notify`
-/// program on `agent-turn-complete`, passing the event JSON as a trailing
-/// argument (verified empirically — `-c notify=[...]` is honoured in the
-/// interactive TUI mode caucus drives over a PTY). caucus registers
-/// `caucus signal codex-notify` as that program, baking this panel's signal
-/// socket, session, and panel id into the argv so the short-lived notify
-/// process can post the *same* `TurnSignal{Stop}` the claude Stop hook posts —
-/// landing both backends on one turn-completion owner (`handle_signal`). Set
-/// for every codex panel (`build_command`); unused by the claude backend.
+/// codex invokes a `notify` program on `agent-turn-complete`, passing the
+/// event JSON as a trailing argument (verified empirically — `-c notify=[...]`
+/// is honoured in the interactive TUI mode caucus drives over a PTY). caucus
+/// registers `caucus signal codex-notify` as that program, baking this panel's
+/// signal socket, session, and panel id into the argv so the short-lived
+/// notify process posts the `TurnSignal{Stop}` the claude Stop hook posts. A
+/// codex panel is in Screen mode (`docs/design.md` §7.11): that Stop changes
+/// no turn, which its screen ends. Set for every codex panel
+/// (`build_command`); unused by the claude backend.
 #[derive(Debug, Clone)]
 pub struct CodexNotify {
     pub caucus_bin: PathBuf,
@@ -526,11 +523,9 @@ fn codex_args(
         );
     }
     // Turn-completion signalling: codex invokes this `notify` program on
-    // `agent-turn-complete` with the event JSON appended as a final argument.
-    // `caucus signal codex-notify` parses that JSON and posts the same
-    // `TurnSignal{Stop}` claude's Stop hook posts, so a codex panel settles to
-    // `Idle` the moment its turn ends (see [`CodexNotify`]). The program path
-    // and args are TOML strings; codex parses the `-c` value as a TOML array.
+    // `agent-turn-complete` with the event JSON appended as a final argument
+    // (see [`CodexNotify`]). The program path and args are TOML strings;
+    // codex parses the `-c` value as a TOML array.
     if let Some(n) = notify {
         args.push("-c".into());
         let mut v = OsString::from("notify=[\"");
@@ -1171,8 +1166,7 @@ mod tests {
     /// Every codex panel gets turn-completion wiring: codex has no Stop hook,
     /// so caucus registers `caucus signal codex-notify` as codex's `notify`
     /// program via `-c notify=[...]`, baking in the panel's signal socket,
-    /// session, and panel id. This is what lets a codex panel settle to `Idle`
-    /// when its turn ends instead of hanging `Working` until the round fallback.
+    /// session, and panel id.
     #[test]
     fn codex_argv_registers_the_turn_completion_notify() {
         let mut r = role();

@@ -175,40 +175,15 @@ pub struct Multiplexer {
     /// this tracks prompts caucus answered *for* it under its pre-authorized
     /// [`crate::mcp::protocol::SelectionPolicy`].
     auto_answered: HashMap<PanelId, u64>,
-    /// Prompts caucus delivered to a panel whose own turn has not closed yet.
-    ///
-    /// A prompt submitted while the panel's turn is already open does not start
-    /// a turn: the agent CLI queues it and runs it after the current one. caucus
-    /// would otherwise have no record of it at all — `begin_turn` no-ops on an
-    /// open turn and `arm_worker_watch` no-ops on a watched panel — so the
-    /// *earlier* turn's Stop looked like the queued prompt's boundary: the panel
-    /// went `Idle`, its watch latched (Invariant I-9), and main was handed the
-    /// earlier turn's output as the queued prompt's answer while the queued
-    /// prompt had not run. Delivery then spent the watch, so the queued prompt's
-    /// real result was never reported at all.
-    ///
-    /// Symmetric accounting through one owner each: incremented only by
-    /// the write of a `\r` that submits a prompt ([`lane::Note::Submit`], in
-    /// `apply_write`) and its hook-reply sibling; decremented only by
-    /// [`Multiplexer::consume_outstanding_prompt`] at a real turn boundary. A
-    /// non-zero remainder means the panel is *between* queued prompts, not
-    /// between turns — the boundary re-opens a capture turn and keeps the panel
-    /// `Working`, so the watch cannot latch until the last queued prompt ends.
-    ///
-    /// Kept only for panels not in `submit_hooked`.
-    outstanding_prompts: HashMap<PanelId, u32>,
-    /// Panels whose own claude's `UserPromptSubmit` hook has reached caucus.
-    /// Its hooks report every turn of theirs: a submit opens one caucus did
-    /// not, and a Stop ends it unless a send of `sends` it submitted is
-    /// still to run, so their `\r`s count nothing. Every other panel (codex, a
-    /// claude whose hooks predate the submit hook or lost the panel's env)
-    /// counts its `\r`s.
-    submit_hooked: HashSet<PanelId>,
-    /// The `prompt_id` a submit-hooked panel's submits last carried.
+    /// The Claude Code config a claude panel started here runs its hooks
+    /// from (`~/.claude`): a claude is started only when caucus's hooks are
+    /// installed there ([`crate::hook::check_installed`]).
+    claude_dir: Option<PathBuf>,
+    /// The `prompt_id` a Hook-mode panel's submits last carried.
     hooked_turns: HashMap<PanelId, String>,
     /// The marked sends caucus pasted to claude panels that no Stop has
-    /// reported claude took. While one submitted is left on a submit-hooked
-    /// panel, the panel is working: claude runs it as a turn to come.
+    /// reported claude took. While one submitted is left, the panel is
+    /// working: claude runs it as a turn to come.
     sends: sends::SendBook,
     /// Per-panel evidence for lost-turn reconciliation
     /// ([`Multiplexer::poll_lost_turns`], [`input::LostTurnProbe`]). Only
@@ -462,8 +437,7 @@ impl Multiplexer {
                 notified_blockers: HashMap::new(),
                 pending_notices: VecDeque::new(),
                 auto_answered: HashMap::new(),
-                outstanding_prompts: HashMap::new(),
-                submit_hooked: HashSet::new(),
+                claude_dir: crate::hook::home_claude_dir(),
                 hooked_turns: HashMap::new(),
                 sends: sends::SendBook::default(),
                 lost_turn_probe: HashMap::new(),

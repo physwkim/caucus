@@ -329,7 +329,7 @@ fn lock_settings(claude_dir: &Path) -> Result<std::fs::File> {
 /// concurrent installs serialize instead of racing: the second reads what the
 /// first wrote, finds its hook already present, and returns
 /// [`HookInstall::AlreadyPresent`] without touching the file.
-fn install_claude_hook(claude_dir: &Path) -> Result<(PathBuf, HookInstall)> {
+pub(crate) fn install_claude_hook(claude_dir: &Path) -> Result<(PathBuf, HookInstall)> {
     let hook_script = hook_script_path(claude_dir);
     let hooks_dir = hook_script.parent().expect("hook script has a parent dir");
     std::fs::create_dir_all(hooks_dir)

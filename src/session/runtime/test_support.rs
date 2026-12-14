@@ -12,12 +12,16 @@ pub(crate) fn area() -> Rect {
 
 /// Build a multiplexer rooted in a temp dir. The tokio runtime is needed
 /// because `SignalServer::bind` and `CleanupQueue::spawn` call
-/// `tokio::spawn`.
+/// `tokio::spawn`. Its claude panels run their hooks from a Claude Code
+/// config in the temp dir, where caucus's hooks are installed.
 pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
     let session = Session::new("test", tmp.path().to_path_buf());
     let config = Config::load(tmp.path()).unwrap();
-    let (mux, _signal, _control) =
+    let (mut mux, _signal, _control) =
         Multiplexer::new(session, config, area(), 'a', LaunchMode::Fresh).unwrap();
+    let claude_dir = tmp.path().join(".claude-config");
+    crate::init::install_claude_hook(&claude_dir).unwrap();
+    mux.claude_dir = Some(claude_dir);
     mux
 }
 

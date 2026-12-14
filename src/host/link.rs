@@ -1287,6 +1287,7 @@ mod tests {
             signal_sock: "/nonexistent".into(),
             session_dir: "/nonexistent".into(),
             panels: Vec::new(),
+            claude_hooks: Ok(()),
         };
         let checkout = |dir: &str| Checkout {
             dir: dir.into(),

@@ -282,6 +282,26 @@ impl Multiplexer {
             }
         };
 
+        // A claude runs in Hook mode for life: its hooks must report its
+        // submits, turns and local commands from its first byte.
+        if agent_cli.unwrap_or(spec.agent_cli) == AgentCli::Claude {
+            let hooks = match &remote {
+                None => self
+                    .claude_dir
+                    .as_deref()
+                    .ok_or_else(|| "$HOME is not set".to_owned())
+                    .and_then(crate::hook::check_installed),
+                Some(target) => target
+                    .info
+                    .claude_hooks
+                    .clone()
+                    .map_err(|why| format!("on host {}: {why}", target.info.hostname)),
+            };
+            if let Err(why) = hooks {
+                anyhow::bail!("cannot start claude for role '{role}': {why}");
+            }
+        }
+
         let count = self.role_counts.entry(role.to_string()).or_insert(0);
         *count += 1;
         let agent_name = format!("{role}-{count}");
@@ -640,8 +660,6 @@ impl Multiplexer {
         self.screen_scan_cache.remove(&panel_id);
         self.checked_branch_tips.remove(&panel_id);
         self.compose_since.remove(&panel_id);
-        self.outstanding_prompts.remove(&panel_id);
-        self.submit_hooked.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);
         self.sends.forget(panel_id);
         self.lost_turn_probe.remove(&panel_id);
@@ -1013,6 +1031,26 @@ mod tests {
         let restarted = mux.restart_panel(id).unwrap();
         assert_eq!(mux.manifests[&restarted].model.as_deref(), Some("sonnet"));
         mux.shutdown();
+    }
+
+    /// A claude is not started where caucus's hooks are not installed: its
+    /// turns would be the screen's guess for life.
+    #[tokio::test]
+    async fn a_claude_without_caucus_hooks_is_not_started() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        mux.claude_dir = Some(tmp.path().join("bare-claude-config"));
+        let err = format!(
+            "{:#}",
+            mux.spawn_panel("reviewer", None, None, None).unwrap_err()
+        );
+        assert!(
+            err.contains("cannot start claude for role 'reviewer'"),
+            "{err}"
+        );
+        assert!(err.contains("caucus init --install-hook"), "{err}");
+        assert!(mux.panels().is_empty());
+        assert!(!mux.role_counts.contains_key("reviewer"));
     }
 
     /// A role naming an MCP config file that is not there fails its spawn

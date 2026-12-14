@@ -14,7 +14,7 @@
 | 2 | 실행 모델 = **caucus 자체 멀티플렉서**. 장기 실행 풀스크린 TUI 프로세스. agent는 caucus가 관리하는 **패널별 PTY**에서 도는 `claude` / `codex` CLI 프로세스. tmux / zellij 의존 없음 — 둘은 분석 레퍼런스(kodex 적재)일 뿐. |
 | 3 | VT 레이어 = **공개 크레이트** (경로 B-i): `vte`(escape-sequence 파서) + `portable-pty`(PTY 관리) + `ratatui`(패널 레이아웃·렌더). caucus가 직접 짜는 것은 grid `vte::Perform` 구현(~2-4k LOC) 하나뿐이며 zellij `zellij-server/src/panes/grid.rs`를 라인 단위 레퍼런스로 쓴다. zellij 크레이트 통째 vendor는 기각 — grid가 `output`/`tab`/`ui`/`route`/`screen`/`thread_bus` + `zellij-utils` ~140k LOC와 결합되어 깨끗한 추출 불가. |
 | 4 | **main worker** = caucus 패널 중 하나에서 도는 주(主) 에이전트(Claude Code). 사용자가 직접 대화한다. main은 작업을 sub-task로 분해해 — 간단한 건 자기 패널에서 직접 처리하고, 병렬화 이득이 있는 건 **caucus MCP 서버**의 21개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait` / `delegate` / `task_reply` / `task_cancel` / `task_get` / `task_list`)로 sub-agent 패널을 띄워 분배·관리·병합한다. 구 'CEO' 명칭은 폐기 — 수동적 보스가 아니라 직접 일하며 sub-agent를 지휘하는 메인 워커. main 백엔드 CLI는 `--agent-cli claude\|codex`로 선택한다(기본 `claude`). codex를 고르면 caucus MCP 서버를 `-c mcp_servers.caucus.command/args/tool_timeout_sec`로 등록한다 — codex에는 `--mcp-config`가 없고 `[mcp_servers.<name>]` config로만 MCP를 받기 때문(claude는 `--mcp-config`를 쓴다). 어느 백엔드든 동일한 21개 툴로 sub-agent를 지휘한다. |
-| 5 | 턴 완료 신호 = Claude `Stop` hook이 **caucus 실행 프로세스의 소켓에 post**한다. 파일 sentinel(`*.sentinel.json`) + 폴링 watcher는 폐기. codex에는 Stop hook이 없으므로 codex 패널마다 `-c notify=[caucus, "signal", "codex-notify", …]`를 주입한다 — codex는 `agent-turn-complete`에 그 program을 호출하며 이벤트 JSON을 마지막 argv로 붙인다(실측 검증). `caucus signal codex-notify`가 그 JSON을 파싱해 claude Stop hook과 **동일한 `TurnSignal{Stop}`을 같은 소켓에 post**하므로, 두 백엔드가 단일 턴-완료 소유자(`handle_signal`)로 수렴한다. 이게 없으면 codex 패널은 영원히 `Working`으로 남아 그 워커는 정체 경보로만 main에 알려진다. |
+| 5 | 턴 완료 신호 = Claude `Stop` hook이 **caucus 실행 프로세스의 소켓에 post**한다. 파일 sentinel(`*.sentinel.json`) + 폴링 watcher는 폐기. codex에는 Stop hook이 없으므로 codex 패널마다 `-c notify=[caucus, "signal", "codex-notify", …]`를 주입한다 — codex는 `agent-turn-complete`에 그 program을 호출하며 이벤트 JSON을 마지막 argv로 붙인다(실측 검증). `caucus signal codex-notify`가 그 JSON을 파싱해 claude Stop hook과 동일한 `TurnSignal{Stop}`을 같은 소켓에 post한다. codex 패널은 Screen 모드라 그 Stop은 턴을 바꾸지 않고, 턴은 화면이 닫는다(§7.11). |
 | 6 | "라운드" 개념은 **폐지** — 파일 안건 broadcast + `response-*.md` 수집도, 여러 패널을 한 묶음으로 기다리는 배리어도 없다. main이 패널에 라이브로 키를 입력하면 caucus가 그 워커를 감시하고, §5의 턴 완료 신호로 **워커별로** 결과를 되돌린다(main이 바쁜 동안 정착한 워커들은 메시지 하나로 함께 간다). |
 | 7 | Role 정의: `~/.caucus/roles.toml` (전역) + `<repo>/.caucus/roles.toml` (프로젝트 오버라이드, 우선). |
 | 8 | 실행 단계 worktree per role 유지. Agent manifest 위치: `<repo>/.caucus/sessions/<session_id>/agents/<agent_id>.{md,json}`. `.gitignore`에 `.caucus/` 추가 권장. |
@@ -1002,22 +1002,20 @@ fallback 경로에서만 나는 지연이라 수용한다.
 2. **send_keys 분류(방어선)** — `send_keys(enter=true)`의 제출 텍스트 첫
    토큰이 로컬 슬래시 커맨드면 `note_prompt_delivered`를 건너뛴다. 이건
    미관 문제가 아니다: `note_prompt_delivered`는 capture turn을 열고 패널을
-   `Working`으로 올리며 **worker watch를 arm하고** outstanding prompt를
-   센다. 즉 분류에 실패하면 그 커맨드가 *작업으로 등록*되어, 재조정 뒤 그
+   `Working`으로 올리며 **worker watch를 arm한다**. 즉 분류에 실패하면 그 커맨드가 *작업으로 등록*되어, 재조정 뒤 그
    phantom watch가 정착해 **커맨드 자기 화면을 워커의 완료 보고로 main에
    배달**한다(실측: 워커 패널 `/model` → `watches=1` → main에 가짜 리포트).
 
    커맨드는 **무엇이 닫아주느냐**로 두 종류다
    (`classify_local_slash_command`):
    - `HOOK_CLOSED_LOCAL_COMMANDS`(`/compact`·`/clear`) — 턴을 열지 않는다.
-     패널은 두 모드 가운데 하나이고 섞지 않는다. **hook 모드**(제출 hook 패널,
-     §7.11)에서는 그것을 제출한 `\r`부터 lane이 커맨드를 돈다고 표시한다
+     패널은 두 모드 가운데 하나이고 spawn 뒤 바뀌지 않는다. **Hook 모드**(caucus가
+     띄운 claude, §7.11)에서는 그것을 제출한 `\r`부터 lane이 커맨드를 돈다고 표시한다
      (`Lane::command`, 시작 시각). 끝은 넷 가운데 먼저 오는 것이다: 그 claude의
      아무 hook(자기 lifecycle hook, 제출, Stop — `Event::Hook`), 쓰인 Esc나
      Ctrl-C, `COMMAND_LIMIT`(10분). 실패하거나 취소된 `/compact`처럼 자기 hook이
-     끝내 오지 않아도 표시는 남지 않는다. **화면 모드**(그 밖의 모든 패널,
-     lifecycle hook은 있어도 제출 hook이 없는 claude 포함)에서는 커맨드를
-     추적하지 않고, lifecycle hook은 턴을 닫지 않는다. 묘비는 어디에도 없다.
+     끝내 오지 않아도 표시는 남지 않는다. **Screen 모드**(codex와 그 밖의 CLI)
+     에서는 커맨드를 추적하지 않고, 어떤 hook도 턴을 닫지 않는다. 묘비는 어디에도 없다.
    - `HOOKLESS_LOCAL_COMMANDS`(`/model`·`/status`·`/cost`·`/help`·`/config`
      ·`/agents`·`/mcp`·… ) — 아무 hook도 오지 않는다. 표시를 남기면 끝낼
      hook이 없으니 **표시를 남기지 않는다**.
@@ -1052,8 +1050,8 @@ fallback 경로에서만 나는 지연이라 수용한다.
    커맨드 계열과 유실 Stop을, main·워커 가리지 않고 한 번에 닫는다.
 
    재조정 owner `reconcile_lost_turn`은 **결과를 지어내지 않는다**: phantom
-   capture turn을 닫고, 그 패널의 `outstanding_prompts`를 비우고(phantom
-   프롬프트는 영영 Stop을 안 내므로), `Working → Idle`로 내린 뒤
+   capture turn을 닫고, 그 턴이 열리기 전에 paste한 send 기록을 버리고
+   (`SendBook::lost_turn`), `Working → Idle`로 내린 뒤
    `manifest::record_turn_reconciled`로 `TurnReconciled` lane event를 남긴다.
    `TurnCompleted`가 아니라 별도 이벤트인 이유: caucus는 idle을 *추론*했을 뿐
    턴 완료를 *관측*하지 않았으므로 타임라인이 완료를 주장해선 안 된다. I-2대로
@@ -1122,9 +1120,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
     manifest·lane event 스트림·round 어디에도 닿지 않는다.
   - `Panel`: manifest가 claude 패널로 적고 `started_by`가 `no_claude`. 패널의 신호다.
   - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
-    읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 턴 신호는 패널의 것으로
-    세지만, `SessionStart`는 대화를 옮기지 않고 제출 신호는 패널을 hook으로 옮기지
-    않는다(버린다).
+    읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 턴 신호와 제출 신호는
+    패널의 것으로 세지만, `SessionStart`는 대화를 옮기지 않는다.
 - **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
   자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
   pid(놓치거나 wrapper가 claude를 다시 띄우면 낡는다)도 아니다. 증거는 신호를 낸
@@ -1166,7 +1163,7 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 ### 7.11 제출 신호 (UserPromptSubmit) — 턴은 claude가 센다
 
 **문제**: caucus는 자기가 쓰거나 넘긴 `\r`로 프롬프트 제출을 세 왔다
-(`outstanding_prompts`, I-9). 그런데 `\r`은 제출이 아닐 수 있고(선택 메뉴의 답,
+(I-9). 그런데 `\r`은 제출이 아닐 수 있고(선택 메뉴의 답,
 빈 Enter, 줄바꿈 키), 제출이어도 턴 하나와 짝지어지지 않는다. 같은 카운터에서
 세 번 연속 리뷰가 Enter 회계의 엣지를 찾았다.
 
@@ -1203,9 +1200,17 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   동안에도, 선택 메뉴에서도 `?2004l`을 쓰지 않았고 Stop과 메뉴에서 `?2004h`를 다시
   썼다.
 
-**규칙**: 패널 자신의 claude로 증명된(§7.10의 `Panel`) 제출 신호가 처음 오면 그
-패널은 hook으로 옮긴다(`submit_hooked`). `Unproven`·`Nested`의 제출은 버린다 —
-codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
+**규칙**: 패널의 모드는 spawn 때 정해지고 바뀌지 않는다(`Multiplexer::hook_mode`).
+caucus가 띄운 claude는 첫 바이트부터 caucus의 hook을 돌리므로 Hook 모드다: caucus는
+claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고(`hook::check_installed` —
+스크립트가 실행 가능하고 `settings.json`이 hook 이벤트마다 현재 명령을 돌리는지;
+서브호스트는 welcome의 `claude_hooks`로 알린다), 없으면 spawn을 거부한다
+(`caucus init --install-hook`). hook을 `--settings`로 넘기지 않으므로 설치된 hook과
+겹쳐 한 이벤트가 두 번 오는 일이 없다. codex와 다른 CLI는 Screen 모드다: 어떤
+hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,
+턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상
+경로다). Hook 모드 패널에서는 패널 자신의 claude로 증명되지 않은(§7.10의 `Unproven`)
+제출도 그 Stop처럼 패널의 것으로 세고, `Nested`의 것은 버린다. Hook 모드에서:
 
 - **send는 스스로를 밝힌다**: claude가 `user` 기록에 프롬프트로 남길 줄이면,
   그리고 그때만 caucus는 send에 marker를 달고 기록한다. claude 패널(manifest의
@@ -1260,14 +1265,13 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   실은 제출 신호만이 말한다.
 - **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
   id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 다른 키가 그것을
-  제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음) — 패널을 hook에 올리는
-  첫 제출도 같다. 없으면 Enter는 빚진 채 남는다: 그 paste는 아직 입력창에 있다.
+  제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음). 없으면 Enter는 빚진 채 남는다: 그 paste는 아직 입력창에 있다.
   그리고 제출이 여는 턴의 종류를 정한다: caucus가 아는 send의 종류(작업 프롬프트가
   task envelope을 이긴다), 아는 것이 없으면 사용자의 턴이다. 제출은 send를 소비하지
   않는다 — claude는 큐에 넣는 프롬프트도 넣는 순간 제출하므로, 받아 돌렸다는 것은
   Stop의 transcript만 말한다.
-- **send 기록**(`SendBook`): 기록은 paste할 때 생기고(hook 여부와 상관없이
-  claude 패널마다), 상태는 둘이다. `Pasted`는 Enter를 아직 쓰지 않은 것,
+- **send 기록**(`SendBook`): 기록은 claude 패널에 paste할 때 생기고, 상태는
+  둘이다. `Pasted`는 Enter를 아직 쓰지 않은 것,
   `Entered`는 caucus가 쓴 `\r`이 그 paste를 쓴 그대로 제출했거나 제출 신호가 그
   marker를 실은 것이다. 포기한 Enter
   (`ENTER_HOLD_LIMIT`이 지난)의 send는 `Pasted`로 남고, 뒤에 다른 키가
@@ -1298,17 +1302,18 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
 - 로컬 커맨드의 lifecycle close는 턴도 상태도 건드리지 않는다 — claude가 그
   커맨드에 턴을 열지 않았다. hook-reply 배달이 이은 턴은 다음 Stop이 닫는다.
 
-**경로 선택**: 제출 신호를 본 적 없는 패널(codex, 이 hook이 없는 구버전 설치)은
-I-9의 `\r` 카운터 그대로다. env 없는 Stop(§7.8)이 hook 패널로 해석되면 그
-패널은 카운터로 돌아간다 — 그 패널의 제출 신호는 env 없이 올 수 없다(unbound
-경로는 lifecycle 신호를 싣지 않는다).
+**모드는 고르지 않는다**: spawn 때 정해진 모드 그대로다(위 규칙). env 없는
+Stop(§7.8)이 Hook 모드 패널로 해석되면 그 Stop도 transcript에서 읽은
+`sends_taken`을 싣고 env를 지닌 Stop처럼 처리된다. 그 패널의 제출 신호는 env 없이
+오지 않으므로(unbound 경로는 lifecycle 신호를 싣지 않는다) 사용자가 친 프롬프트는
+턴을 열지 못하고, 화면이 그 턴을 본다.
 
 **알려진 한계**
 
-- codex와 제출 hook이 없는 설치는 카운터 경로에 남는다. codex 0.175에는
-  `UserPromptSubmit`/`Stop` hook이 있지만 `codex exec`에서 `-c hooks.*`로는
-  발화하지 않아 검증하지 못했다.
-- env를 잃은 re-host 패널은 첫 unbound Stop에서 카운터로 돌아간다.
+- codex는 Screen 모드다: 턴은 화면이 닫고, notify의 `last_message`는 쓰지 않는다
+  (보고는 화면 capture다). codex 0.175에는 `UserPromptSubmit`/`Stop` hook이 있지만
+  `codex exec`에서 `-c hooks.*`로는 발화하지 않아 검증하지 못했다.
+- caucus의 hook이 설치되지 않은 호스트에서는 claude를 띄우지 않는다.
 - 손으로 친 `!cmd` 셸 줄은 제출 신호가 없어 hook 패널에서 `Working`으로 잡히지
   않는다. caucus send의 `!` 줄은 paste가 턴을 연다.
 - background task 알림이 연 턴은 marker가 없어 사용자의 턴으로 열린다.
@@ -1522,13 +1527,12 @@ snake_case와 동일, 테스트로 고정)을 단일 소스로 쓴다.
 것은 주로 하네스가 그리는 chooser(plan-mode 승인, codex 승인 프롬프트 등)다 —
 감지·응답 경로는 그 fallback으로 유지된다.
 
-**turn signal이 유일한 완료 신호다.** 지원 백엔드는 둘 다 신호를 낸다 — claude는
-`Stop` hook, codex는 `-c notify=[...]`가 `caucus signal codex-notify`를 호출해
-동일한 `TurnSignal{Stop}`을 post한다(§8.1, `agent::spawn`). grid를 프롬프트 복귀
-패턴으로 정규식 매치해 `idle`을 추정하는 fallback은 두지 않는다: 그런 백엔드가
-생기면 그때 *생산자와 함께* 도입한다. grid 관찰이 상태에 영향을 주는 유일한
+**완료 신호는 패널의 모드가 정한다**(§7.11). Hook 모드 claude는 `Stop` hook이다.
+Screen 모드 codex는 화면이다: `poll_lost_turns`가 쉬는 프롬프트를 보고 턴을
+닫는다. codex에 주입하는 `-c notify=[...]`(`caucus signal codex-notify`, §8.1)의
+`TurnSignal{Stop}`은 턴을 바꾸지 않는다. grid 관찰이 상태에 영향을 주는 또 하나의
 경로는 `overlay_blocked_state`(chooser / `[y/n]` — turn signal이 아예 안 오는
-구간)뿐이고, 이는 `derive_agent_state` 바깥에서 읽는 시점에 덮어씌운다.
+구간)이고, 이는 `derive_agent_state` 바깥에서 읽는 시점에 덮어씌운다.
 
 ### 8.4 derive 함수
 
@@ -2091,29 +2095,22 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
 - **MUST NOT (정착 트리거)**: 턴을 **연 주체만** 그 턴을 닫는다. `poll_worker_watch`는 패널이
   `Working`을 벗어난 것만 보고 정착시키므로, 자기가 열지 않은 턴을 닫는 경로는 곧 오탐 latch다.
   두 경로가 이를 위반했다.
-- **MUST (미결 프롬프트 회계, 제출 hook이 없는 패널)**: 턴이 이미 열려 있는 패널에 프롬프트를 보내면 agent CLI가
+- **MUST (큐에 넣은 프롬프트)**: 턴이 이미 열려 있는 패널에 프롬프트를 보내면 agent CLI가
   **큐에 넣을 뿐** 턴을 시작하지 않는다 — `begin_turn`은 no-op, `arm_worker_watch`도 이미 감시
   중이라 no-op이므로 caucus에는 그 프롬프트의 흔적이 남지 않았다. 그래서 **앞선 턴의 Stop**이
   큐에 대기 중인 프롬프트의 경계로 오인되어, 패널이 `Idle`이 되고 watch가 앞 턴 출력을 latch해
   main에 배달했으며(오탐), 배달로 watch가 소멸해 **뒤 프롬프트의 진짜 결과는 영영 보고되지
-  않았다**. `outstanding_prompts`가 이를 닫는다: 한 줄을 제출하는 `\r` 하나가 프롬프트 하나다.
-  forward는 그 `\r`이 PTY에 **쓰인 때**, `lane::step`이 그 쓰기에 단 `Note::Submit { counts }`로만
-  센다(`apply_write`, + hook-reply 형제). `counts`는 비지 않았다고 아는 줄(caucus의 글, 또는
-  지난 제출 뒤 사용자가 치거나 불러온 것)을 제출하는 `\r`에만 선다. paste 시점에는 세지
-  않는다 — 턴만 연다. 빚진 `\r`이 있는 동안 다른 경로로 쓰인 `\r`은 그 paste까지 제출하므로,
-  한 번 세고 빚진 `\r`을 정산한다(그 send에 `ok`, 다시 쓰지 않음). 한 `\r`이 합친 여러
-  paste도 하나다. 선택 메뉴에 쓰인 `\r`은 답이라 세지 않는다. 버린 `\r`은 쓰이지
-  않았으니 셀 것도 거둘 것도 없다. reverse는 실제 턴 경계의 `consume_outstanding_prompt`
-  하나이고, 유실 턴을 재조정하는 `reconcile_lost_turn`이 패널의 잔량을 통째로 비운다. 잔량이 남으면 그 경계는 턴 사이가 아니라 **큐에 대기
-  중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시 다시 연다
-  (열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이 사라진다).
-  제출 hook으로 옮긴 패널(§7.11)은 이 카운터를 쓰지 않는다: 잔량은 Stop이 아직
-  보고하지 않은 caucus send다(`sends`의 `Entered` 기록).
+  않았다**. Hook 모드 패널(§7.11)에서는 Stop이 아직 받았다고 보고하지 않은 caucus
+  send(`sends`의 `Entered` 기록)가 이를 닫는다: 그것이 남으면 그 경계는 턴 사이가 아니라
+  **큐에 대기 중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시
+  다시 연다(열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이
+  사라진다). Screen 모드 패널에는 턴을 닫는 hook이 없다: 턴은 화면이 쉬는 프롬프트를 보일
+  때까지 열려 있고(`poll_lost_turns`), 큐의 프롬프트를 도는 동안 화면은 쉬지 않는다.
 - **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅
-  (`close_local_command`)은 턴도 패널 상태도 건드리지 않는다. 제출 hook 패널(§7.11)에서는
-  claude가 그 커맨드를 제출하지 않아 열린 턴이 없으므로 완료(`LocalCommandCompleted`)만
-  기록한다. 그 밖의 패널에서는 아무것도 하지 않는다: 손으로 친 커맨드가 연 턴은 Stop이
-  끝내지 않는 다른 턴처럼 화면이 닫는다(`poll_lost_turns`). 훅이 턴을 닫으면 compact 진행 중
+  (`close_local_command`)은 턴도 패널 상태도 건드리지 않는다. Hook 모드 패널(§7.11)에서는
+  claude가 그 커맨드를 — 손으로 친 것이든 caucus가 보낸 것이든 — 제출하지 않아 열린 턴이
+  없으므로 완료(`LocalCommandCompleted`)만 기록한다. Screen 모드 패널에서는 아무것도 하지
+  않는다. 훅이 턴을 닫으면 compact 진행 중
   도착해 CLI 큐에 대기 중인 프롬프트의 턴을 compact 완료가 닫아버리고, watch는 그 프롬프트가
   하지도 않은 작업의 **직전 턴 출력**을 latch해 main에 배달한다(실제 발생한 오탐).
 - **Enforcement**: `WorkerWatch.settled` / `.captured`는 private 필드이고 `poll_worker_watch`만
@@ -2124,15 +2121,15 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   로컬 커맨드 표시는 `step`만 바꾼다: hook 모드 패널에 hook이 닫는 로컬 커맨드를 제출한
   `\r`을 쓸 때 켜고, `Event::Hook`(그 claude의 아무 hook — `Multiplexer::hook_came`), 쓰인
   Esc·Ctrl-C, `COMMAND_LIMIT`, 패널을 잃은 것에 끈다.
-  `submit_hooked` 패널의 `\r`은 `apply_write`에서 아무것도 세지 않는다. `outstanding_prompts`의 증가는
-  `note_prompt_outstanding`(`apply_write`의 `Note::Submit`과 hook-reply 형제에서만), 감소는 `consume_outstanding_prompt` 단
-  하나씩이고, 비우는 것은 `reconcile_lost_turn`(유실 턴 재조정)뿐이며, 두 맵 모두
-  `detach_panel`에서 패널과 함께 사라진다.
+  Hook 모드 패널의 `\r`은 `apply_write`에서 턴을 열지 않는다. `sends` 기록은 paste가 만들고,
+  그것을 받았다고 보고한 Stop, 대화의 변경, `reconcile_lost_turn`만 지우며, `detach_panel`에서
+  패널과 함께 사라진다.
 - **Tests**: latch 후 패널을 다시 `Working`으로 깨워도 watch가 미정착으로 돌아가지 않고 기여가
   남는지; latch 후 도착한 `Stop` 훅이 리포트의 `last_message`를 덮지 못하는지; 정체 경보가 와도 backlog가
-  유지되고 다음 idle에 급여되는지. 미결 카운트의 경계마다 한 케이스씩 — 잔량
-  `> 0`(첫 Stop은 정착시키지 않고 capture turn을 다시 연다)과 `== 0`(큐 프롬프트 자신의 Stop이
-  정착시킨다); 손으로 친 `/compact`의 close가 자기 프롬프트를 소비해 카운트가 0으로 돌아오는지.
+  유지되고 다음 idle에 급여되는지. Stop이 보고하지 않은 send의 경계마다 한 케이스씩 — 남은
+  것이 있을 때(첫 Stop은 정착시키지 않고 capture turn을 다시 연다)와 없을 때(큐 프롬프트 자신의
+  Stop이 정착시킨다); Hook 모드 claude에 손으로 친 `/compact`가 턴을 열지 않고 그 `PostCompact`가
+  완료를 기록하는지.
 
 ### Invariant I-10: 감시 중인 각 워커는 정확히 한 번 배달된다 (push, pull 또는 hook-reply)
 - **배리어 없음(streaming)**: watch는 패널 하나짜리다. 한 워커가 정착(I-9로 latch)하는 즉시

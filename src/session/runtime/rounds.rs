@@ -2464,6 +2464,23 @@ mod tests {
         id
     }
 
+    /// [`push_cat_panel`] as a claude caucus started: in Hook mode, its
+    /// input up.
+    fn push_claude_panel(mux: &mut Multiplexer, role: &str, state: PanelState) -> PanelId {
+        let id = push_cat_panel(mux, role, state);
+        let manifest = crate::agent::manifest::AgentManifest::new(
+            mux.session.id,
+            id,
+            role,
+            format!("{role}-1"),
+            crate::role::spec::AgentCli::Claude,
+            None,
+        );
+        mux.manifests.insert(id, manifest);
+        crate::session::runtime::test_support::input_up(mux, id);
+        id
+    }
+
     /// `queue_tasks` configures the watch on a panel caucus is already watching,
     /// appending its tasks and applying the options — it never arms a second
     /// watch, which is what keeps delivery exactly-once without a ledger.
@@ -2612,26 +2629,35 @@ mod tests {
     /// panel `Idle`, the watch latched (Invariant I-9), and main was handed the
     /// *first* task's output as the second task's answer — after which delivery
     /// spent the watch, so the second task's real result was never reported at
-    /// all. One case per boundary of the outstanding count: `> 0` remaining
-    /// (the first `Stop`) and `== 0` remaining (the second).
+    /// all. One case per boundary of the submitted sends no Stop reported: one
+    /// left (the first `Stop`) and none (the second).
     #[tokio::test]
     async fn a_queued_prompt_is_not_settled_by_the_running_turns_stop() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let main = push_cat_panel(&mut mux, "main", PanelState::Working);
         mux.main_panel_id = Some(main);
-        let worker = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
+        let worker = push_claude_panel(&mut mux, "reviewer", PanelState::Idle);
+        let submit = |mux: &mut Multiplexer, text: &str| {
+            McpToolSurface::send_keys(mux, worker, text, true).unwrap();
+            let send = mux.lanes.get(&worker).and_then(Lane::owed_send).unwrap();
+            mux.enters_due();
+            mux.poll_pending_submits();
+            send
+        };
 
-        McpToolSurface::send_keys(&mut mux, worker, "first task", true).unwrap();
+        let first = submit(&mut mux, "first task");
         assert_eq!(mux.watches.len(), 1, "the first prompt arms the watch");
 
         // The second brief lands while the first turn is running: the CLI
         // queues it. A panel has exactly one watch, so nothing new is armed.
-        McpToolSurface::send_keys(&mut mux, worker, "second task", true).unwrap();
+        submit(&mut mux, "second task");
         assert_eq!(mux.watches.len(), 1);
 
         // Boundary of the *first* prompt only.
-        stop_turn(&mut mux, worker, "first done");
+        let mut stop = stop_signal(&mux, worker);
+        stop.sends_taken = vec![first];
+        mux.handle_signal(stop);
         mux.poll_worker_watches();
         assert_eq!(
             mux.panels()
@@ -2759,10 +2785,12 @@ mod tests {
         let mut mux = mux(&tmp);
         let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
         mux.main_panel_id = Some(main);
-        let worker = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
+        let worker = push_claude_panel(&mut mux, "reviewer", PanelState::Idle);
 
         // The worker finishes its task — its watch settles.
         McpToolSurface::send_keys(&mut mux, worker, "audit the TLS path", true).unwrap();
+        mux.enters_due();
+        mux.poll_pending_submits();
         stop_turn(&mut mux, worker, "TLS looks good");
 
         // Main runs `/model` (typed directly): it opens a turn and wedges
@@ -2813,8 +2841,8 @@ mod tests {
     ///
     /// The regression: `/model` fell through the classifier (which knew only
     /// `/compact` and `/clear`), so `note_prompt_delivered` opened a turn,
-    /// flipped the panel `Working`, armed a watch, and counted an outstanding
-    /// prompt. Nothing closes a hookless command, so the panel wedged; once
+    /// flipped the panel `Working` and armed a watch. Nothing closes a
+    /// hookless command, so the panel wedged; once
     /// `poll_lost_turns` reconciled it to `Idle`, that phantom watch settled and
     /// delivered the model-selector screen to main as the worker's finished
     /// task. Observed: `watches=1 → main woken with a bogus report`.
@@ -2842,10 +2870,6 @@ mod tests {
             "no turn is opened, so the panel never flips Working",
         );
         assert!(
-            !mux.outstanding_prompts.contains_key(&worker),
-            "no prompt was delivered, so nothing may be counted",
-        );
-        assert!(
             mux.command_of(worker).is_none(),
             "a hookless command has no hook to end it",
         );
@@ -2863,8 +2887,8 @@ mod tests {
     }
 
     /// The other side of the classifier: a **hook-closed** command runs until
-    /// a hook of its claude where hooks report the panel's submits, and is not
-    /// tracked anywhere else; it is not a task either way.
+    /// a hook of its claude, and is not tracked on a Screen-mode panel; it is
+    /// not a task either way.
     #[tokio::test]
     async fn a_hook_closed_local_command_runs_only_where_hooks_end_it() {
         let tmp = TempDir::new().unwrap();
@@ -2872,11 +2896,12 @@ mod tests {
         let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
         mux.main_panel_id = Some(main);
         let plain = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
-        let hooked = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
-        mux.submit_hooked.insert(hooked);
+        let hooked = push_claude_panel(&mut mux, "reviewer", PanelState::Idle);
 
         McpToolSurface::send_keys(&mut mux, plain, "/compact", true).unwrap();
         McpToolSurface::send_keys(&mut mux, hooked, "/compact", true).unwrap();
+        mux.enters_due();
+        mux.poll_pending_submits();
 
         assert!(mux.watches.is_empty(), "compaction is not a task either");
         assert!(mux.command_of(plain).is_none());
@@ -2885,27 +2910,20 @@ mod tests {
     }
 
     /// Answering a blocked prompt resumes the turn already running — it is not a
-    /// second prompt, and exactly one Stop still follows.
-    ///
-    /// The regression the outstanding-prompt counter introduced: `select_option`
-    /// routes through `note_prompt_delivered`, which counted the answer as
-    /// another prompt. The resumed turn's single Stop then decremented 2 → 1,
-    /// read as "a queued prompt is still pending", and pinned the panel
-    /// `Working` — its watch never settled, so a worker that had finished was
-    /// never reported to main. Observed: `outstanding=2`, then after the Stop
-    /// `settled=None`, `watches=1`, main still `Idle`. The auto-answer path
-    /// (`poll_round_blocked_panels`) drives the same `select_option`, so it had
-    /// the same hole.
+    /// second prompt, and the turn's one Stop ends it: a worker that finished
+    /// is reported to main. The auto-answer path (`poll_round_blocked_panels`)
+    /// drives the same `select_option`.
     #[tokio::test]
     async fn answering_a_blocked_prompt_is_not_a_second_prompt() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
         mux.main_panel_id = Some(main);
-        let worker = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
+        let worker = push_claude_panel(&mut mux, "reviewer", PanelState::Idle);
 
         McpToolSurface::send_keys(&mut mux, worker, "real task", true).unwrap();
-        assert_eq!(mux.outstanding_prompts.get(&worker), Some(&1));
+        mux.enters_due();
+        mux.poll_pending_submits();
 
         // The agent pauses *inside* that turn on a selection menu.
         mux.panels
@@ -2918,11 +2936,6 @@ mod tests {
                     .as_bytes(),
             );
         McpToolSurface::select_option(&mut mux, worker, 1).unwrap();
-        assert_eq!(
-            mux.outstanding_prompts.get(&worker),
-            Some(&1),
-            "answering the menu resumes the open turn — it adds no prompt",
-        );
 
         // The resumed turn ends: one Stop, and it *is* the turn's boundary.
         stop_turn(&mut mux, worker, "task done");
@@ -2944,27 +2957,6 @@ mod tests {
             mux.panels().iter().find(|p| p.id == main).unwrap().state(),
             PanelState::Working,
             "main is woken with the worker's result",
-        );
-        mux.shutdown();
-    }
-
-    /// The other side of the same boundary: a submission into a turn that is
-    /// running but **not** blocked really is a queued prompt — the CLI runs it
-    /// next, so it brings its own Stop and must still be counted.
-    #[tokio::test]
-    async fn a_queued_prompt_into_an_unblocked_turn_is_still_counted() {
-        let tmp = TempDir::new().unwrap();
-        let mut mux = mux(&tmp);
-        let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
-        mux.main_panel_id = Some(main);
-        let worker = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
-
-        McpToolSurface::send_keys(&mut mux, worker, "first task", true).unwrap();
-        McpToolSurface::send_keys(&mut mux, worker, "second task", true).unwrap();
-        assert_eq!(
-            mux.outstanding_prompts.get(&worker),
-            Some(&2),
-            "no blocked prompt on screen: the second submission is genuinely queued",
         );
         mux.shutdown();
     }
@@ -3349,7 +3341,6 @@ mod tests {
     async fn poll_worker_watches_delivers_to_idle_main_on_settle() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let session_id = mux.session.id;
 
         // Spawn a main panel and drive it to Idle (Spawning -> Working -> Idle).
         let Ok(main) = mux.spawn_panel("reviewer", None, None, None) else {
@@ -3359,13 +3350,7 @@ mod tests {
         input_up(&mut mux, main);
         mux.main_panel_id = Some(main);
         mux.note_prompt_delivered(main);
-        mux.handle_signal(TurnSignal::now(
-            session_id,
-            main,
-            crate::signal::TurnKind::Stop,
-            None,
-            serde_json::Value::Null,
-        ));
+        mux.handle_signal(stop_signal(&mux, main));
         assert_eq!(
             mux.panels().iter().find(|p| p.id == main).unwrap().state(),
             PanelState::Idle,
@@ -3388,13 +3373,7 @@ mod tests {
         );
 
         // Settle the sub-panel (Working -> Idle).
-        mux.handle_signal(TurnSignal::now(
-            session_id,
-            sub,
-            crate::signal::TurnKind::Stop,
-            None,
-            serde_json::Value::Null,
-        ));
+        mux.handle_signal(stop_signal(&mux, sub));
 
         // A fresh un-submitted keystroke to main arms the compose hold: still held.
         mux.set_main_compose(Some(Instant::now()));
@@ -3684,17 +3663,14 @@ mod tests {
         arm(&mut mux, first, 600);
         arm(&mut mux, second, 600);
 
+        let inputs = mux.next_input;
         mux.poll_worker_watches();
 
         assert!(
             mux.watches.is_empty(),
             "both ready workers are delivered in the same tick"
         );
-        assert_eq!(
-            mux.outstanding_prompts.get(&main),
-            Some(&1),
-            "one push carried both workers"
-        );
+        assert_eq!(mux.next_input, inputs + 1, "one push carried both workers");
         assert_eq!(
             mux.panels.iter().find(|p| p.id == main).unwrap().state(),
             PanelState::Working,
@@ -3715,7 +3691,6 @@ mod tests {
     async fn poll_worker_watches_feeds_backlog_then_settles_when_drained() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let session_id = mux.session.id;
 
         let Some(main) = spawn_idle(&mut mux, "reviewer") else {
             eprintln!("skipping: no agent CLI on PATH");
@@ -3747,13 +3722,7 @@ mod tests {
 
         // Sub finishes its backlog task → idle with an empty queue → settles,
         // so the round becomes due and delivers to the idle main panel.
-        mux.handle_signal(TurnSignal::now(
-            session_id,
-            sub,
-            crate::signal::TurnKind::Stop,
-            None,
-            serde_json::Value::Null,
-        ));
+        mux.handle_signal(stop_signal(&mux, sub));
         mux.poll_worker_watches();
         assert!(
             mux.watches.is_empty(),
@@ -3779,7 +3748,6 @@ mod tests {
     async fn round_owner_captures_every_finished_turn() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let session_id = mux.session.id;
 
         let Some(main) = spawn_idle(&mut mux, "reviewer") else {
             eprintln!("skipping: no agent CLI on PATH");
@@ -3811,13 +3779,7 @@ mod tests {
         // Its Enter, then settle, then second feed: captures task-1's output.
         mux.enters_due();
         mux.poll_pending_submits();
-        mux.handle_signal(TurnSignal::now(
-            session_id,
-            sub,
-            crate::signal::TurnKind::Stop,
-            None,
-            serde_json::Value::Null,
-        ));
+        mux.handle_signal(stop_signal(&mux, sub));
         mux.poll_worker_watches();
         assert_eq!(
             mux.watches[watch_of(&mux, sub)].captured.len(),
@@ -3829,13 +3791,7 @@ mod tests {
         // the round stays pending and we can inspect the latch: the queue-empty
         // settle captures the panel's last turn *now*, rather than leaving it to
         // a live read at delivery time that a later wake-up could corrupt.
-        mux.handle_signal(TurnSignal::now(
-            session_id,
-            sub,
-            crate::signal::TurnKind::Stop,
-            None,
-            serde_json::Value::Null,
-        ));
+        mux.handle_signal(stop_signal(&mux, sub));
         mux.set_main_compose(Some(Instant::now()));
         mux.poll_worker_watches();
         assert_eq!(
@@ -4086,16 +4042,11 @@ mod tests {
     /// prompted: `finish_turn` would deliver a *second* prompt, which the agent
     /// CLI queues behind the first, so this `Stop` would be the first prompt's
     /// boundary with the second still to run — the panel stays `Working` and
-    /// never settles.
+    /// never settles. The Stop reports every send submitted to the panel taken.
     fn stop_turn(mux: &mut Multiplexer, panel: PanelId, message: &str) {
-        let session_id = mux.session.id;
-        mux.handle_signal(TurnSignal::now(
-            session_id,
-            panel,
-            crate::signal::TurnKind::Stop,
-            Some(message.to_string()),
-            serde_json::Value::Null,
-        ));
+        let mut stop = stop_signal(mux, panel);
+        stop.last_message = Some(message.to_string());
+        mux.handle_signal(stop);
     }
 
     /// A settled round panel that is later re-woken must **not** un-settle the
@@ -4680,15 +4631,8 @@ mod tests {
     fn spawn_idle(mux: &mut Multiplexer, role: &str) -> Option<PanelId> {
         let id = mux.spawn_panel(role, None, None, None).ok()?;
         input_up(mux, id);
-        let session_id = mux.session.id;
         mux.note_prompt_delivered(id);
-        mux.handle_signal(TurnSignal::now(
-            session_id,
-            id,
-            crate::signal::TurnKind::Stop,
-            None,
-            serde_json::Value::Null,
-        ));
+        mux.handle_signal(stop_signal(mux, id));
         assert_eq!(
             mux.panels().iter().find(|p| p.id == id).unwrap().state(),
             PanelState::Idle,
@@ -4998,24 +4942,27 @@ mod tests {
     /// finished, its watch armed and due. The window the hook-reply path exists
     /// for.
     fn due_round_with_working_main(mux: &mut Multiplexer) -> (PanelId, PanelId) {
-        let main = push_cat_panel(mux, "main", PanelState::Working);
+        let main = push_claude_panel(mux, "main", PanelState::Working);
         mux.main_panel_id = Some(main);
-        let sub = push_cat_panel(mux, "reviewer", PanelState::Working);
+        let sub = push_claude_panel(mux, "reviewer", PanelState::Working);
         finish_turn(mux, sub, "audit done: 3 findings");
         arm(mux, sub, 3600);
         assert_eq!(mux.watches.len(), 1);
         (main, sub)
     }
 
-    /// A `Stop` signal for `panel`, as `handle_signal_with_reply` receives it.
+    /// A `Stop` signal for `panel`, as `handle_signal_with_reply` receives it,
+    /// reporting every send submitted to the panel taken.
     fn stop_signal(mux: &Multiplexer, panel: PanelId) -> TurnSignal {
-        TurnSignal::now(
+        let mut stop = TurnSignal::now(
             mux.session.id,
             panel,
             crate::signal::TurnKind::Stop,
             None,
             serde_json::Value::Null,
-        )
+        );
+        stop.sends_taken = mux.sends.entered(panel);
+        stop
     }
 
     /// The hook-reply delivery: main's own Stop with a waiting reply slot and
@@ -5247,7 +5194,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let main = push_cat_panel(&mut mux, "main", PanelState::Working);
+        let main = push_claude_panel(&mut mux, "main", PanelState::Working);
         mux.main_panel_id = Some(main);
         let sub = push_cat_panel(&mut mux, "reviewer", PanelState::Working);
         mux.enqueue_question_notice(sub, "reviewer".into(), "which schema?".into());
@@ -5317,7 +5264,7 @@ mod tests {
     async fn take_ready_round_deliveries_takes_each_ready_panel_once() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let sub = push_cat_panel(&mut mux, "reviewer", PanelState::Working);
+        let sub = push_claude_panel(&mut mux, "reviewer", PanelState::Working);
         mux.note_prompt_delivered(sub);
         arm(&mut mux, sub, 3600);
 
@@ -5459,7 +5406,6 @@ mod tests {
     async fn poll_stranded_main_respects_cooldown_then_renudges() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let session_id = mux.session.id;
 
         let Some(main) = spawn_idle(&mut mux, "reviewer") else {
             eprintln!("skipping: no agent CLI on PATH");
@@ -5482,13 +5428,7 @@ mod tests {
 
         // Main returns to Idle (still stranded), but within the cooldown: no
         // second nudge — main stays Idle and the latch is unchanged.
-        mux.handle_signal(TurnSignal::now(
-            session_id,
-            main,
-            crate::signal::TurnKind::Stop,
-            None,
-            serde_json::Value::Null,
-        ));
+        mux.handle_signal(stop_signal(&mux, main));
         mux.poll_stranded_main();
         assert_eq!(
             mux.panels().iter().find(|p| p.id == main).unwrap().state(),

@@ -399,6 +399,13 @@ impl Multiplexer {
     ) {
         use crate::signal::StopDirective;
 
+        // A Screen-mode panel's turns are its `\r`s' and its screen's: no
+        // hook ends one ([`Multiplexer::hook_mode`]). Its reply sender drops
+        // here — allow.
+        if !self.hook_mode(signal.panel_id) {
+            debug!(panel = %signal.panel_id, "turn signal of a Screen-mode panel; ignored");
+            return;
+        }
         self.hook_came(signal.panel_id, &[]);
 
         // A Stop fired while the session still has backgrounded work in flight
@@ -421,19 +428,11 @@ impl Multiplexer {
             return;
         }
 
-        // Whether a prompt queued behind the turn that just ended runs next,
-        // making this *not* the panel's return to idle: a submit-hooked
-        // panel's claude says so itself; any other panel's boundary consumes
-        // the prompt it ends and reads what caucus delivered while it ran.
-        let hooked = self.submit_hooked.contains(&signal.panel_id);
-        let unreported = self
+        // Whether a send claude submitted runs next, queued behind the turn
+        // that just ended, making this *not* the panel's return to idle.
+        let queued_prompt_pending = self
             .sends
             .take_reported(signal.panel_id, &signal.sends_taken);
-        let queued_prompt_pending = if hooked {
-            unreported
-        } else {
-            self.consume_outstanding_prompt(signal.panel_id)
-        };
 
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == signal.panel_id) else {
             // An unknown panel's reply sender (if any) drops here — allow.
@@ -583,21 +582,14 @@ impl Multiplexer {
             let _ = lifecycle::transition(panel, PanelState::Working);
         }
         self.record_prompt_delivered(panel_id);
-        // A submit-hooked panel's continued turn ends at its next Stop.
-        if !self.submit_hooked.contains(&panel_id) {
-            self.note_prompt_outstanding(panel_id);
-        }
     }
 
     /// Ingest a lifecycle hook signal (`PostCompact` / `SessionStart`). Like
     /// every hook of the panel's claude it ends the local command caucus
     /// submitted to it (`Multiplexer::hook_came`). It reports a *local*
     /// slash command (`/compact`, `/clear`) done, which runs no agent turn
-    /// and fires no Stop: on a submit-hooked panel that is recorded
-    /// (`Multiplexer::close_local_command`), and on any other it closes
-    /// nothing — a turn opened there for a command typed by hand is closed by
-    /// its screen ([`Multiplexer::poll_lost_turns`]), like every turn no Stop
-    /// ends.
+    /// and fires no Stop: it is recorded (`Multiplexer::close_local_command`).
+    /// A Screen-mode panel's lifecycle hook changes nothing.
     ///
     /// Both compaction triggers report through the same `PostCompact` hook, and
     /// the payload's own `trigger` field — not caucus's reconstruction of it —
@@ -635,8 +627,7 @@ impl Multiplexer {
 
     /// A prompt was submitted on `panel_id` (`UserPromptSubmit`) into the
     /// turn `prompt_id` names, holding the caucus `sends` its markers name.
-    /// The first puts the panel on its hooks: from then on its `\r`s count
-    /// nothing, and what they counted is dropped. A submit holding a paste
+    /// Only a Hook-mode panel's submits count. A submit holding a paste
     /// whose Enter is owed means another key submitted it, so that Enter is
     /// settled ([`Multiplexer::hook_came`]). Its sends are
     /// submitted, a paste whose Enter was given up included, and the turn
@@ -661,9 +652,8 @@ impl Multiplexer {
         else {
             return;
         };
-        let first = self.submit_hooked.insert(panel_id);
-        if first {
-            self.outstanding_prompts.remove(&panel_id);
+        if !self.hook_mode(panel_id) {
+            return;
         }
         self.hook_came(panel_id, sends);
         let sent = self.sends.enter(panel_id, sends);
@@ -682,9 +672,8 @@ impl Multiplexer {
         }
         match sent {
             Some(kind) if !working => self.open_turn(panel_id, kind),
-            // The \r of a line typed before the hooks were known opened it.
-            None if !(first && working) => self.open_turn(panel_id, Submission::Work),
-            _ => {}
+            Some(_) => {}
+            None => self.open_turn(panel_id, Submission::Work),
         }
     }
 
@@ -727,14 +716,14 @@ impl Multiplexer {
         self.persist_record();
     }
 
-    /// Record a local slash command's completion on a submit-hooked panel's
+    /// Record a local slash command's completion on a Hook-mode panel's
     /// manifest (`LocalCommandCompleted`, so `derived_state` follows in
     /// lockstep, Invariant I-2). It ends no turn: claude submits none for the
-    /// command, so none was opened for it. A panel without submit hooks
-    /// records nothing: the record ends a turn for its watch, and its turns
-    /// are its Stops' and its screen's.
+    /// command, so none was opened for it. A Screen-mode panel records
+    /// nothing: the record ends a turn for its watch, and its turns are its
+    /// screen's.
     fn close_local_command(&mut self, panel_id: PanelId, command: &str) {
-        if !self.submit_hooked.contains(&panel_id) {
+        if !self.hook_mode(panel_id) {
             return;
         }
         if let Some(manifest) = self.manifests.get_mut(&panel_id)
@@ -823,17 +812,18 @@ impl Multiplexer {
 
     /// Single owner of lost-turn recovery ([`Multiplexer::poll_lost_turns`]):
     /// synthesize the missing turn boundary for a wedged `Working` panel
-    /// *without inventing a result*. Close the phantom capture turn, clear the
-    /// panel's outstanding-prompt accounting (the phantom prompt will never
-    /// produce a Stop; a genuinely-queued later prompt is treated as a fresh
-    /// turn), flip `Working -> Idle`, and record `TurnReconciled` so
+    /// *without inventing a result*. Close the phantom capture turn, drop the
+    /// sends pasted before it opened ([`SendBook::lost_turn`](super::sends::SendBook::lost_turn)), flip
+    /// `Working -> Idle`, and record `TurnReconciled` so
     /// `derived_state` follows in lockstep (Invariant I-2) without the timeline
     /// claiming a turn completed. A stalled prompt records `PromptStalled`
-    /// instead, which the watch delivery reports as such.
+    /// instead, which the watch delivery reports as such. On a Screen-mode
+    /// panel this is how every turn ends; on a Hook-mode one it is a Stop
+    /// that never came (claude fires none for a turn interrupted with Esc).
     fn reconcile_lost_turn(&mut self, panel_id: PanelId, loss: LostTurn) {
         self.lost_turn_probe.remove(&panel_id);
-        self.outstanding_prompts.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);
+        let hooked = self.hook_mode(panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
@@ -845,6 +835,10 @@ impl Multiplexer {
         self.sends.lost_turn(panel_id, opened);
         let _ = lifecycle::transition(panel, PanelState::Idle);
         let record = match loss {
+            LostTurn::Unsignalled if !hooked => {
+                debug!(panel = %panel_id, "turn ended: panel idle at a static prompt");
+                manifest::record_turn_reconciled
+            }
             LostTurn::Unsignalled => {
                 warn!(
                     panel = %panel_id,
@@ -1063,35 +1057,6 @@ impl Multiplexer {
         if kind == Submission::Work {
             self.arm_worker_watch(panel_id);
         }
-    }
-
-    /// Forward half of `outstanding_prompts`: one more prompt is in flight on
-    /// `panel_id`. Called only from the two paths that actually submit one —
-    /// a written `\r` that submits a line ([`super::lane::Note::Submit`]) and
-    /// [`Multiplexer::reopen_turn_after_hook_delivery`].
-    pub(super) fn note_prompt_outstanding(&mut self, panel_id: PanelId) {
-        *self.outstanding_prompts.entry(panel_id).or_insert(0) += 1;
-    }
-
-    /// Reverse half of `outstanding_prompts`, and its only decrement (a
-    /// reconciled lost turn clears the panel's count whole): consume the
-    /// prompt whose turn just ended on `panel_id`, and report whether another
-    /// one is still queued behind it.
-    ///
-    /// `true` means the panel is not between turns at all — the agent CLI is
-    /// about to run the next queued prompt — so the caller must keep the panel
-    /// `Working` and re-open a capture turn instead of treating this boundary
-    /// as the panel's return to idle.
-    fn consume_outstanding_prompt(&mut self, panel_id: PanelId) -> bool {
-        let Some(n) = self.outstanding_prompts.get_mut(&panel_id) else {
-            return false;
-        };
-        *n = n.saturating_sub(1);
-        let remaining = *n;
-        if remaining == 0 {
-            self.outstanding_prompts.remove(&panel_id);
-        }
-        remaining > 0
     }
 
     /// Single owner of lane-event appends for a live panel (Invariant I-2).
@@ -1492,16 +1457,55 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A lifecycle hook closes no turn on a panel whose hooks do not report
-    /// its submits, and records nothing: the turn a `/compact` or `/clear`
-    /// typed there by hand opened, and the prompt it was counted as, are the
-    /// screen's to close ([`Multiplexer::poll_lost_turns`]), as every turn no
-    /// Stop ends.
+    /// A `/compact` the user types into a claude opens no turn, from the
+    /// claude's first byte and before any hook of it came: the panel stays
+    /// idle, and its `PostCompact` records the command done.
     #[tokio::test]
-    async fn lifecycle_closes_no_turn_on_a_panel_without_submit_hooks() {
+    async fn a_compact_typed_into_a_fresh_claude_opens_no_turn_and_its_hook_records_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let (id, agent_id) = working_panel_with_manifest(&mut mux);
+        {
+            let panel = mux.panels.iter_mut().find(|p| p.id == id).unwrap();
+            panel.end_turn();
+            let _ = lifecycle::transition(panel, PanelState::Idle);
+        }
+        mux.focus.set_focus(Some(id));
+        for c in "/compact".chars() {
+            mux.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        mux.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(panel_state(&mux, id), PanelState::Idle, "no turn opened");
+
+        lifecycle(
+            &mut mux,
+            id,
+            LifecycleKind::PostCompact {
+                trigger: CompactTrigger::Manual,
+            },
+        );
+        assert_eq!(panel_state(&mux, id), PanelState::Idle);
+        let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
+        assert!(
+            on_disk
+                .lane_events()
+                .iter()
+                .any(|e| matches!(&e.kind, LaneEventKind::LocalCommandCompleted { .. })),
+            "{:?}",
+            on_disk.lane_events()
+        );
+        mux.shutdown();
+    }
+
+    /// A lifecycle hook of a Screen-mode panel closes no turn and records
+    /// nothing: its turns are its screen's ([`Multiplexer::poll_lost_turns`]).
+    #[tokio::test]
+    async fn lifecycle_changes_nothing_on_a_screen_mode_panel() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let (id, agent_id) = working_panel_with_manifest(&mut mux);
+        mux.manifests.get_mut(&id).unwrap().agent_cli = crate::role::spec::AgentCli::Codex;
         for kind in [
             LifecycleKind::PostCompact {
                 trigger: CompactTrigger::Manual,
@@ -1513,7 +1517,6 @@ mod tests {
             lifecycle(&mut mux, id, kind);
         }
         assert_eq!(panel_state(&mux, id), PanelState::Working);
-        assert_eq!(mux.outstanding_prompts.get(&id), Some(&1));
         let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
         assert!(
             !on_disk
@@ -1526,7 +1529,7 @@ mod tests {
         mux.shutdown();
     }
 
-    /// On a submit-hooked panel a local command's lifecycle hook records its
+    /// On a claude a local command's lifecycle hook records its
     /// completion, `/compact` by `PostCompact` and `/clear` by
     /// `SessionStart(clear)`, and closes no turn: claude submitted none for
     /// it. A prompt that arrived while the compaction ran keeps its turn,
@@ -1542,8 +1545,6 @@ mod tests {
             panel.end_turn();
             let _ = lifecycle::transition(panel, PanelState::Idle);
         }
-        mux.outstanding_prompts.remove(&id);
-        mux.submit_hooked.insert(id);
 
         McpToolSurface::send_keys(&mut mux, id, "/compact", true).unwrap();
         mux.enters_due();
@@ -1782,7 +1783,7 @@ mod tests {
     /// The core recovery: a panel wedged `Working` with no Stop coming — a
     /// hookless local command like `/model`, or a dropped Stop — is reconciled
     /// to `Idle` once its PTY has sat silent past the quiescence window. The
-    /// phantom turn is closed, the outstanding-prompt count cleared, and the
+    /// phantom turn is closed and the
     /// manifest records `TurnReconciled` (not `TurnCompleted`) so `derived_state`
     /// reports `idle` without the timeline claiming a turn ran.
     #[tokio::test]
@@ -1808,10 +1809,6 @@ mod tests {
         assert!(
             !mux.lost_turn_probe.contains_key(&id),
             "the probe is cleared once reconciled"
-        );
-        assert!(
-            !mux.outstanding_prompts.contains_key(&id),
-            "the phantom prompt's count is cleared, not left to wedge the next turn"
         );
         let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
         assert_eq!(
@@ -2157,7 +2154,6 @@ mod tests {
 
         assert_eq!(panel_state(&mux, id), PanelState::Idle);
         assert!(!mux.lost_turn_probe.contains_key(&id));
-        assert!(!mux.outstanding_prompts.contains_key(&id));
         let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
         let kinds: Vec<_> = on_disk.lane_events().iter().map(|e| &e.kind).collect();
         assert!(

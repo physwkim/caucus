@@ -328,8 +328,8 @@ pub enum SignalCommand {
     /// hook; it invokes this on `agent-turn-complete`, appending the event JSON
     /// as the final positional argument (not stdin, unlike the claude hook).
     /// Only an `agent-turn-complete` event posts a `Stop` signal; any other
-    /// event is a no-op, so codex's other notifications never spuriously settle
-    /// a panel. Registered via `-c notify=[...]` at spawn, not invoked by hand.
+    /// event is a no-op. Registered via `-c notify=[...]` at spawn, not invoked
+    /// by hand.
     CodexNotify {
         /// Path to the caucus turn-signal socket.
         #[arg(long)]

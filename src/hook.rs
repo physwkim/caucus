@@ -68,6 +68,52 @@ pub(crate) fn hook_script_path(claude_dir: &Path) -> PathBuf {
     claude_dir.join("hooks").join(GLOBAL_HOOK_FILENAME)
 }
 
+/// Whether caucus's hooks are installed under `claude_dir`: the turn-signal
+/// script is there and runnable, and `settings.json` runs it for every event
+/// of [`HOOK_EVENTS`]. A claude panel is started only where they are, so its
+/// hooks report its submits, turns and local commands from its first byte;
+/// `Err` says what is missing.
+pub(crate) fn check_installed(claude_dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    const FIX: &str = "run `caucus init --install-hook`";
+    let script = hook_script_path(claude_dir);
+    let runnable = std::fs::metadata(&script)
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if !runnable {
+        return Err(format!(
+            "the turn-signal hook script {} is missing or not executable; {FIX}",
+            script.display()
+        ));
+    }
+    let script = script.canonicalize().unwrap_or(script);
+    let path = claude_dir.join("settings.json");
+    let settings: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .ok_or_else(|| format!("{} is missing or not JSON; {FIX}", path.display()))?;
+    let missing: Vec<&str> = HOOK_EVENTS
+        .iter()
+        .filter(|(event, arg)| {
+            !current_hook_present(&settings, event, &hook_event_command(&script, *arg))
+        })
+        .map(|(event, _)| *event)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} runs no current caucus hook for {}; {FIX}",
+            path.display(),
+            missing.join(", ")
+        ))
+    }
+}
+
+/// This user's `~/.claude`, where Claude Code reads its settings.
+pub(crate) fn home_claude_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
+}
+
 /// Whether a Stop-hook `command` belongs to caucus: it runs caucus's hook script
 /// (the current global one, or a legacy per-project `.../.caucus/bin/...`) or a
 /// caucus signal subcommand. This is caucus-specific — it does *not* match an
@@ -134,6 +180,36 @@ fn collect_strings<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hooks count as installed only when the script runs and every hook
+    /// event runs its current command: a missing script, a settings file
+    /// without hooks, and one a hook event is missing from are each refused.
+    #[test]
+    fn check_installed_needs_the_script_and_every_event() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("claude");
+        let err = check_installed(&dir).unwrap_err();
+        assert!(err.contains("missing or not executable"), "{err}");
+
+        crate::init::install_claude_hook(&dir).unwrap();
+        assert_eq!(check_installed(&dir), Ok(()));
+
+        let path = dir.join("settings.json");
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        settings["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("UserPromptSubmit");
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let err = check_installed(&dir).unwrap_err();
+        assert!(err.contains("UserPromptSubmit"), "{err}");
+        assert!(!err.contains("Stop"), "{err}");
+
+        std::fs::write(&path, "{").unwrap();
+        let err = check_installed(&dir).unwrap_err();
+        assert!(err.contains("not JSON"), "{err}");
+    }
 
     /// The current, machine-wide hook script.
     const GLOBAL_HOOK_SCRIPT: &str = "/home/me/.claude/hooks/caucus-turn-signal";

@@ -10,8 +10,9 @@
 //!
 //! codex has no `Stop` hook; instead it invokes a `notify` program on
 //! `agent-turn-complete`, passing the event JSON as an argument. `run_codex_notify`
-//! is that program's body — it posts the *same* `Stop` [`TurnSignal`], so both
-//! backends settle a panel through one turn-completion owner (`handle_signal`).
+//! is that program's body — it posts the *same* `Stop` [`TurnSignal`]. A codex
+//! panel is in Screen mode, so that Stop changes no turn (`docs/design.md`
+//! §7.11).
 
 use std::io::Read;
 use std::os::unix::net::UnixStream;
@@ -121,7 +122,10 @@ pub(crate) fn run_discover(kind: TurnKind) -> Result<()> {
     let raw_hook_payload: serde_json::Value =
         serde_json::from_str(payload_text.trim()).unwrap_or(serde_json::Value::Null);
     let last_message = extract_last_message(&raw_hook_payload);
-    let signal = UnboundSignal::now(kind, last_message, raw_hook_payload);
+    let mut signal = UnboundSignal::now(kind, last_message, raw_hook_payload);
+    if let Some(path) = signal.transcript_path.as_deref() {
+        signal.sends_taken = sends_taken(path);
+    }
 
     let mut socks = discover_socks(&std::env::temp_dir());
     socks.extend(
@@ -444,7 +448,7 @@ pub(crate) fn run_task_report(
 /// `agent-turn-complete`, appending the event JSON as a single argument (not
 /// stdin). This parses that `payload`, and **only** for an
 /// `agent-turn-complete` event posts the same `Stop` [`TurnSignal`] the claude
-/// hook posts — so both backends land on one turn-completion owner. Any other
+/// hook posts; a codex panel is in Screen mode, so it changes no turn. Any other
 /// event type, or an absent/unparseable payload, is a silent no-op (it does
 /// not even open the socket): codex fires `notify` for more than turn
 /// completion, and only completion means the agent is idle again.
