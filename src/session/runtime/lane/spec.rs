@@ -179,7 +179,7 @@ impl Model {
                 }
                 let cond_fails = send.condition.as_ref().is_some_and(|c| !holds(c, view));
                 let not_ready = send.envelope && !view.envelope_ready;
-                let slash_unsent = !send.enter && is_slash(&send.text);
+                let slash_unsent = view.claude && !send.enter && is_slash(&send.text);
                 let slash_busy = view.claude
                     && send.enter
                     && is_slash(&send.text)
@@ -944,8 +944,8 @@ impl Checker {
                     let (text, enter) = self.inputs[&id].send.clone().expect("a send");
                     prop_assert!(!view.composing, "{id} written while the user types");
                     prop_assert!(
-                        enter || !slash_line(&text),
-                        "slash command {id} written without its Enter"
+                        !self.claude || enter || !slash_line(&text),
+                        "slash command {id} written to a claude without its Enter"
                     );
                     if self.claude && enter && slash_line(&text) {
                         prop_assert!(

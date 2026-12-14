@@ -54,9 +54,9 @@
 //! only onto the screen its paste was written to, a chooser on screen then
 //! and now or neither, and is held while it is not.
 //!
-//! **Slash commands.** A slash command MUST be sent with its Enter; one
-//! without is refused. A claude slash command MUST be written only to an
-//! idle claude that is running no local command and shows no chooser. When
+//! **Slash commands.** A slash command to a claude MUST be sent with its
+//! Enter; one without is refused. It MUST be written only to an idle
+//! claude that is running no local command and shows no chooser. When
 //! its turn comes and the claude is busy it is refused, never held, so it
 //! never holds up the sends behind it. On a claude, whose hooks report its
 //! submits, turns and local commands for life, a hook-closed local command
@@ -699,7 +699,7 @@ impl Lane {
         if send.envelope && !view.envelope_ready {
             return Decision::Refuse("is not ready for a task envelope".into());
         }
-        if !send.enter && slash_line(&send.text) {
+        if view.claude && !send.enter && slash_line(&send.text) {
             return Decision::Refuse(
                 "was sent a slash command without its Enter, which is sent only with it".into(),
             );
@@ -1310,11 +1310,12 @@ mod tests {
             );
         }
 
-        /// A slash command is sent with its Enter or not at all: without it,
-        /// an Enter sent later would submit a command no one tracks. A path
-        /// is not a slash command and goes through.
+        /// A slash command to a claude is sent with its Enter or not at all:
+        /// without it, an Enter sent later would submit a command no one
+        /// tracks. Any other agent takes it as text. A path is not a slash
+        /// command and goes through.
         #[test]
-        fn a_slash_command_without_its_enter_is_refused() {
+        fn only_a_claude_refuses_a_slash_command_without_its_enter() {
             let (t0, v) = (Instant::now(), view());
             for v in [v.clone(), View { claude: false, ..v }] {
                 let (_, writes, answers) = go(
@@ -1323,8 +1324,13 @@ mod tests {
                     t0,
                     &v,
                 );
-                assert!(writes.is_empty());
-                assert!(matches!(answers[..], [(1, Answer::Refused { .. })]));
+                if v.claude {
+                    assert!(writes.is_empty());
+                    assert!(matches!(answers[..], [(1, Answer::Refused { .. })]));
+                } else {
+                    assert_eq!(writes.len(), 1);
+                    assert_eq!(answers, [(1, Answer::Written)]);
+                }
                 let path = Event::Send(send(2, "/home/me/notes.txt", false));
                 let (_, writes, answers) = go(Lane::default(), path, t0, &v);
                 assert_eq!(writes.len(), 1);

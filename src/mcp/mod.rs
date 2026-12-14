@@ -223,7 +223,8 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
             description: "Type text into a panel's terminal. With enter=true a \
                           newline is appended — the live way to deliver a prompt \
                           or a slash command (/compact, /clear) to that agent; \
-                          a slash command without enter=true is refused. \
+                          a slash command to a claude without enter=true is \
+                          refused. \
                           If the user types into that line before its Enter, \
                           the line is theirs and the call fails as not \
                           submitted.",
