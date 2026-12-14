@@ -39,6 +39,7 @@ mod mcp;
 mod persist;
 mod rounds;
 mod scroll;
+mod sends;
 mod spawn;
 mod spawn_async;
 mod tasks;
@@ -215,19 +216,17 @@ pub struct Multiplexer {
     outstanding_prompts: HashMap<PanelId, u32>,
     /// Panels whose own claude's `UserPromptSubmit` hook has reached caucus.
     /// Its hooks report every turn of theirs: a submit opens one caucus did
-    /// not, and a Stop ends it unless a send of `submitted_sends` is still
-    /// to run, so their `\r`s count nothing. Every other panel (codex, a
+    /// not, and a Stop ends it unless a send of `sends` it submitted is
+    /// still to run, so their `\r`s count nothing. Every other panel (codex, a
     /// claude whose hooks predate the submit hook or lost the panel's env)
     /// counts its `\r`s.
     submit_hooked: HashSet<PanelId>,
     /// The `prompt_id` a submit-hooked panel's submits last carried.
     hooked_turns: HashMap<PanelId, String>,
-    /// Sends caucus submitted to a submit-hooked panel, their Enter written
-    /// or a submit holding them, that no Stop has reported claude took. While
-    /// one is left the panel is working: claude runs it as a turn to come.
-    /// Only [`Multiplexer::record_submitted`] adds one; a Stop's report, the
-    /// lost-turn probe and the panel leaving its hooks remove them.
-    submitted_sends: HashMap<PanelId, Vec<input::MarkedSend>>,
+    /// The marked sends caucus pasted to claude panels that no Stop has
+    /// reported claude took. While one submitted is left on a submit-hooked
+    /// panel, the panel is working: claude runs it as a turn to come.
+    sends: sends::SendBook,
     /// Per-panel evidence for lost-turn reconciliation
     /// ([`Multiplexer::poll_lost_turns`], [`input::LostTurnProbe`]). Only
     /// panels currently `Working` carry an entry; it is dropped when the panel
@@ -481,7 +480,7 @@ impl Multiplexer {
                 outstanding_prompts: HashMap::new(),
                 submit_hooked: HashSet::new(),
                 hooked_turns: HashMap::new(),
-                submitted_sends: HashMap::new(),
+                sends: sends::SendBook::default(),
                 lost_turn_probe: HashMap::new(),
                 main_stranded_last_nudge: None,
                 layout_mode,

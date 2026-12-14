@@ -1187,6 +1187,10 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   쓰인다 — 그 턴의 Stop이 그것을 본다.
 - background task 알림도 큐에 들어가고, claude가 그것을 돌릴 때 marker 없는 제출
   신호가 온다.
+- 턴을 도는 슬래시 커맨드(`/cmd args`) 뒤의 marker 줄은 인자로 남는다: 제출 신호의
+  `prompt`, `user` 기록의 `<command-args>`, 펼친 커맨드의 meta `user` 기록에 모두
+  있다. 턴 도중 넣은 슬래시 커맨드는 흡수되지 않고 큐에서 꺼내져 제 턴으로 돌며,
+  그 제출 신호는 넣을 때가 아니라 돌 때 새 `prompt_id`로 온다.
 - claude는 시작할 때 bracketed paste를 켠 뒤 끄지 않는다: 12초 도는 Bash 도구
   동안에도, 선택 메뉴에서도 `?2004l`을 쓰지 않았고 Stop과 메뉴에서 `?2004h`를 다시
   썼다.
@@ -1195,10 +1199,12 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 패널은 hook으로 옮긴다(`submit_hooked`). `Unproven`·`Nested`의 제출은 버린다 —
 codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
 
-- **send는 스스로를 밝힌다**: caucus가 claude 패널(manifest의 `agent_cli`가
-  claude)에 Enter로 제출하는 텍스트는, 슬래시 커맨드와 `!` 셸 줄이 아니면 끝에
-  marker 줄 `[caucus send <id>]`을 단다. codex와 manifest 없는 패널에는 marker도
-  send 기록도 없다.
+- **send는 스스로를 밝힌다**: claude가 `user` 기록에 프롬프트로 남길 줄이면,
+  그리고 그때만 caucus는 send에 marker를 달고 기록한다. claude 패널(manifest의
+  `agent_cli`가 claude)에 Enter로 제출하는 줄 가운데, 화면에 선택 메뉴·대화상자가
+  있을 때 쓴 답(claude는 도구 결과에 남긴다), 로컬 슬래시 커맨드, `!` 셸 줄을 뺀
+  모든 줄이다 — 턴을 도는 슬래시 커맨드도 포함한다. 끝에 marker 줄
+  `[caucus send <id>]`을 단다.
 - **paste 대기**: 제출하는 줄은 bracketed paste가 켜진 뒤에만 쓴다. 시작 중인
   (`Spawning`) 패널은 모든 agent가, 시작을 지난 claude 패널도 그 모드가 꺼져 있으면
   줄을 차례로 들고 있다 — claude에는 텍스트와 `\r`을 한 번에 쓰지 않는다. 텍스트는
@@ -1215,10 +1221,18 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   task envelope을 이긴다), 아는 것이 없으면 사용자의 턴이다. 제출은 send를 소비하지
   않는다 — claude는 큐에 넣는 프롬프트도 넣는 순간 제출하므로, 받아 돌렸다는 것은
   Stop의 transcript만 말한다.
-- **send 기록**: hook에 오른 패널만 `submitted_sends`에 send를 둔다. 넣는 곳은
-  `record_submitted` 하나다 — Enter를 쓴 때, 또는 제출이 빚진 Enter를 정산한 때.
-  포기하거나(`HELD_ENTER_TIMEOUT`) 부팅으로 버린 Enter의 send는 기록되지 않는다.
-  빼는 곳은 Stop의 보고, lost-turn reconcile(남은 것을 모두), 패널 제거다.
+- **send 기록**(`SendBook`): 기록은 paste할 때 생기고(hook 여부와 상관없이
+  claude 패널마다), 상태는 둘이다. `Pasted`는 Enter를 아직 쓰지 않은 것,
+  `Entered`는 Enter를 썼거나 제출이 그 marker를 실은 것이다. 포기하거나
+  (`HELD_ENTER_TIMEOUT`) 버린 Enter의 send는 `Pasted`로 남고, 뒤에 다른 키가
+  제출하면 그 제출이 `Entered`로 옮기고 턴에 종류를 준다. Stop에서 패널을
+  `Working`에 두는 것은 `Entered` 기록뿐이다. 기록을 지우는 길은 셋뿐이다: 그것을
+  받았다고 보고한 Stop, 대화가 바뀐 것(`/clear`, `/resume`, 새 transcript —
+  SessionStart가 다른 대화를 알리면 패널의 기록을 모두 버린다), 그리고 lost-turn
+  reconcile. reconcile은 잃은 턴이 열리기 전에 paste한 기록만 버린다: 기록마다
+  paste할 때 패널이 연 capture turn 수를 적어 두고, 잃은 턴의 번호 이하인 것을
+  버린다. 그 턴이 도는 동안 paste한 send는 남아 제 턴을 기다린다. 패널이 없어지면
+  그 기록도 함께 없어진다.
 - **턴을 여는 것**: caucus send의 paste(지금처럼 — watch와 조건부 send가 "send가
   곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. send의
   턴이 Enter 전에 Stop으로 닫혔으면 그 제출이 같은 종류로 다시 연다.
@@ -1227,7 +1241,7 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   `queued_command` attachment에서만, 큐에 들어가 있을 뿐인 `enqueue`는 빼고 —
   caucus는 그 send를 기록에서 지운다. 보고되지 않은 send가 남았으면 claude가 아직
   돌리지 않은 것이라 `Working`을 유지하고 capture turn을 다시 연다. 돌지 않을
-  send는 lost-turn probe가 패널을 닫으며 모두 버린다. 사용자가 턴 뒤에 큐에 넣은
+  send는 lost-turn probe가 패널을 닫으며 버린다(위의 reconcile 규칙). 사용자가 턴 뒤에 큐에 넣은
   프롬프트는 추적하지 않는다: 그 패널은 Stop에서 `Idle`이 되고, 큐에서 꺼낸 턴은
   보이지 않는다. 다른 id의 제출은 그 턴이 Stop 없이 끊겼다는 뜻이라 capture turn을
   닫고 새로 연다 — caucus는 패널마다 마지막 `prompt_id`만 둔다.
@@ -1257,9 +1271,12 @@ I-9의 `\r` 카운터 그대로다. env 없는 Stop(§7.8)이 hook 패널로 해
   같다.
 - Enter 없이 쓴 텍스트에는 marker가 없다. 뒤에 따로 쓴 Enter가 그것을 제출하면
   사용자의 턴으로 열린다.
-- marker 줄은 패널 화면과 transcript에 그대로 보인다.
+- 답인지는 화면 판독으로 가른다: 판독이 알아보지 못한 대화상자에 쓴 답은 marker가
+  붙고, 그 기록은 lost-turn reconcile이 버릴 때까지 패널을 `Working`에 둔다.
+- 대화가 바뀐 것은 SessionStart hook으로만 안다.
 - 사용자의 paste는 시작 중인 agent에도 곧바로 쓰이므로, 입력이 열리기 전에 닿으면
   agent가 그것을 놓칠 수 있다.
+- marker 줄은 패널 화면과 transcript에 그대로 보인다.
 - Stop hook은 Stop마다 transcript 전체를 읽는다.
 - marker id를 싣지 않는 구버전 hook 바이너리(sub-host의 사본 등)와 짝지어지면
   send가 보고되지 않아 매 턴을 lost-turn reconcile이 닫는다.
@@ -2037,7 +2054,7 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시 다시 연다
   (열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이 사라진다).
   제출 hook으로 옮긴 패널(§7.11)은 이 카운터를 쓰지 않는다: 잔량은 Stop이 아직
-  보고하지 않은 caucus send다(`submitted_sends`).
+  보고하지 않은 caucus send다(`sends`의 `Entered` 기록).
 - **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅(`close_local_command`)은
   **caucus가 분류해 턴을 열지 않은 경우**(`local_commands_without_turn` 마커) 턴도 패널 상태도
   건드리지 않는다. 그러지 않으면 compact 진행 중 도착해 CLI 큐에 대기 중인 프롬프트의 턴을

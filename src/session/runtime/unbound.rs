@@ -193,7 +193,6 @@ impl Multiplexer {
         // the panel counts its `\r`s again.
         if self.submit_hooked.remove(&panel_id) {
             self.hooked_turns.remove(&panel_id);
-            self.submitted_sends.remove(&panel_id);
         }
         let wants_reply = Some(panel_id) == self.main_panel_id;
         let bound = TurnSignal {

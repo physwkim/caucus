@@ -152,16 +152,6 @@ impl LostTurnProbe {
     }
 }
 
-/// A send caucus submits to a claude panel, known by the marker line its
-/// text ends with ([`crate::signal::marked`]): claude's submit and its
-/// transcript carry the id, so nothing about the send is inferred from text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct MarkedSend {
-    pub(super) id: SendId,
-    /// What its turn is opened as.
-    pub(super) kind: Submission,
-}
-
 /// What a submitted line is, for [`Multiplexer::open_turn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Submission {
@@ -462,8 +452,11 @@ impl Multiplexer {
         // panel's claude says so itself; any other panel's boundary consumes
         // the prompt it ends and reads what caucus delivered while it ran.
         let hooked = self.submit_hooked.contains(&signal.panel_id);
+        let unreported = self
+            .sends
+            .take_reported(signal.panel_id, &signal.sends_taken);
         let queued_prompt_pending = if hooked {
-            self.take_reported_sends(&signal)
+            unreported
         } else {
             self.consume_outstanding_prompt(signal.panel_id)
         };
@@ -666,13 +659,15 @@ impl Multiplexer {
     /// The first puts the panel on its hooks: from then on its `\r`s count
     /// nothing, and what they counted is dropped. A submit holding a paste
     /// whose Enter is owed means another key submitted it, so that Enter is
-    /// settled ([`Multiplexer::settle_enter_submitted`]). The turn opens as
-    /// its sends' (again, if a Stop closed it before their `\r`); a submit
-    /// with none caucus knows is someone else's prompt. Under a `prompt_id`
-    /// new to a running turn, that turn ended without a Stop, interrupted, so
-    /// its capture closes. A submit consumes no send: claude submits a prompt
-    /// it queues at once, before it runs it, so only its Stop's transcript
-    /// says a send was taken ([`Multiplexer::take_reported_sends`]).
+    /// settled ([`Multiplexer::settle_enter_submitted`]). Its sends are
+    /// submitted, a paste whose Enter was given up included, and the turn
+    /// opens as theirs (again, if a Stop closed it before their `\r`); a
+    /// submit with none caucus knows is someone else's prompt. Under a
+    /// `prompt_id` new to a running turn, that turn ended without a Stop,
+    /// interrupted, so its capture closes. A submit consumes no send: claude
+    /// submits a prompt it queues at once, before it runs it, so only its
+    /// Stop's transcript says a send was taken
+    /// ([`sends::SendBook::take_reported`](super::sends::SendBook::take_reported)).
     pub(super) fn handle_prompt_submit(
         &mut self,
         panel_id: PanelId,
@@ -692,7 +687,7 @@ impl Multiplexer {
             self.outstanding_prompts.remove(&panel_id);
         }
         self.settle_enter_submitted(panel_id, sends);
-        let sent = self.kind_of_sends(panel_id, sends);
+        let sent = self.sends.enter(panel_id, sends);
         let prior = self.hooked_turns.remove(&panel_id);
         let interrupted = working
             && prompt_id
@@ -714,39 +709,6 @@ impl Multiplexer {
         }
     }
 
-    /// What the turn of a submit holding `sends` opens as: the kind of the
-    /// sends caucus knows among them, a prompt's dominating a task
-    /// envelope's; `None` when it knows none.
-    fn kind_of_sends(&self, panel_id: PanelId, sends: &[SendId]) -> Option<Submission> {
-        let kinds: Vec<Submission> = self
-            .submitted_sends
-            .get(&panel_id)?
-            .iter()
-            .filter(|send| sends.contains(&send.id))
-            .map(|send| send.kind)
-            .collect();
-        match kinds.first()? {
-            _ if kinds.contains(&Submission::Work) => Some(Submission::Work),
-            kind => Some(*kind),
-        }
-    }
-
-    /// Drop the sends of the submit-hooked panel that its Stop `signal`
-    /// reports claude took, and say whether any is left: submitted, not yet
-    /// taken, so claude runs it as a turn to come and the panel keeps
-    /// working. The lost-turn probe drops a send that never runs.
-    fn take_reported_sends(&mut self, signal: &TurnSignal) -> bool {
-        let Some(sends) = self.submitted_sends.get_mut(&signal.panel_id) else {
-            return false;
-        };
-        sends.retain(|send| !signal.sends_taken.contains(&send.id));
-        if sends.is_empty() {
-            self.submitted_sends.remove(&signal.panel_id);
-            return false;
-        }
-        true
-    }
-
     /// Move the panel to the conversation its own `SessionStart` from
     /// `source` names, when that is not the one it has: `/clear` began a new
     /// one, a resume continued another (whose turns `--resume` can continue),
@@ -763,6 +725,13 @@ impl Multiplexer {
         let Some(manifest) = self.manifests.get_mut(&panel) else {
             return;
         };
+        if manifest
+            .claude_session_id()
+            .is_some_and(|known| known != sid)
+        {
+            // No Stop of this conversation reports a send of the last one.
+            self.sends.forget(panel);
+        }
         let resumed = source == "resume";
         let moves = resumed || source == "clear" || manifest.claude_session_id().is_none();
         if !moves || manifest.claude_session_id() == Some(sid) {
@@ -914,14 +883,15 @@ impl Multiplexer {
         self.lost_turn_probe.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);
-        self.submitted_sends.remove(&panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
         if panel.state() != PanelState::Working {
             return;
         }
+        let opened = panel.capture().total_turns().saturating_sub(1);
         panel.end_turn();
+        self.sends.lost_turn(panel_id, opened);
         let _ = lifecycle::transition(panel, PanelState::Idle);
         let record = match loss {
             LostTurn::Unsignalled => {
@@ -1127,9 +1097,10 @@ impl Multiplexer {
         if answers_blocked_prompt {
             return;
         }
-        let owed_prompt = self
-            .settle_owed_enter(panel_id)
-            .is_some_and(|settled| settled.prompt);
+        let owed_prompt = self.settle_owed_enter(panel_id).is_some_and(|settled| {
+            self.sends.enter(panel_id, &settled.sends);
+            settled.prompt
+        });
         if own_prompt || owed_prompt {
             self.note_prompt_outstanding(panel_id);
         }
