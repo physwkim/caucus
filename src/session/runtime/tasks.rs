@@ -338,7 +338,10 @@ impl Multiplexer {
                     self.outbox.reports_pending = true;
                 }
                 (Some(ControlResponse::Ok), Sent::Notice(_)) => {}
-                (Some(ControlResponse::Refused { .. }), Sent::Notice(notice)) => {
+                (answer, Sent::Notice(notice)) => {
+                    if !matches!(answer, Some(ControlResponse::Refused { .. })) {
+                        warn!(%panel, ?answer, "task notice not written; trying again");
+                    }
                     self.outbox
                         .notices
                         .entry(panel)
@@ -350,9 +353,6 @@ impl Multiplexer {
                         warn!(%panel, ?answer, "task envelope not written; trying again");
                     }
                     self.outbox.instructions_pending = true;
-                }
-                (answer, Sent::Notice(_)) => {
-                    warn!(%panel, ?answer, "task notice not written; dropped");
                 }
             }
         }
@@ -2185,6 +2185,32 @@ mod tests {
             mux.poll_task_delivery();
             mux.poll_task_delivery();
             assert!(screen(&mut mux, worker).contains(&instruction), "then goes");
+            mux.shutdown();
+        }
+
+        /// A notice whose send failed, not only one refused, goes back to the
+        /// front of its queue to be sent again.
+        #[tokio::test]
+        async fn a_notice_that_was_not_written_is_kept() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let panel = mux.panels.iter_mut().find(|p| p.id == worker).unwrap();
+            crate::panel::lifecycle::transition(panel, PanelState::Exited).unwrap();
+            for answer in [Some(ControlResponse::error("input restarted")), None] {
+                let (tx, reply) = oneshot::channel();
+                match answer {
+                    Some(answer) => tx.send(answer).unwrap(),
+                    None => drop(tx),
+                }
+                let sent = Sent::Notice(Notice::Told("[task 1 from user] canceled".into()));
+                mux.outbox
+                    .in_flight
+                    .insert(worker, InFlight { sent, reply });
+                mux.poll_task_delivery();
+                assert_eq!(mux.outbox.notices[&worker].len(), 1, "kept");
+                mux.outbox.notices.clear();
+            }
             mux.shutdown();
         }
 
