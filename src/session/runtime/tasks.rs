@@ -49,8 +49,8 @@ pub(super) struct TaskOutbox {
     notices: HashMap<PanelId, VecDeque<String>>,
     /// The envelope being typed into each panel and its send's answer.
     in_flight: HashMap<PanelId, InFlight>,
-    /// Whether the store may hold an instruction not yet sent. Starts set,
-    /// so a resumed session's are found.
+    /// Whether the store may hold an instruction not yet sent to a live
+    /// panel. Starts set, so a resumed session's are found.
     instructions_pending: bool,
     /// Whether the store may owe a live panel a settle report. Starts set
     /// for the same reason.
@@ -293,10 +293,16 @@ impl Multiplexer {
         }
 
         if self.outbox.instructions_pending {
-            let owed = self.tasks.undelivered();
-            self.outbox.instructions_pending = !owed.is_empty();
+            // An assignee not on screen (a sub-host panel whose host has
+            // not linked) is skipped, as a delegator is for reports; it is
+            // looked up again when it joins.
+            let mut pending = false;
             let mut first: HashSet<PanelId> = HashSet::new();
-            for next in owed {
+            for next in self.tasks.undelivered() {
+                if !self.panels.iter().any(|p| p.id == next.tenant) {
+                    continue;
+                }
+                pending = true;
                 // Only each panel's oldest owed instruction, in order.
                 if !first.insert(next.tenant)
                     || self.outbox.in_flight.contains_key(&next.tenant)
@@ -318,6 +324,7 @@ impl Multiplexer {
                     },
                 );
             }
+            self.outbox.instructions_pending = pending;
         }
 
         if self.outbox.reports_pending {
@@ -1644,6 +1651,35 @@ mod tests {
                 ControlResponse::A2a { response } => response,
                 other => panic!("{tool}: {other:?}"),
             }
+        }
+
+        /// A task for an assignee that is not on screen is not sent, and so
+        /// not retried and warned about each tick, until the assignee joins;
+        /// then it is typed in.
+        #[tokio::test]
+        async fn an_instruction_waits_for_its_assignee_to_join() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let away = cat_panel("worker");
+            let away_id = away.id;
+            let task = delegate_as(&mut mux, Principal::User, away_id, "do it");
+            for _ in 0..3 {
+                mux.poll_task_delivery();
+            }
+            assert!(!mux.outbox.in_flight.contains_key(&away_id), "nothing sent");
+            assert!(!mux.outbox.instructions_pending, "nothing to look for");
+            let manifest = crate::agent::manifest::AgentManifest::new(
+                mux.session.id,
+                away_id,
+                "worker",
+                "worker-1".to_string(),
+                crate::role::spec::AgentCli::Claude,
+                None,
+            );
+            mux.install_panel(away, manifest, None);
+            mux.poll_task_delivery();
+            assert!(screen(&mut mux, away_id).contains(&format!("[task {task} from user] do it")));
+            mux.shutdown();
         }
 
         /// A report owed to a delegator that is not on screen waits for it,
