@@ -2097,7 +2097,7 @@ custom binding이고 URI는 `urn:caucus:a2a:control-socket:v1`이다(§5.8). TCP
 | `ListTasks` | `ListTasksRequest` → `ListTasksResponse` | `tenant` = 맡은 패널 필터, `contextId`·`status`·`statusTimestampAfter` 필터. 상태 시각 내림차순, `pageSize` 1–100(기본 50), 커서 `pageToken`(마지막 페이지면 `nextPageToken: ""`), `includeArtifacts` 기본 false(그때 `artifacts` 필드 없음) |
 | `CancelTask` | `CancelTaskRequest` → `Task` | 맡긴 쪽·사용자만. 끝난 Task면 `task_not_cancelable` |
 | `SubscribeToTask` | `SubscribeToTaskRequest` → 첫 줄 `StreamResponse{task}` | 이후 `{"id":…,"event":<StreamResponse>}` 줄(`statusUpdate`·`artifactUpdate`). 끝난 상태의 `statusUpdate` 뒤에 연결을 닫는다. 끝난 Task면 `unsupported_operation` |
-| `GetAgentCard` | `{"tenant":…}` → `AgentCard` | 이 바인딩의 발견 방법(well-known URI 대신, §8.2). A2A 코어 메서드가 아니다 |
+| `GetAgentCard` | `{"tenant":…}` → `AgentCard` | 이 바인딩의 발견 방법(well-known URI 대신, §8.2). A2A 코어 메서드가 아니다. `tenant`이 이 세션의 패널이면 지금 일을 받지 못해도(종료, 보고할 수 없는 role) 카드를 준다 |
 | `GetExtendedAgentCard` | | `unsupported_operation` (`extendedAgentCard: false`) |
 | push 설정 4종 | | `push_notification_not_supported` |
 

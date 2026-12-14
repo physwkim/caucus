@@ -815,7 +815,7 @@ impl Multiplexer {
                 )))
             }
             A2aCall::GetAgentCard { tenant } => {
-                let panel = self.live_tenant(Some(&tenant))?;
+                let panel = self.session_panel(Some(&tenant))?;
                 Ok(Now(a2a_response(self.agent_card(panel))))
             }
             A2aCall::TaskUpdate(report) => {
@@ -896,6 +896,25 @@ impl Multiplexer {
     }
 
     /// The live panel `tenant` names: a new task's assignee, a card's panel.
+    /// `tenant`, which must name a panel of this session: what a card is
+    /// read for, whether or not the panel takes work now.
+    fn session_panel(&self, tenant: Option<&str>) -> Result<PanelId, Refusal> {
+        let panel = parse_tenant(tenant)?.ok_or_else(|| {
+            Refusal::new(
+                ErrorCode::InvalidRequest,
+                "`tenant` is required: the id of the panel to address",
+            )
+        })?;
+        if self.panels.iter().any(|p| p.id == panel) {
+            Ok(panel)
+        } else {
+            Err(Refusal::new(
+                ErrorCode::InvalidRequest,
+                format!("tenant {panel} is not a panel of this session"),
+            ))
+        }
+    }
+
     fn live_tenant(&self, tenant: Option<&str>) -> Result<PanelId, Refusal> {
         let panel = parse_tenant(tenant)?.ok_or_else(|| {
             Refusal::new(
@@ -1719,6 +1738,27 @@ mod tests {
             assert!(card.capabilities.streaming && !card.capabilities.push_notifications);
             assert_eq!(card.skills[0].id, "worker");
             assert!(card.description.starts_with("worker"));
+            p.mux.shutdown();
+        }
+
+        /// A card is read for any panel of the session, also one that takes
+        /// no work now, but not for an id that is no panel of it.
+        #[tokio::test]
+        async fn a_card_is_read_for_a_panel_that_takes_no_work() {
+            let mut p = panels();
+            let worker = p.worker;
+            let panel = p.mux.panels.iter_mut().find(|q| q.id == worker).unwrap();
+            crate::panel::lifecycle::transition(panel, PanelState::Exited).unwrap();
+            let card =
+                |p: &mut Panels, tenant: String| p.now(None, A2aCall::GetAgentCard { tenant });
+            assert!(matches!(
+                card(&mut p, worker.to_string()),
+                ControlResponse::A2a { .. }
+            ));
+            assert_eq!(
+                code(card(&mut p, PanelId::new().to_string())),
+                ErrorCode::InvalidRequest
+            );
             p.mux.shutdown();
         }
     }
