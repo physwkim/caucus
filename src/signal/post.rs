@@ -367,8 +367,8 @@ fn birth_env(pid: u32) -> Option<Vec<u8>> {
         return None;
     }
     buf.truncate(size);
-    // `argc`, the executable's path padded with NULs, `argc` arguments, and
-    // then the environment.
+    // `argc`, the executable's path padded with NULs, `argc` arguments, the
+    // environment, an empty string, and then strings the kernel adds.
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
     let rest = &buf[4..];
     let mut at = rest.iter().position(|&b| b == 0)?;
@@ -380,7 +380,11 @@ fn birth_env(pid: u32) -> Option<Vec<u8>> {
         let end = env.iter().position(|&b| b == 0)?;
         env = &env[end + 1..];
     }
-    Some(env.to_vec())
+    let mut len = 0;
+    while env.get(len).is_some_and(|&b| b != 0) {
+        len += env[len..].iter().position(|&b| b == 0)? + 1;
+    }
+    Some(env[..len].to_vec())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -870,10 +874,16 @@ mod tests {
             .env_clear()
             .spawn()
             .unwrap();
+        let env = birth_env(bare.id());
         let started_by = claude_of(bare.id()).started_by;
         bare.kill().unwrap();
         bare.wait().unwrap();
-        assert_eq!(started_by, None);
+        assert_eq!(
+            started_by,
+            None,
+            "{:?}",
+            env.map(|env| String::from_utf8_lossy(&env).into_owned())
+        );
     }
 
     fn transcript(lines: &[&str]) -> tempfile::NamedTempFile {
