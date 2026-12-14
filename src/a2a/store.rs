@@ -7,8 +7,8 @@
 //! Each mutation returns a [`Delta`]: what changed, as A2A stream items, for
 //! the multiplexer to publish and deliver.
 //!
-//! A task is an [`Entry`]: `Open` or `Closed`. Only an open task has methods
-//! that change it, and closing one consumes it into a [`ClosedTask`], which
+//! A task is an `Entry`: `Open` or `Closed`. Only an open task has methods
+//! that change it, and closing one consumes it into a `ClosedTask`, which
 //! has none — a terminal task cannot change by construction, not by a check
 //! someone has to remember. What an assignee may report is a [`Report`],
 //! which cannot say `submitted` or `canceled`: a task is submitted only by
