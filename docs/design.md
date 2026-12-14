@@ -1127,8 +1127,9 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 **알려진 한계**
 
 - `CLAUDE_PID`를 넣지 않는 구버전 Claude Code, 이 변경 전 `caucus`가 PATH에 있는
-  호스트, 태생 env를 읽지 못하는 OS에서는 `Unproven`이라 main과 같이 동작한다 —
-  중첩 claude의 Stop도 패널의 것으로 센다.
+  호스트, 태생 env를 읽지 못하는 OS에서는 모든 신호가 `Unproven`이다 — 중첩 claude의
+  Stop도 패널의 것으로 세고, 제출은 모두 버린다. 그래서 그 Hook 모드 패널에 사용자가
+  친 프롬프트는 턴을 열지 못한다. spawn 때 이것을 가릴 Claude Code 버전 검사는 없다.
 - `CLAUDE_PID`를 지우고 띄운 중첩 claude(`env -u CLAUDE_PID claude -p`, `env -i`)는
   `no_claude`로 읽혀 패널의 신호로 센다. 패널을 멈추게 하지는 않는다.
 - 패널의 claude를 띄우기 전에 `CLAUDE_PID`를 스스로 export하는 launcher면 패널
