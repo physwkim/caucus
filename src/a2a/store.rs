@@ -241,13 +241,13 @@ impl Common {
         (self.created_seq, self.created_at, self.id)
     }
 
-    /// Re-address the task after its panel came back under a new id (resume,
-    /// restart). Touches the panel ids only — never the A2A task.
     /// Whether `panel` holds or delegated this task.
     fn names(&self, panel: PanelId) -> bool {
         self.tenant == panel || self.delegator == Principal::Panel(panel)
     }
 
+    /// Re-address the task after its panel came back under a new id (resume,
+    /// restart). Touches the panel ids only — never the A2A task.
     fn rebind(&mut self, old: PanelId, new: PanelId) -> bool {
         let mut changed = false;
         if self.tenant == old {
