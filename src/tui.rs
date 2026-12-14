@@ -502,8 +502,8 @@ fn spawn_fresh_roster(
 /// last.
 fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
     const NOT_RESTORED: &str = "could not be restored on resume";
-    // Checked once, before anything is restored: a missing hook refuses the
-    // resume rather than failing its claude panels one by one.
+    // Checked once, before anything is restored, so a missing hook refuses
+    // the whole resume.
     if let Err(why) = mux.check_resume_hooks(record) {
         bail!("cannot resume session {}: {why}", record.id);
     }

@@ -735,8 +735,8 @@ mod tests {
         );
     }
 
-    /// A turn kind keeps the wire spelling it had before a submit could ride
-    /// the unbound path, and a submit comes back as one.
+    /// A turn kind is spelled as a bare [`TurnKind`], as an older caucus
+    /// posts it, and a submit reads back as one.
     #[test]
     fn an_unbound_kind_reads_back_as_written() {
         for kind in [
