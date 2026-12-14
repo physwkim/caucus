@@ -85,8 +85,8 @@ enum SignalOwner {
     Panel,
     /// A claude the panel's agent started: dropped.
     Nested,
-    /// The hook could not tell: handled as a signal of the panel, as before
-    /// hooks could tell.
+    /// The hook could not tell: its turn signals count for the panel, and
+    /// its `SessionStart` moves no conversation.
     Unproven,
 }
 
@@ -959,10 +959,10 @@ mod tests {
     }
 
     /// A hook that cannot tell whose it is (no claude named, or its birth
-    /// unread) is handled as before hooks could tell: its Stop settles the
-    /// panel, and no `SessionStart` of it moves the conversation.
+    /// unread): its Stop settles the panel, and no `SessionStart` of it
+    /// moves the conversation.
     #[tokio::test]
-    async fn a_hook_that_cannot_tell_is_handled_as_before() {
+    async fn a_hook_that_cannot_tell_settles_its_turn_and_moves_nothing() {
         for claude in [
             None,
             Some(HookClaude {
