@@ -151,7 +151,7 @@ impl LostTurnProbe {
     }
 }
 
-/// What a submitted line is, for [`Multiplexer::note_submission`].
+/// What a submitted line is, for [`Multiplexer::open_turn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Submission {
     /// Work for the panel: a prompt, an answer, a hand-typed line.
