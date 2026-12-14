@@ -698,12 +698,14 @@ impl Multiplexer {
                     self.pasted_turn.remove(&panel);
                     if opens {
                         let opened = self.open_turn(panel, kind);
-                        if opened.working {
-                            let turns = self.panels.iter().find(|p| p.id == panel);
-                            let turns = turns.map_or(0, |p| p.capture().total_turns());
+                        let turn = opened.working.then(|| {
+                            let p = self.panels.iter().find(|p| p.id == panel);
+                            p.map_or(0, |p| p.capture().total_turns())
+                        });
+                        if turn.is_some() || opened.watch {
                             let watch = opened.watch;
                             self.pasted_turn
-                                .insert(panel, super::input::PastedTurn { turns, watch });
+                                .insert(panel, super::input::PastedTurn { turn, watch });
                         }
                     }
                 }
@@ -1672,6 +1674,30 @@ mod tests {
             assert_eq!(state_of(&mux, id), PanelState::Idle);
             assert_eq!(mux.worker_watched(id), watched, "watched before: {watched}");
         }
+        mux.shutdown();
+    }
+
+    /// A paste to a panel already working arms the watch but opens no turn;
+    /// when the user takes its line the watch goes all the same, and the
+    /// turn the panel was on stays.
+    #[tokio::test]
+    async fn a_taken_line_disarms_the_watch_it_armed_on_a_working_panel() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        mux.main_panel_id = Some(PanelId::new());
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let panel = mux.panels.iter_mut().find(|p| p.id == id).unwrap();
+        panel.begin_turn();
+        panel.state = PanelState::Working;
+        assert!(!mux.worker_watched(id));
+
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_keys(id, "pasted", true, None, tx);
+        assert!(mux.worker_watched(id), "the paste armed it");
+        take_line(&mut mux, id);
+        assert!(!mux.worker_watched(id), "the taken paste's watch stayed");
+        assert_eq!(state_of(&mux, id), PanelState::Working);
         mux.shutdown();
     }
 

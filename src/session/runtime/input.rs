@@ -162,12 +162,13 @@ pub(super) struct Opened {
     pub(super) watch: bool,
 }
 
-/// The turn a paste whose Enter is owed opened ([`Multiplexer::pasted_turn`]).
+/// What a paste whose Enter is owed opened ([`Multiplexer::pasted_turn`]).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PastedTurn {
-    /// The panel's capture count once it was open.
-    pub(super) turns: usize,
-    /// Its opening armed the panel's watch.
+    /// The panel's capture count once the turn it opened was open; `None`
+    /// when the panel was working already.
+    pub(super) turn: Option<usize>,
+    /// It armed the panel's watch.
     pub(super) watch: bool,
 }
 
@@ -1097,17 +1098,23 @@ impl Multiplexer {
     }
 
     /// The user took the line of a paste whose Enter was owed, or cleared it
-    /// with Ctrl-C: nothing was submitted, so the turn that paste opened
-    /// ([`Multiplexer::pasted_turn`]) closes, if it is still the panel's,
-    /// with the watch it armed.
+    /// with Ctrl-C: nothing was submitted, so the watch that paste armed
+    /// ([`Multiplexer::pasted_turn`]) goes, and the turn it opened closes if
+    /// it is still the panel's.
     pub(super) fn withdraw_pasted_turn(&mut self, panel_id: PanelId) {
-        let Some(turn) = self.pasted_turn.remove(&panel_id) else {
+        let Some(pasted) = self.pasted_turn.remove(&panel_id) else {
+            return;
+        };
+        if pasted.watch {
+            self.disarm_worker_watch(panel_id);
+        }
+        let Some(turns) = pasted.turn else {
             return;
         };
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
-        if panel.state() != PanelState::Working || panel.capture().total_turns() != turn.turns {
+        if panel.state() != PanelState::Working || panel.capture().total_turns() != turns {
             return;
         }
         panel.end_turn();
@@ -1117,9 +1124,6 @@ impl Multiplexer {
             && let Err(err) = manifest::record_turn_reconciled(manifest, &self.session.root_dir)
         {
             warn!(panel = %panel_id, error = %err, "withdrawn turn manifest write failed");
-        }
-        if turn.watch {
-            self.disarm_worker_watch(panel_id);
         }
     }
 
