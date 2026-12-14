@@ -700,11 +700,11 @@ impl Multiplexer {
                 Note::Submit {
                     counts,
                     opens,
-                    send,
+                    ref sends,
                     local,
                 } => {
-                    if let Some(id) = send {
-                        self.sends.enter(panel, &[id]);
+                    if !sends.is_empty() {
+                        self.sends.enter(panel, sends);
                     }
                     // A local command opens no turn and fires no Stop; the one
                     // a hook closes is marked, so that close takes no prompt's

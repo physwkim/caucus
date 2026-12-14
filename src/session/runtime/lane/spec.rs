@@ -32,7 +32,8 @@ struct MEnter {
 enum MLine {
     #[default]
     Empty,
-    User,
+    /// The user's, onto caucus text with this marker and kind when edited.
+    User(Option<(Option<SendId>, Submission)>),
     Ours {
         prompt: bool,
         local: bool,
@@ -54,6 +55,8 @@ struct MWrite {
     what: What,
     counts: bool,
     local: bool,
+    opens: Option<Submission>,
+    took: Vec<SendId>,
     marker: Option<SendId>,
     done: Vec<(InputId, Kind)>,
 }
@@ -91,6 +94,16 @@ fn kind(answer: &Answer) -> Kind {
         Answer::Lost(_) => Kind::Lost,
     }
 }
+
+/// What a `\r` counts, whether it runs a local command, what it opens,
+/// takes and settles.
+type Pressed = (
+    bool,
+    bool,
+    Option<Submission>,
+    Vec<SendId>,
+    Vec<(InputId, Kind)>,
+);
 
 enum Action {
     Enter,
@@ -241,6 +254,8 @@ impl Model {
                     what: What::Interrupt,
                     counts: false,
                     local: false,
+                    opens: None,
+                    took: Vec::new(),
                     marker: None,
                     done: vec![(id, Kind::Written)],
                 });
@@ -250,6 +265,8 @@ impl Model {
                 what: What::Pick,
                 counts: false,
                 local: false,
+                opens: None,
+                took: Vec::new(),
                 marker: None,
                 done: vec![(id, Kind::Written)],
             }),
@@ -288,6 +305,8 @@ impl Model {
                     what: What::Paste,
                     counts: false,
                     local: false,
+                    opens: None,
+                    took: Vec::new(),
                     marker: None,
                     done: Vec::new(),
                 });
@@ -300,11 +319,7 @@ impl Model {
                     self.enter = None;
                     self.line = MLine::Empty;
                 }
-                if let MLine::Ours {
-                    marker: Some(m), ..
-                } = &self.line
-                    && sends.contains(m)
-                {
+                if self.line_marker().is_some_and(|m| sends.contains(&m)) {
                     self.line = MLine::Empty;
                 }
             }
@@ -328,7 +343,9 @@ impl Model {
             Action::Enter => {
                 let enter = self.enter.take().expect("an Enter is owed");
                 let counts = !enter.chooser && (enter.prompt || self.line != MLine::Empty);
+                let mut took: Vec<SendId> = enter.marker.into_iter().collect();
                 if !enter.chooser {
+                    took.extend(self.line_marker());
                     self.line = MLine::Empty;
                 }
                 writes.push(MWrite {
@@ -336,6 +353,8 @@ impl Model {
                     what: What::Enter,
                     counts,
                     local: enter.local && !enter.chooser,
+                    opens: None,
+                    took,
                     marker: None,
                     done: vec![(enter.id, Kind::Submitted)],
                 });
@@ -386,18 +405,22 @@ impl Model {
                     what: What::Text,
                     counts: false,
                     local: false,
+                    opens: None,
+                    took: Vec::new(),
                     marker: None,
                     done: vec![(id, Kind::Written)],
                 });
                 return;
             }
-            let (counts, local, mut done) = self.press_enter(view);
+            let (counts, local, opens, took, mut done) = self.press_enter(view, send.kind);
             done.push((id, Kind::Submitted));
             writes.push(MWrite {
                 input: Some(id),
                 what: What::Text,
                 counts,
                 local,
+                opens,
+                took,
                 marker: None,
                 done,
             });
@@ -415,6 +438,8 @@ impl Model {
             what: What::Text,
             counts: false,
             local: false,
+            opens: None,
+            took: Vec::new(),
             marker,
             done: Vec::new(),
         };
@@ -437,7 +462,9 @@ impl Model {
         } else if send.enter {
             write.counts = !view.chooser && (prompt || self.line != MLine::Empty);
             write.local = local;
+            write.took.extend(marker);
             if !view.chooser {
+                write.took.extend(self.line_marker());
                 self.line = MLine::Empty;
             }
             write.done.push((id, Kind::Submitted));
@@ -455,42 +482,68 @@ impl Model {
         writes.push(write);
     }
 
-    /// A `\r` that is not a send's own: what it counts, whether it submits
-    /// a hook-closed local command, and what it settles.
-    fn press_enter(&mut self, view: &View) -> (bool, bool, Vec<(InputId, Kind)>) {
+    /// A `\r` of `kind` that is not a send's own: what it counts, whether it
+    /// submits a hook-closed local command, the turn it opens, the marked
+    /// sends it takes, and what it settles.
+    fn press_enter(&mut self, view: &View, kind: Submission) -> Pressed {
         let mut done = Vec::new();
         if view.chooser {
             if self.enter.as_ref().is_some_and(|e| e.chooser) {
                 done.push((self.enter.take().expect("checked").id, Kind::Submitted));
             }
-            return (false, false, done);
+            return (false, false, None, Vec::new(), done);
         }
-        let (mut counts, mut local) = (false, false);
+        let (mut counts, mut local, mut opened, mut took) = (false, false, false, Vec::new());
         if self.enter.as_ref().is_some_and(|e| !e.chooser) {
             let enter = self.enter.take().expect("checked");
-            (counts, local) = (enter.prompt, enter.local);
+            (counts, local, opened) = (enter.prompt, enter.local, true);
+            took.extend(enter.marker);
             done.push((enter.id, Kind::Submitted));
         }
+        took.extend(self.line_marker());
+        let mut opens = None;
         match std::mem::take(&mut self.line) {
             MLine::Empty => {}
-            MLine::User => counts = true,
+            MLine::User(edited) => {
+                counts = true;
+                if !opened {
+                    opens = Some(edited.map_or(kind, |(_, k)| k));
+                }
+            }
             MLine::Ours {
                 prompt,
                 local: ours,
+                kind: k,
                 ..
             } => {
                 counts |= prompt;
                 local |= ours;
+                if prompt && !opened {
+                    opens = Some(k);
+                }
             }
         }
-        (counts, local, done)
+        (counts, local, opens, took, done)
+    }
+
+    /// The marker of caucus text on the line.
+    fn line_marker(&self) -> Option<SendId> {
+        match &self.line {
+            MLine::Empty => None,
+            MLine::User(edited) => edited.and_then(|(m, _)| m),
+            MLine::Ours { marker, .. } => *marker,
+        }
     }
 
     /// The user's edit: the line is theirs, and no longer the command
-    /// caucus pasted into it.
+    /// caucus pasted into it, though its submit still takes its send.
     fn edit(&mut self, view: &View) {
         if !view.chooser {
-            self.line = MLine::User;
+            self.line = MLine::User(match &self.line {
+                MLine::Empty => None,
+                MLine::User(edited) => *edited,
+                MLine::Ours { marker, kind, .. } => Some((*marker, *kind)),
+            });
             if let Some(enter) = &mut self.enter
                 && !enter.chooser
             {
@@ -515,17 +568,17 @@ impl Model {
         writes: &mut Vec<MWrite>,
         answers: &mut Vec<(InputId, Kind)>,
     ) {
-        let (counts, local, mut done) = match key_is(bytes) {
+        let (counts, local, opens, took, mut done) = match key_is(bytes) {
             KeyIs::CtrlC => {
                 self.ctrl_c(answers);
-                (false, false, Vec::new())
+                (false, false, None, Vec::new(), Vec::new())
             }
-            KeyIs::Enter => self.press_enter(view),
+            KeyIs::Enter => self.press_enter(view, Submission::Work),
             KeyIs::Types => {
                 self.edit(view);
-                (false, false, Vec::new())
+                (false, false, None, Vec::new(), Vec::new())
             }
-            KeyIs::Nothing => (false, false, Vec::new()),
+            KeyIs::Nothing => (false, false, None, Vec::new(), Vec::new()),
         };
         done.extend(id.map(|id| (id, Kind::Written)));
         writes.push(MWrite {
@@ -533,6 +586,8 @@ impl Model {
             what,
             counts,
             local,
+            opens,
+            took,
             marker: None,
             done,
         });
@@ -973,6 +1028,18 @@ fn normalize(checker: &Checker, writes: &[Write], event: &Event) -> Vec<MWrite> 
                 .notes
                 .iter()
                 .any(|note| matches!(note, Note::Submit { local: true, .. })),
+            opens: write.notes.iter().find_map(|note| match note {
+                Note::Submit { opens, .. } => *opens,
+                _ => None,
+            }),
+            took: write
+                .notes
+                .iter()
+                .flat_map(|note| match note {
+                    Note::Submit { sends, .. } => sends.clone(),
+                    _ => Vec::new(),
+                })
+                .collect(),
             marker: write.notes.iter().find_map(|note| match note {
                 Note::Line { send, .. } => *send,
                 _ => None,
@@ -1072,10 +1139,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
             Gen::Hook(which) => {
                 let marker = match which {
                     0 => model.enter.as_ref().and_then(|e| e.marker),
-                    1 => match &model.line {
-                        MLine::Ours { marker, .. } => *marker,
-                        _ => None,
-                    },
+                    1 => model.line_marker(),
                     _ => Some(SendId::new()),
                 };
                 Event::Submitted {
