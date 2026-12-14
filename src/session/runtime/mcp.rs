@@ -302,15 +302,23 @@ impl Multiplexer {
     }
 
     /// The turn bookkeeping of a line `text` submitted as `kind`, whose text
-    /// has just been written to `panel`.
-    fn note_written_submission(&mut self, panel: PanelId, text: &str, kind: Submission) {
+    /// has just been written to `panel`; `new_prompt` as for
+    /// [`Self::note_submission`]. Returns whether it counted a prompt.
+    fn note_written_submission(
+        &mut self,
+        panel: PanelId,
+        text: &str,
+        kind: Submission,
+        new_prompt: bool,
+    ) -> bool {
         // Delivering a prompt opens a capture turn and flips the panel to
         // `Working` (`docs/design.md` §4) — only when the line is submitted,
         // since a partial line is not yet a turn, and only once its text has
         // reached the PTY: input held for a booting agent may be refused or
         // never written. The commitment is made here even when the submit is
         // deferred: caucus has decided to submit, and the deferral is only the
-        // mechanical separation the agent needs to accept the Enter.
+        // mechanical separation the agent needs to accept the Enter. An Enter
+        // given up after all withdraws it (`withdraw_submission`).
         //
         // A *local* slash command is not a prompt: it runs entirely inside the
         // agent client, starts no agent turn, and so fires no Stop hook — the
@@ -335,9 +343,10 @@ impl Multiplexer {
         match classify_local_slash_command(text) {
             Some(LocalCommandKind::HookClosed) => {
                 self.local_commands_without_turn.insert(panel);
+                false
             }
-            Some(LocalCommandKind::Hookless) => {}
-            None => self.note_submission(panel, kind),
+            Some(LocalCommandKind::Hookless) => false,
+            None => self.note_submission(panel, kind, new_prompt),
         }
     }
 
@@ -575,11 +584,14 @@ enum SubmitStage {
     /// scales with the paste size). One Enter submits every paste written
     /// since the last, so it answers each of their `waiters`. When one of
     /// those pastes was an unconditional send's, the Enter is that send's and
-    /// is written when due, whatever the conditions of the others.
+    /// is written when due, whatever the conditions of the others. `counted`:
+    /// the line it submits counts an outstanding prompt, withdrawn if the
+    /// Enter is given up ([`Multiplexer::withdraw_submission`]).
     Enter {
         due: Instant,
         waiters: Vec<SendWaiter>,
         unconditional: bool,
+        counted: bool,
     },
 }
 
@@ -774,10 +786,14 @@ impl Multiplexer {
                 // An Enter owed from before the agent went back to booting is
                 // dropped, as its paste was not seen; its sends are told.
                 let dropped = std::mem::replace(stage, SubmitStage::Booting(vec![held]));
+                let counted = matches!(dropped, SubmitStage::Enter { counted: true, .. });
                 for waiter in dropped.into_waiters() {
                     waiter.answer(ControlResponse::error(
                         "send_keys: the agent restarted its input before the Enter was written",
                     ));
+                }
+                if counted {
+                    self.withdraw_submission(panel);
                 }
             }
             None if booting => self.pending_submits.push(PendingSubmit {
@@ -813,6 +829,7 @@ impl Multiplexer {
                 waiter,
             });
         }
+        let behind_owed_enter = plan.defer_submit && self.owed_enter(panel).is_some();
         // A bracketed paste's submitting `\r` was held out of the burst — it
         // must land as a discrete keypress once the agent has ingested the
         // paste, or it is swallowed during the `[Pasted text #N]` commit. The
@@ -824,10 +841,32 @@ impl Multiplexer {
         } else {
             waiter
         };
-        if enter {
-            self.note_written_submission(panel, text, kind);
+        if enter
+            && self.note_written_submission(panel, text, kind, !behind_owed_enter)
+            && let Some(counted) = self.owed_enter(panel)
+        {
+            *counted = true;
         }
         Ok(done)
+    }
+
+    /// Whether `panel`'s owed Enter submits a counted prompt, if it owes one.
+    fn owed_enter(&mut self, panel: PanelId) -> Option<&mut bool> {
+        self.pending_submits
+            .iter_mut()
+            .find(|s| s.panel == panel)
+            .and_then(|s| match &mut s.stage {
+                SubmitStage::Enter { counted, .. } => Some(counted),
+                SubmitStage::Booting(_) => None,
+            })
+    }
+
+    /// The outstanding prompts of `panel` were cleared, its owed Enter's with
+    /// them.
+    pub(super) fn uncount_owed_enter(&mut self, panel: PanelId) {
+        if let Some(counted) = self.owed_enter(panel) {
+            *counted = false;
+        }
     }
 
     /// Record a deferred submit for `panel`: its held-back `\r` becomes
@@ -840,19 +879,21 @@ impl Multiplexer {
         let unconditional = waiter.is_none();
         match self.pending_submits.iter_mut().find(|s| s.panel == panel) {
             Some(s) => {
-                let (mut waiters, merged_unconditional) = match &mut s.stage {
+                let (mut waiters, merged_unconditional, counted) = match &mut s.stage {
                     SubmitStage::Enter {
                         waiters,
                         unconditional,
+                        counted,
                         ..
-                    } => (std::mem::take(waiters), *unconditional),
-                    SubmitStage::Booting(_) => (Vec::new(), false),
+                    } => (std::mem::take(waiters), *unconditional, *counted),
+                    SubmitStage::Booting(_) => (Vec::new(), false, false),
                 };
                 waiters.extend(waiter);
                 s.stage = SubmitStage::Enter {
                     due,
                     waiters,
                     unconditional: unconditional || merged_unconditional,
+                    counted,
                 };
             }
             None => self.pending_submits.push(PendingSubmit {
@@ -861,6 +902,7 @@ impl Multiplexer {
                     due,
                     waiters: waiter.into_iter().collect(),
                     unconditional,
+                    counted: false,
                 },
             }),
         }
@@ -943,8 +985,15 @@ impl Multiplexer {
                     due,
                     waiters,
                     unconditional,
+                    counted,
                 } => {
-                    still_pending.extend(self.write_enter(panel, due, waiters, unconditional));
+                    still_pending.extend(self.write_enter(
+                        panel,
+                        due,
+                        waiters,
+                        unconditional,
+                        counted,
+                    ));
                 }
                 stage => still_pending.push(PendingSubmit { panel, stage }),
             }
@@ -968,6 +1017,7 @@ impl Multiplexer {
         due: Instant,
         mut waiters: Vec<SendWaiter>,
         unconditional: bool,
+        counted: bool,
     ) -> Option<PendingSubmit> {
         let held = |mux: &mut Self, waiters: &[SendWaiter]| {
             waiters.iter().any(|w| w.still_met(mux, panel, "").is_err())
@@ -975,7 +1025,9 @@ impl Multiplexer {
         if !unconditional && held(self, &waiters) {
             waiters.retain(|w| !w.gone());
             if waiters.is_empty() {
-                self.note_submit_abandoned(panel);
+                if counted {
+                    self.withdraw_submission(panel);
+                }
                 return None;
             }
             if held(self, &waiters) {
@@ -986,6 +1038,7 @@ impl Multiplexer {
                             due,
                             waiters,
                             unconditional,
+                            counted,
                         },
                     });
                 }
@@ -998,7 +1051,9 @@ impl Multiplexer {
                         ),
                     });
                 }
-                self.note_submit_abandoned(panel);
+                if counted {
+                    self.withdraw_submission(panel);
+                }
                 return None;
             }
         }
@@ -1123,6 +1178,7 @@ mod tests {
                     due,
                     waiters: Vec::new(),
                     unconditional: true,
+                    counted: false,
                 },
             }
         }
@@ -1832,6 +1888,71 @@ mod tests {
             assert_eq!(shown.matches(text).count(), 1, "{shown}");
         }
         mux.shutdown();
+    }
+
+    /// An Enter given up withdraws the prompt its line counted: alone, the
+    /// turn it opened ends at once; behind a prompt still running, that
+    /// prompt's Stop settles the panel.
+    #[tokio::test]
+    async fn a_given_up_enter_withdraws_its_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let either = || when(&["idle", "working"], None);
+        let state = |mux: &Multiplexer| mux.panels.iter().find(|p| p.id == id).unwrap().state();
+        let give_up = |mux: &mut Multiplexer| {
+            show_menu(mux, id);
+            mux.held_enters_overdue();
+            mux.poll_pending_submits();
+            mux.screen_scan_cache.remove(&id);
+        };
+
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "alone", true, either(), tx);
+        assert_eq!(state(&mux), PanelState::Working);
+        give_up(&mut mux);
+        assert_eq!(state(&mux), PanelState::Idle);
+        assert!(!mux.outstanding_prompts.contains_key(&id));
+
+        McpToolSurface::send_keys(&mut mux, id, "running", true).unwrap();
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "behind", true, either(), tx);
+        give_up(&mut mux);
+        assert_eq!(state(&mux), PanelState::Working);
+        stop(&mut mux, id);
+        assert_eq!(state(&mux), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// Two pastes one Enter submits are one prompt, settled by one Stop.
+    #[tokio::test]
+    async fn pastes_under_one_enter_count_one_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        McpToolSurface::send_keys(&mut mux, id, "one", true).unwrap();
+        McpToolSurface::send_keys(&mut mux, id, "two", true).unwrap();
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        stop(&mut mux, id);
+        let panel = mux.panels.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(panel.state(), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    fn stop(mux: &mut Multiplexer, id: PanelId) {
+        let signal = crate::signal::TurnSignal::now(
+            mux.session.id,
+            id,
+            crate::signal::TurnKind::Stop,
+            None,
+            serde_json::Value::Null,
+        );
+        mux.handle_signal(signal);
     }
 
     /// An unconditional send's Enter is its own: a conditional send pasted

@@ -2092,6 +2092,58 @@ mod tests {
             mux.shutdown();
         }
 
+        /// The Enter sent again for a pasted envelope is its one submission:
+        /// the Enter given up withdrew the paste's prompt, so the single Stop
+        /// the envelope's turn brings settles the panel.
+        #[tokio::test]
+        async fn a_resent_enter_counts_its_envelope_once() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let log = tmp.path().join("input.bin");
+            let worker = logged_panel(&mut mux, &log);
+            let manifest = crate::agent::manifest::AgentManifest::new(
+                mux.session.id,
+                worker,
+                "worker",
+                "worker-1",
+                crate::role::spec::AgentCli::Claude,
+                None,
+            );
+            mux.manifests.insert(worker, manifest);
+            let state =
+                |mux: &Multiplexer| mux.panels.iter().find(|p| p.id == worker).unwrap().state();
+
+            delegate_as(&mut mux, Principal::User, worker, "do it");
+            mux.poll_task_delivery();
+            let generation = mux.panels[0].grid().generation();
+            mux.screen_scan_cache.insert(
+                worker,
+                (
+                    generation,
+                    crate::session::runtime::rounds::ScreenScan {
+                        blocked: Some(crate::session::runtime::rounds::BlockedPrompt::Selection(
+                            menu_of("Proceed?", ["Yes", "No"], 0),
+                        )),
+                        activity: crate::term::ScreenActivity::Unknown,
+                        dialog: false,
+                    },
+                ),
+            );
+            mux.held_enters_overdue();
+            mux.poll_pending_submits();
+            mux.poll_task_delivery();
+            mux.screen_scan_cache.remove(&worker);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(mux.tasks.undelivered().is_empty(), "submitted");
+            assert_eq!(state(&mux), PanelState::Working);
+
+            stop(&mut mux, worker);
+            assert_eq!(state(&mux), PanelState::Idle);
+            assert!(!mux.outstanding_prompts.contains_key(&worker));
+            mux.shutdown();
+        }
+
         /// The assignee's report goes back to the delegator coded the same
         /// way.
         #[tokio::test]
