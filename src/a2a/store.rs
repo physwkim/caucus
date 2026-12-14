@@ -348,6 +348,10 @@ impl Entry {
             delegator: c.delegator,
             state: self.state(),
             status_at: c.status_at,
+            delivered: match self {
+                Self::Open(t) => t.delivered,
+                Self::Closed(_) => 0,
+            },
             task: c.task(self.state()),
         }
     }
@@ -361,6 +365,9 @@ pub struct TaskInfo {
     pub delegator: Principal,
     pub state: TaskState,
     pub status_at: DateTime<Utc>,
+    /// How many of its instructions the assignee has been sent; 0 once the
+    /// task is closed (closed tasks keep no delivery bookkeeping).
+    pub delivered: usize,
     /// The A2A task, with every artifact and the whole history.
     pub task: Task,
 }

@@ -255,6 +255,9 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     // The note contract (`role::prompt::SUBAGENT_NOTE_CONTRACT`) is the
     // mid-turn complement: `caucus signal note` posts progress / artifact /
     // question lines over the signal socket without ending the turn (§7).
+    // The task contract (`role::prompt::SUBAGENT_TASK_CONTRACT`) says how to
+    // answer a `[task …]` envelope: report through `caucus task update`, not
+    // the screen (§13.7).
     // A sub-agent with a worktree also carries the worktree contract: its cwd
     // is the worktree, but the same repo is checked out at the session root
     // too, and nothing else in its context says which checkout is its own — so
@@ -270,6 +273,7 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
         parts.push(crate::role::prompt::SUBAGENT_QUESTION_CONTRACT.to_string());
         parts.push(crate::role::prompt::SUBAGENT_TURN_CONTRACT.to_string());
         parts.push(crate::role::prompt::SUBAGENT_NOTE_CONTRACT.to_string());
+        parts.push(crate::role::prompt::SUBAGENT_TASK_CONTRACT.to_string());
         if let Some(worktree) = &request.worktree_path {
             parts.push(crate::role::prompt::subagent_worktree_contract(worktree));
         }
@@ -600,7 +604,8 @@ pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> 
 mod tests {
     use super::*;
     use crate::role::prompt::{
-        SUBAGENT_NOTE_CONTRACT, SUBAGENT_QUESTION_CONTRACT, SUBAGENT_TURN_CONTRACT,
+        SUBAGENT_NOTE_CONTRACT, SUBAGENT_QUESTION_CONTRACT, SUBAGENT_TASK_CONTRACT,
+        SUBAGENT_TURN_CONTRACT,
     };
 
     fn role() -> RoleSpec {
@@ -708,11 +713,12 @@ mod tests {
     /// The contracts every sub-agent carries, in the order `build_command`
     /// appends them: ask in plain text and end the turn
     /// ([`SUBAGENT_QUESTION_CONTRACT`]), do not end that turn with work
-    /// still running ([`SUBAGENT_TURN_CONTRACT`]), and how to post mid-turn
-    /// notes ([`SUBAGENT_NOTE_CONTRACT`]).
+    /// still running ([`SUBAGENT_TURN_CONTRACT`]), how to post mid-turn
+    /// notes ([`SUBAGENT_NOTE_CONTRACT`]) and how to report a task
+    /// ([`SUBAGENT_TASK_CONTRACT`]).
     fn subagent_contracts() -> String {
         format!(
-            "{SUBAGENT_QUESTION_CONTRACT}\n\n{SUBAGENT_TURN_CONTRACT}\n\n{SUBAGENT_NOTE_CONTRACT}"
+            "{SUBAGENT_QUESTION_CONTRACT}\n\n{SUBAGENT_TURN_CONTRACT}\n\n{SUBAGENT_NOTE_CONTRACT}\n\n{SUBAGENT_TASK_CONTRACT}"
         )
     }
 

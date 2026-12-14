@@ -1156,6 +1156,10 @@ enum LaneEventKind {
                        // 상태 전이 없음, settle 의미론 없음
     WorktreeCreated { path: PathBuf },       // Multiplexer::spawn_panel_inner
     WorktreeRemoved { path: PathBuf },       // worktree::cleanup::record_removals
+    TaskReminded { task: String },
+                       // Multiplexer::remind_unreported_tasks — 맡은 A2A Task를
+                       // 보고 없이 둔 채 턴을 끝내 리마인더를 보냄 (§13.7).
+                       // Task 상태 전이 아님
 }
 ```
 
@@ -2108,7 +2112,11 @@ Task가 바뀌면 그 순간 `subscribe_events` 피드에 한 줄이 나간다. 
 <text>`로 들어간다. text는 Part를 이어 붙인 것이다(`data`는 JSON, `url`은 `<url>`). 본문 안의
 `[task `는 `\[task `로 바꾼다 — envelope 모양을 caucus 하나가 정하므로 escape도 caucus가 하고, 보내는
 쪽은 escape하지 않는다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
-거부되고 다음 tick에 다시 시도한다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다.
+거부되고 다음 tick에 다시 시도한다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
+입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
+메시지)는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림(취소, 정착, 리마인더)은 메모리에만
+있다 — 재시작으로 잃은 알림은 Task 자체가 다시 말해 준다. 취소 알림은 맡은 패널이 그 Task를 받은
+적이 있을 때만 간다.
 
 envelope은 패널 watch(§4)를 무장하지 않는다. 그 일의 결과는 Task로 돌아오므로, 같은 턴의 화면
 텍스트까지 main에 배달하면 같은 일이 두 번, 다른 모양으로 보고된다. 턴·`Working`·미결 프롬프트
@@ -2127,17 +2135,20 @@ caucus task update <id> --state working|input-required|auth-required|completed|f
 `--artifact-file`은 파일 내용을 UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
 제어 소켓은 caucus가 도는 머신에만 있으므로 서브호스트 패널은 이 명령을 쓸 수 없다.
 
-**리마인더.** 패널의 턴이 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
+**리마인더.** 패널의 턴이 Stop 신호로 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
 Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 끝낸 것이다 — 리마인더 envelope 하나를
 보내고 `task_reminded`를 기록한다. Task마다 지시(새 Task 또는 이어지는 메시지) 하나에 한 번뿐이다.
-caucus는 결과를 지어내지 않는다.
+자기가 맡긴 열린 Task가 있는 패널은 그것을 기다리는 중이므로 리마인더를 받지 않는다. caucus는 결과를
+지어내지 않는다.
 
 **맡긴 쪽에게.** main이 맡긴 Task는 패널 watch와 같은 세 경로 — idle push, `collect_workers` pull,
 hook-reply(§7.6) — 로 정착할 때마다 정확히 한 번 배달된다. 배달이 곧 task watch 제거다(I-10과 같은
 구조). task watch는 Task가 생길 때, 그리고 정착했다가 열린 비정착 상태로 돌아올 때(답장으로
 WORKING, AUTH_REQUIRED에서 WORKING 보고) 무장된다. 배달 보고는 Task 상태, 상태 메시지, Artifact(각
 1 KiB teaser, 전체는 `task_get`)이고 패널 화면이 아니다. 다른 패널이 맡긴 Task의 정착은 그 패널에
-envelope(`[task <id> from <맡은 패널 role>] <상태>: …`)으로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다.
+envelope(`[task <id> from <맡은 패널 role>] <상태>: …`, 같은 보고)으로 간다 — 그 패널 자신의 blocking
+`SendMessage`가 방금 답을 받았으면 보내지 않는다. 사용자가 맡긴 Task는 이벤트로만 알린다. "정착"은
+정착 상태로 들어가거나 다른 정착 상태로 바뀐 것이다(INPUT_REQUIRED를 다시 보고한 것은 아니다).
 
 **main의 MCP 도구.** `delegate(panel, text)`, `task_reply(task, text)`, `task_cancel(task)`,
 `task_get(task)`, `task_list(state?, panel?)`. 앞의 셋은 호출자가 main이고 `returnImmediately: true`인

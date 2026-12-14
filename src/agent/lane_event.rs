@@ -135,6 +135,11 @@ pub enum LaneEventKind {
     /// (`worktree::cleanup::record_removals`) from what it actually removed —
     /// the multiplexer cannot write this one; see `WorktreeOwner`.
     WorktreeRemoved { path: PathBuf },
+    /// The panel ended its turn with A2A task `task` still submitted or
+    /// working, and caucus sent it the one reminder that instruction is owed
+    /// (`docs/design.md` §13.7). Not a task transition: caucus never invents
+    /// a result. Produced by `Multiplexer::remind_unreported_tasks`.
+    TaskReminded { task: String },
 }
 
 /// One timestamped lane event.
@@ -208,6 +213,7 @@ mod tests {
         let input = production(include_str!("../session/runtime/input.rs"));
         let spawn = production(include_str!("../session/runtime/spawn.rs"));
         let cleanup = production(include_str!("../worktree/cleanup.rs"));
+        let tasks = production(include_str!("../session/runtime/tasks.rs"));
 
         // (variant, the file that writes it, the text that writes it)
         let producer = |kind: &LaneEventKind| -> (&str, &str) {
@@ -244,6 +250,7 @@ mod tests {
                 LaneEventKind::WorktreeRemoved { .. } => {
                     (cleanup, "LaneEventKind::WorktreeRemoved {")
                 }
+                LaneEventKind::TaskReminded { .. } => (tasks, "LaneEventKind::TaskReminded {"),
             }
         };
 
@@ -281,6 +288,7 @@ mod tests {
             },
             LaneEventKind::WorktreeCreated { path: path.clone() },
             LaneEventKind::WorktreeRemoved { path },
+            LaneEventKind::TaskReminded { task: "t".into() },
         ] {
             let (src, needle) = producer(&kind);
             assert!(

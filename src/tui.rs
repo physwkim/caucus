@@ -857,6 +857,12 @@ async fn event_loop(
         mux.poll_question_notices();
         prof.lap("poll_question_notices");
 
+        // 6c. Task envelopes — type each panel's next owed A2A task
+        //     instruction or notice into it (never over a chooser; main only
+        //     when deliverable), and record the ones whose send was written.
+        mux.poll_task_delivery();
+        prof.lap("poll_task_delivery");
+
         // 7. Stranded-main guard — if the main worker went idle with no round
         //    registered while sub-panels still run, nothing above can ever
         //    re-prompt it (both pushes need a round). Nudge it. Runs last: it

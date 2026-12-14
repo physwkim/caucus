@@ -150,6 +150,16 @@ impl LostTurnProbe {
     }
 }
 
+/// What a submitted line is, for [`Multiplexer::note_submission`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Submission {
+    /// Work for the panel: a prompt, an answer, a hand-typed line.
+    Work,
+    /// A task envelope (`docs/design.md` §13.7): its result comes back as
+    /// the task, not as the panel's screen.
+    TaskEnvelope,
+}
+
 impl Multiplexer {
     /// Apply a key event via the focus router. Returns `true` while caucus
     /// should keep running, `false` once quit was requested.
@@ -492,6 +502,11 @@ impl Multiplexer {
             && panel.state() == PanelState::Working
         {
             let _ = lifecycle::transition(panel, PanelState::Idle);
+        }
+        // The panel's turn really ended: a task it was handed and left
+        // unreported is owed its one reminder (`docs/design.md` §13.7).
+        if !delivered_by_hook && !queued_prompt_pending {
+            self.remind_unreported_tasks(signal.panel_id);
         }
 
         // Append the TurnCompleted lane event + recompute derived_state.
@@ -931,6 +946,13 @@ impl Multiplexer {
     /// compose hold is over — clear `main_compose_since` so the next round is
     /// not held by a stale timestamp left from the line that was just sent.
     pub fn note_prompt_delivered(&mut self, panel_id: PanelId) {
+        self.note_submission(panel_id, Submission::Work);
+    }
+
+    /// [`Self::note_prompt_delivered`] for a submission of `kind`: every kind
+    /// opens the turn and counts as an outstanding prompt; only
+    /// [`Submission::Work`] arms the panel's watch.
+    pub(super) fn note_submission(&mut self, panel_id: PanelId, kind: Submission) {
         if Some(panel_id) == self.main_panel_id {
             self.main_compose_since = None;
         }
@@ -984,8 +1006,13 @@ impl Multiplexer {
         // Same reason this is the arming point: a worker that has been given
         // work is watched from here on, so its result reaches main whether or
         // not main registered a round, and the watch re-arms on every later
-        // prompt ([`Multiplexer::arm_worker_watch`]).
-        self.arm_worker_watch(panel_id);
+        // prompt ([`Multiplexer::arm_worker_watch`]). A task envelope is the
+        // exception: its result comes back as the task (`docs/design.md`
+        // §13.7), and the turn's screen delivered as well would report the
+        // same work twice.
+        if kind == Submission::Work {
+            self.arm_worker_watch(panel_id);
+        }
         // Forward half of the outstanding-prompt accounting. Submitted while
         // the panel's turn was already open, this prompt opens no turn of its
         // own (the agent CLI queues it), so without this count the *earlier*

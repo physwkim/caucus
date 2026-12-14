@@ -102,6 +102,35 @@ question you can keep working past — the answer arrives as a message typed \
 into this panel. When you are blocked on the answer, use the question \
 contract instead: write the question as plain text and end your turn.";
 
+/// The task contract appended to every **sub-agent** system prompt
+/// (`crate::agent::spawn::build_command`, `docs/design.md` §13.7): how to
+/// answer an A2A task caucus typed into the panel as a `[task …]` envelope.
+///
+/// A task's result is what the assignee reports through caucus, never its
+/// screen: the delegator reads the task, so an agent that only writes its
+/// answer and ends the turn leaves the task `working` with no result.
+pub const SUBAGENT_TASK_CONTRACT: &str = "\
+# caucus: tasks
+
+A message that starts with `[task <id> from <sender>]` is a task handed to \
+you through caucus. Its result is what you report, not what you print:
+
+    caucus task update <id> --state completed --text \"one line\" [--artifact-file <path>]...
+
+- Your last message is not the result: the sender reads only the task. Put \
+the outcome in --text and anything longer in --artifact <text> or \
+--artifact-file <path>.
+- States: `working` when you start something long; `input-required` with \
+your question as --text when the sender must decide; `auth-required` when a \
+human must approve before you go on; then `completed`, `failed` or \
+`rejected` (you will not do it, and why).
+- Report before your turn ends. A task left `submitted` or `working` when \
+your turn ends gets one reminder.
+- `[task <id> from …] canceled` means stop work on that task and do not \
+report on it.
+- If you cannot run shell commands, report through the task tool you were \
+given instead, with the same fields.";
+
 /// The worktree contract appended to a **sub-agent that owns a git worktree**
 /// (`crate::agent::spawn::build_command`, `docs/design.md` §5).
 ///

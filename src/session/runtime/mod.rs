@@ -329,6 +329,8 @@ pub struct Multiplexer {
     /// Blocking `SendMessage` calls waiting for their task to settle,
     /// answered by [`Multiplexer::apply_task_delta`].
     parked_sends: Vec<tasks::ParkedSend>,
+    /// Task envelopes owed and in flight ([`Multiplexer::poll_task_delivery`]).
+    outbox: tasks::TaskOutbox,
     /// Links to the `hosts.toml` sub-hosts ([`Multiplexer::connect_hosts`]).
     hosts: hosts::Hosts,
 }
@@ -482,6 +484,7 @@ impl Multiplexer {
                 events,
                 tasks,
                 parked_sends: Vec::new(),
+                outbox: tasks::TaskOutbox::new(),
                 hosts: hosts::Hosts::new(),
             },
             signal_server,

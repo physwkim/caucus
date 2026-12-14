@@ -1,3 +1,4 @@
+use super::input::Submission;
 use super::spawn_async::Site;
 use super::*;
 use crate::agent::derive_state::DerivedState;
@@ -78,7 +79,7 @@ impl Multiplexer {
 /// the event loop, never concurrently with `pump_all` (Invariant I-5).
 impl McpToolSurface for Multiplexer {
     fn send_keys(&mut self, panel: PanelId, text: &str, enter: bool) -> Result<(), McpError> {
-        self.send_keys_with(panel, text, enter, None)
+        self.send_keys_with(panel, text, enter, None, Submission::Work)
             .map(drop)
             .map_err(|u| u.error)
     }
@@ -292,6 +293,7 @@ impl Multiplexer {
         text: &str,
         enter: bool,
         waiter: Option<SendWaiter>,
+        kind: Submission,
     ) -> Result<Option<SendWaiter>, Undelivered> {
         // Frame + write through the shared delivery path (see `deliver_text` /
         // `plan_delivery`): a bracketed paste's submitting `\r` is held out of
@@ -331,7 +333,7 @@ impl Multiplexer {
                     self.local_commands_without_turn.insert(panel);
                 }
                 Some(LocalCommandKind::Hookless) => {}
-                None => self.note_prompt_delivered(panel),
+                None => self.note_submission(panel, kind),
             }
         }
         Ok(done)
@@ -350,6 +352,19 @@ impl Multiplexer {
         condition: SendCondition,
         reply: oneshot::Sender<ControlResponse>,
     ) {
+        self.begin_send_if(panel, text, enter, condition, reply, Submission::Work);
+    }
+
+    /// [`Self::begin_send_keys_if`] for a submission of `kind`.
+    pub(super) fn begin_send_if(
+        &mut self,
+        panel: PanelId,
+        text: &str,
+        enter: bool,
+        condition: SendCondition,
+        reply: oneshot::Sender<ControlResponse>,
+        kind: Submission,
+    ) {
         if let Err(refused) = self.meets(panel, &condition, false, "nothing was written") {
             let _ = reply.send(refused);
             return;
@@ -359,7 +374,7 @@ impl Multiplexer {
             condition,
             reply,
         };
-        match self.send_keys_with(panel, text, enter, Some(waiter)) {
+        match self.send_keys_with(panel, text, enter, Some(waiter), kind) {
             Ok(Some(waiter)) => waiter.answer(ControlResponse::Ok),
             Ok(None) => {}
             Err(Undelivered { error, waiter }) => {

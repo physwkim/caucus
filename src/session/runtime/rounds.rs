@@ -63,7 +63,7 @@ const ROUND_SUMMARY_TEASER_BYTES: usize = 1024;
 /// Largest char-boundary byte index `<= idx` in `s` (stable stand-in for the
 /// unstable `str::floor_char_boundary`). Truncating a `&str` at this index
 /// never splits a UTF-8 scalar.
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+pub(super) fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     if idx >= s.len() {
         return s.len();
     }
@@ -1360,7 +1360,7 @@ impl Multiplexer {
     /// The screen check is not redundant with `Idle`: a panel leaves
     /// `Spawning` once its CLI enables bracketed paste, which Claude Code's
     /// folder-trust dialog already does, and "No, exit" is its default.
-    fn main_deliverable(&mut self) -> bool {
+    pub(super) fn main_deliverable(&mut self) -> bool {
         let Some(id) = self.main_panel_id else {
             return false;
         };
