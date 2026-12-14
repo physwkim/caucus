@@ -913,6 +913,10 @@ impl Multiplexer {
     pub(crate) fn rebind_tasks(&mut self, old: Option<PanelId>, new: PanelId, resumed: bool) {
         if let Some(old) = old.filter(|old| *old != new) {
             self.tasks.rebind(old, new, resumed);
+            // The envelope being typed into the old panel is about that
+            // panel: its answer must not mark a task the new one now holds,
+            // which is owed the envelope again.
+            self.outbox.in_flight.remove(&old);
             self.outbox_recheck();
         }
     }
@@ -1942,6 +1946,28 @@ mod tests {
             mux.poll_task_delivery();
             mux.poll_task_delivery();
             assert!(screen(&mut mux, fresh).contains(&instruction), "fresh");
+            mux.shutdown();
+        }
+
+        /// An instruction being typed into a panel when its tasks move to a
+        /// fresh restart is typed again into the new panel: the old send's
+        /// answer does not mark it delivered.
+        #[tokio::test]
+        async fn a_send_to_the_old_panel_does_not_mark_the_new_one() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            mux.poll_task_delivery();
+            assert!(mux.outbox.in_flight.contains_key(&worker), "being typed");
+            let fresh = agent(&mut mux, "worker");
+            mux.rebind_tasks(Some(worker), fresh, false);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(
+                screen(&mut mux, fresh).contains(&format!("[task {task} from user] do it")),
+                "typed again into the new panel"
+            );
             mux.shutdown();
         }
 
