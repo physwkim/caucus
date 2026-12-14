@@ -1077,7 +1077,7 @@ claude의 hook 응답으로 빠져나갈 수 있었다.
 
 **규칙**: hook을 실행한 claude 프로세스가 신호의 주인이다. **그 claude가 다른
 claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증거가 있을 때만 버리고,
-증거가 없으면 센다.
+증거가 없으면 이 규칙 전(main)과 똑같이 다룬다.
 
 - Claude Code는 자기가 띄우는 모든 자식(hook, Bash 도구)의 env에 `CLAUDE_PID`를
   자기 pid로 넣는다(2.1.246·2.1.346 바이너리에서 확인: `CLAUDE_PID:String(process.pid)`).
@@ -1088,18 +1088,23 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   `python3 → sh -c → claude -p → bash → claude(패널)`이고 `CLAUDE_PID`가 중첩
   claude의 pid다. `/clear` 전후로 패널 claude의 pid는 같다.
 - `caucus signal post`(Stop·lifecycle)는 hook을 실행한 claude를 `claude`로 싣는다:
-  `pid`는 hook env의 `CLAUDE_PID`, `started_by`는 그 claude가 태어날 때 받은 env의
-  `CLAUDE_PID`(Linux `/proc/<pid>/environ`, macOS `sysctl(KERN_PROCARGS2)`; 자기
-  pid면 없음)다. hook이 도는 동안 claude는 살아 있으므로 post 시점에 읽는다.
-  codex notify는 `claude`를 싣지 않는다.
+  `pid`는 hook env의 `CLAUDE_PID`, `started_by`는 그 claude가 태어날 때 받은 env
+  (Linux `/proc/<pid>/environ`, macOS `sysctl(KERN_PROCARGS2)`)가 말하는 것이다 —
+  다른 claude의 `CLAUDE_PID`가 있으면 `claude: <pid>`, 없으면(자기 pid뿐이어도)
+  `no_claude`, env를 읽지 못하면 비어 있다. hook이 도는 동안 claude는 살아 있으므로
+  post 시점에 읽는다. codex notify는 `claude`를 싣지 않는다.
 - 패널의 agent는 `CLAUDE_PID` 없이 태어난다 — PTY spawn이 지운다
   (`OUTER_AGENT_VARS`, 로컬과 sub-host daemon 모두 `LocalPty::spawn`). caucus를
   claude 안에서 띄워도 같다.
 - **판정은 단일 진입점** `Multiplexer::ingest_signal`(로컬 소켓·sub-host 공통)의
-  `is_panels_own`: `started_by`가 있으면(다른 claude가 띄운 claude), 또는 패널의
-  agent가 claude가 아니면(codex 패널의 claude는 codex가 띄운 것) drop — reply
-  sender도 drop(allow)되고 manifest·lane event 스트림·round 어디에도 닿지 않는다.
-  `claude`가 없으면(codex notify, 구버전 claude·caucus) 패널의 신호로 센다.
+  `signal_owner`, 셋 중 하나다.
+  - `Nested`: `started_by`가 다른 claude이거나, 패널의 agent가 claude가 아니다
+    (codex 패널의 claude는 codex가 띄운 것). drop — reply sender도 drop(allow)되고
+    manifest·lane event 스트림·round 어디에도 닿지 않는다.
+  - `Panel`: `started_by`가 `no_claude`. 패널의 신호다.
+  - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
+    읽지 못했다. main과 똑같이 다룬다 — 턴 신호는 패널의 것으로 세고,
+    `SessionStart`는 대화를 옮기지 않는다(main의 `handle_lifecycle` 그대로).
 - **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
   자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
   pid(놓치거나 wrapper가 claude를 다시 띄우면 낡는다)도 아니다. 증거는 신호를 낸
@@ -1109,10 +1114,11 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 - **대화 id는 패널 자신의 신호를 따른다.** claude 패널은 새 대화면 caucus가 만든
   UUID로 `claude --session-id <uuid>`, 재개면 `--resume <id>`로 뜨고, manifest의
   `claude_session_id`는 첫 신호 전부터 그 id다(`agent::spawn::ClaudeSession`).
-  패널 자신의 `SessionStart`가 다른 대화를 지목하면(`/clear`가 시작한 새 대화,
-  다른 대화의 resume) 그 대화로 옮긴다(`follow_conversation` →
-  `manifest::record_conversation` + session record 재기록). 패널 자신의 Stop도
-  payload의 대화 id를 기록한다. `/clear`는 짝 맞추기도 transcript 읽기도 필요 없다 —
+  `Panel`로 판정된 `SessionStart`만 대화를 옮긴다(`follow_conversation` →
+  `manifest::record_conversation` + session record 재기록): source가 `clear`(새
+  대화)나 `resume`(이어 받은 대화)일 때, 또는 manifest에 기록된 대화가 없을 때뿐이다.
+  `startup`·`compact`는 기록된 대화를 옮기지 않는다. 패널의 Stop은 payload의 대화
+  id를 기록한다(main과 같다). `/clear`는 짝 맞추기도 transcript 읽기도 필요 없다 —
   `SessionStart(clear)`가 도착하는 순간 패널의 것인지 정해진다. 바인딩된
   대화와 `--resume`할 수 있는 대화는 다르다 — 턴이 한 번도 없으면 디스크에 대화가
   없다. 그래서 restart·session record·`caucus resume`은 `resumable_session_id()`
@@ -1124,12 +1130,11 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 
 **알려진 한계**
 
-- `CLAUDE_PID`를 넣지 않는 구버전 Claude Code, 또는 이 변경 전 `caucus`가
-  PATH에 있는 호스트에서는 신호가 `claude` 없이 오고, 중첩 claude의 신호도 패널의
-  것으로 센다(0.10.3과 같은 동작).
-- `CLAUDE_PID`를 지우고 띄운 중첩 claude(`env -u CLAUDE_PID claude -p`, `env -i`)나
-  태생 env를 읽지 못하는 OS에서는 중첩을 못 알아보고 패널의 신호로 센다. 패널을
-  멈추게 하지는 않는다.
+- `CLAUDE_PID`를 넣지 않는 구버전 Claude Code, 이 변경 전 `caucus`가 PATH에 있는
+  호스트, 태생 env를 읽지 못하는 OS에서는 `Unproven`이라 main과 같이 동작한다 —
+  중첩 claude의 Stop도 패널의 것으로 센다.
+- `CLAUDE_PID`를 지우고 띄운 중첩 claude(`env -u CLAUDE_PID claude -p`, `env -i`)는
+  `no_claude`로 읽혀 패널의 신호로 센다. 패널을 멈추게 하지는 않는다.
 - 패널의 claude를 띄우기 전에 `CLAUDE_PID`를 스스로 export하는 launcher면 패널
   자신의 신호가 모두 drop된다. caucus가 지운 변수를 launcher가 다시 넣어야만
   생긴다.

@@ -443,11 +443,22 @@ fn extract_transcript_path(payload: &serde_json::Value) -> Option<PathBuf> {
 pub struct HookClaude {
     /// Its pid: the `CLAUDE_PID` Claude Code gives its hooks.
     pub pid: u32,
-    /// The claude it was started from: the `CLAUDE_PID` it was itself born
-    /// with, which Claude Code puts in everything it starts and caucus strips
-    /// from a panel's agent. `None` when none is seen.
+    /// What started it, read from the environment it was born with. `None`
+    /// when that environment could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_by: Option<u32>,
+    pub started_by: Option<StartedBy>,
+}
+
+/// What a claude's birth environment says started it: Claude Code puts its
+/// own pid in `CLAUDE_PID` for everything it starts, and caucus strips that
+/// from a panel's agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartedBy {
+    /// No claude: it was born without another claude's `CLAUDE_PID`.
+    NoClaude,
+    /// The claude with this pid.
+    Claude(u32),
 }
 
 #[cfg(test)]

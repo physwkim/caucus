@@ -620,7 +620,6 @@ impl Multiplexer {
                 trigger: CompactTrigger::Auto,
             } => {}
             LifecycleKind::SessionStart { ref source } => {
-                self.follow_conversation(sig.panel_id, &sig.raw_hook_payload, source == "resume");
                 if source == "clear" {
                     self.close_local_command(sig.panel_id, "/clear");
                 }
@@ -628,17 +627,25 @@ impl Multiplexer {
         }
     }
 
-    /// Move the panel to the conversation its own `SessionStart` names when
-    /// that is not the one it has: `/clear` began a new one, or a resume
-    /// continued another (`resumed`, whose turns `--resume` can continue).
-    fn follow_conversation(&mut self, panel: PanelId, payload: &serde_json::Value, resumed: bool) {
+    /// Move the panel to the conversation its own `SessionStart` from
+    /// `source` names, when that is not the one it has: `/clear` began a new
+    /// one, a resume continued another (whose turns `--resume` can continue),
+    /// or the panel had none recorded. Any other start leaves it.
+    pub(super) fn follow_conversation(
+        &mut self,
+        panel: PanelId,
+        payload: &serde_json::Value,
+        source: &str,
+    ) {
         let Some(sid) = super::unbound::payload_conversation(payload) else {
             return;
         };
         let Some(manifest) = self.manifests.get_mut(&panel) else {
             return;
         };
-        if manifest.claude_session_id() == Some(sid) {
+        let resumed = source == "resume";
+        let moves = resumed || source == "clear" || manifest.claude_session_id().is_none();
+        if !moves || manifest.claude_session_id() == Some(sid) {
             return;
         }
         if let Err(err) = crate::agent::manifest::record_conversation(

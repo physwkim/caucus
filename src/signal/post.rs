@@ -25,7 +25,7 @@ use crate::session::id::{PanelId, SessionId};
 use super::MAX_REPLY_LINE_BYTES;
 use super::{
     AgentNote, CompactTrigger, HookClaude, LifecycleKind, LifecycleSignal, NoteKind, SignalReply,
-    TurnKind, TurnSignal, UnboundSignal,
+    StartedBy, TurnKind, TurnSignal, UnboundSignal,
 };
 
 /// How long the client waits for the server's one reply line — the client
@@ -244,16 +244,15 @@ fn hook_claude() -> Option<HookClaude> {
 
 /// The claude `pid`, read while it is running one of its hooks.
 pub(crate) fn claude_of(pid: u32) -> HookClaude {
-    let started_by = birth_env(pid).and_then(|env| {
+    let started_by = birth_env(pid).map(|env| {
         env.split(|&b| b == 0)
             .take_while(|var| !var.is_empty())
             .find_map(|var| var.strip_prefix(b"CLAUDE_PID="))
             .and_then(|parent| std::str::from_utf8(parent).ok()?.parse().ok())
+            .filter(|&parent| parent != pid)
+            .map_or(StartedBy::NoClaude, StartedBy::Claude)
     });
-    HookClaude {
-        pid,
-        started_by: started_by.filter(|&parent| parent != pid),
-    }
+    HookClaude { pid, started_by }
 }
 
 /// The environment the process `pid` was started with, NUL-separated.
@@ -787,7 +786,15 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
-        assert_eq!(started_by, [Some(4242), None, None]);
+        assert_eq!(
+            started_by,
+            [
+                Some(StartedBy::Claude(4242)),
+                Some(StartedBy::NoClaude),
+                Some(StartedBy::NoClaude)
+            ]
+        );
+        assert_eq!(claude_of(u32::MAX).started_by, None, "no such process");
     }
 
     #[test]

@@ -611,7 +611,7 @@ mod tests {
     use crate::session::record::SessionRecord;
     use crate::session::runtime::test_support::*;
     use crate::signal::{
-        HookClaude, LifecycleKind, LifecycleSignal, TurnKind, TurnSignal, UnboundSignal,
+        HookClaude, LifecycleKind, LifecycleSignal, StartedBy, TurnKind, TurnSignal, UnboundSignal,
     };
     use crate::term::{Grid, OutputCapture};
     use crate::worktree::manager::run_git;
@@ -935,7 +935,7 @@ mod tests {
         let id = push_remote_panel(&mut mux, "box");
         mux.manifests.get_mut(&id).unwrap().claude_session_id = Some("conv-a".into());
         let session = mux.session.id;
-        let start = |started_by: Option<u32>, sid: &str| {
+        let start = |started_by: StartedBy, sid: &str| {
             let mut signal = LifecycleSignal::now(
                 session,
                 id,
@@ -946,15 +946,15 @@ mod tests {
             );
             signal.claude = Some(HookClaude {
                 pid: 200,
-                started_by,
+                started_by: Some(started_by),
             });
             SignalEvent::Lifecycle(signal)
         };
 
-        mux.ingest_signal(start(Some(100), "conv-n"), None, Some("box"));
+        mux.ingest_signal(start(StartedBy::Claude(100), "conv-n"), None, Some("box"));
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-a"));
         assert_eq!(state(&mux, id), PanelState::Working);
-        mux.ingest_signal(start(None, "conv-b"), None, Some("box"));
+        mux.ingest_signal(start(StartedBy::NoClaude, "conv-b"), None, Some("box"));
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
         assert_eq!(state(&mux, id), PanelState::Idle);
 
