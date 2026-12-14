@@ -2006,42 +2006,6 @@ mod tests {
             }
             assert!(!mux.outbox.in_flight.contains_key(&away_id), "nothing sent");
             assert!(!mux.outbox.instructions_pending, "nothing to look for");
-            let manifest = crate::agent::manifest::AgentManifest::new(
-                mux.session.id,
-                away_id,
-                "worker",
-                "worker-1".to_string(),
-                crate::role::spec::AgentCli::Claude,
-                None,
-            );
-            mux.install_panel(away, manifest, None);
-            mux.poll_task_delivery();
-            assert!(screen(&mut mux, away_id).contains(&format!("[task {task} from user] do it")));
-            mux.shutdown();
-        }
-
-        /// An exited assignee takes no new task, and the instruction of one it
-        /// held is neither retried nor warned about each tick; once its
-        /// tasks move to the restarted panel, it is typed in there.
-        #[tokio::test]
-        async fn an_exited_assignee_waits_for_its_restart() {
-            let tmp = TempDir::new().unwrap();
-            let mut mux = mux(&tmp);
-            let worker = agent(&mut mux, "worker");
-            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
-            let panel = mux.panels.iter_mut().find(|p| p.id == worker).unwrap();
-            crate::panel::lifecycle::transition(panel, PanelState::Exited).unwrap();
-            for _ in 0..3 {
-                mux.poll_task_delivery();
-            }
-            assert!(!mux.outbox.in_flight.contains_key(&worker), "nothing sent");
-            assert!(!mux.outbox.instructions_pending, "nothing to look for");
-            let refused = mux.live_tenant(Some(&worker.to_string())).unwrap_err();
-            assert!(
-                refused.message.contains("has exited"),
-                "{}",
-                refused.message
-            );
             let follow_up = A2aCall::SendMessage {
                 request: Box::new(crate::a2a::model::SendMessageRequest {
                     tenant: None,
@@ -2065,16 +2029,50 @@ mod tests {
             };
             match mux.a2a_now(None, follow_up) {
                 ControlResponse::Fault { message, .. } => {
-                    assert!(message.contains("has exited"), "{message}")
+                    assert!(message.contains("is not on screen"), "{message}")
                 }
-                other => panic!("a message to an exited assignee: {other:?}"),
+                other => panic!("a message to an assignee not on screen: {other:?}"),
             }
-
-            let restarted = agent(&mut mux, "worker");
-            mux.rebind_tasks(Some(worker), restarted, true);
+            let manifest = crate::agent::manifest::AgentManifest::new(
+                mux.session.id,
+                away_id,
+                "worker",
+                "worker-1".to_string(),
+                crate::role::spec::AgentCli::Claude,
+                None,
+            );
+            mux.install_panel(away, manifest, None);
             mux.poll_task_delivery();
+            assert!(screen(&mut mux, away_id).contains(&format!("[task {task} from user] do it")));
+            mux.shutdown();
+        }
+
+        /// A panel whose agent exits on its own closes its tasks, as a kill
+        /// does: the one it holds fails, the one it delegated is canceled,
+        /// and it takes no new task.
+        #[tokio::test]
+        async fn an_exited_panel_closes_its_tasks() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let helper = agent(&mut mux, "helper");
+            let held = delegate_as(&mut mux, Principal::User, worker, "do it");
+            let handed = delegate_as(&mut mux, Principal::Panel(worker), helper, "part");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let panel = mux.panels.iter_mut().find(|p| p.id == worker).unwrap();
+            panel.pty.kill().unwrap();
+            mux.last_liveness_probe = None;
+            mux.pump_all();
+            let state =
+                |mux: &Multiplexer, task: TaskId| mux.tasks.get(&task.to_string()).unwrap().state;
+            assert_eq!(state(&mux, held), TaskState::Failed);
+            assert_eq!(state(&mux, handed), TaskState::Canceled);
+            let refused = mux.live_tenant(Some(&worker.to_string())).unwrap_err();
             assert!(
-                screen(&mut mux, restarted).contains(&format!("[task {task} from user] do it"))
+                refused.message.contains("has exited"),
+                "{}",
+                refused.message
             );
             mux.shutdown();
         }

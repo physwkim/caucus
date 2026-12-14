@@ -361,6 +361,9 @@ impl Multiplexer {
             {
                 warn!(panel = %id, error = %err, "manifest exit write failed");
             }
+            // Its agent is gone: nothing will do or report its tasks, so no
+            // one may wait on them (`docs/design.md` §13.3).
+            self.close_tasks_of(id, "exited");
         }
     }
 

@@ -2029,11 +2029,14 @@ resume은 패널을 다시 띄운 뒤 Task의 `tenant`·`delegator`를 새 id로
 보지 못한 것이므로, 전달·리마인더 기록을 0으로 돌려 지시를 다시 보낸다. 옮길 때 이전 패널에 타이핑
 중이던 envelope은 버린다 — 그 send의 답은 이전 패널에 관한 것이라 새 패널의 Task에 표시하지 않고,
 지시나 보고는 새 패널에 다시 간다.
-kill된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에 맡겨진 열린 Task는 FAILED가 된다 — 맡긴
+kill된 패널, 에이전트가 스스로 끝나 `Exited`가 된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에
+맡겨진 열린 Task는 FAILED가 된다 — 맡긴
 쪽이 영원히 기다리지 않게. 그 패널이 맡긴 열린 Task는 caucus가 CANCELED로 닫고, 그 Task를 본 맡은
 패널에는 취소 envelope(`from caucus`)이 간다. 그 패널에게 빚진 보고는 읽을 쪽이 없으므로 표시하고
-끝낸다. 한 주인이 셋을 한다(`TaskStore::close_tasks_of`). 세션 종료(shutdown)는 Task를 그대로 둔다. 패널이 `Exited`가
-된 것만으로는 바꾸지 않는다: `restart_panel`이 되살릴 수 있다. resume은 로컬 패널을 모두 되살린 뒤,
+끝낸다. 한 주인이 셋을 한다(`TaskStore::close_tasks_of`). 세션 종료(shutdown)는 Task를 그대로 둔다.
+`Exited` 패널의 Task를 열어 두면 아무도 하지도 보고하지도 않는데 맡긴 쪽은 바쁜 채로 남아(리마인더가
+멈추고 blocking 호출이 끝나지 않는다), `restart_panel`로 되살린 패널은 그 Task를 다시 받지 않는다 —
+맡긴 쪽이 FAILED 보고를 받고 다시 맡긴다. resume은 로컬 패널을 모두 되살린 뒤,
 열린 Task가 가리키는 패널 중 화면에도 없고 아직 돌아올 sub-host 패널도 아닌 것의 Task를 같은 주인으로
 닫는다(`close_orphaned_tasks`). 재바인딩(resume, `restart_panel`, sub-host 복원)은 언제나 Task 파일을
 먼저 쓰고 session record를 나중에 쓰므로, 그 사이에 caucus가 죽으면 Task는 새 id를, record는 옛 id를
