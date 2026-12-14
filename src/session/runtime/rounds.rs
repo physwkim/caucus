@@ -655,8 +655,6 @@ impl Multiplexer {
     /// removes the watch, and this fresh prompt arms a new one. That re-arm is
     /// what makes the loop continuous — main hears about task 2 the same way it
     /// heard about task 1, without registering anything in between.
-    ///
-    /// Answers the watch it armed.
     pub(super) fn arm_worker_watch(&mut self, panel: PanelId) -> Option<WatchId> {
         let main = self.main_panel_id?;
         if panel == main || self.worker_watched(panel) {

@@ -156,7 +156,6 @@ pub(crate) struct EnterLog {
     dropped: Option<Enter>,
 }
 
-/// One write holding a `\r`.
 #[derive(Debug, Clone, Copy)]
 struct Enter {
     /// The input offset past it.
@@ -446,7 +445,6 @@ impl LocalPty {
         self.input_end
     }
 
-    /// Whether this machine can read its child's birth environment.
     pub(crate) fn birth_env_readable(&self) -> bool {
         self.child
             .process_id()
