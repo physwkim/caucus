@@ -1451,10 +1451,14 @@ mod tests {
     }
 
     /// On resume, a sub-host claude panel whose host connects without
-    /// caucus's hooks is not started, failed or dropped: it waits, still in
-    /// the session record, as for its host.
+    /// caucus's hooks is not started: it waits as for its host, its tasks
+    /// kept, and past [`HOOKS_WAIT`] its tasks are closed while it stays in
+    /// the session record for a resume once they are installed.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_sub_host_claude_waits_for_its_hosts_hooks_on_resume() {
+    async fn a_sub_host_claude_waits_a_bound_for_its_hosts_hooks_on_resume() {
+        use super::super::host_restore::{HOOKS_WAIT, HooksWait};
+        use crate::a2a::model::{Message, Part, Role, TaskState};
+        use crate::a2a::store::Principal;
         let tmp = TempDir::new().unwrap();
         let host_tmp = TempDir::new().unwrap();
         let there = host_tmp.path().join("checkout");
@@ -1477,6 +1481,29 @@ mod tests {
         gone.close_hosts().await;
 
         let (mut back, record) = resume(gone, &tmp);
+        let old = record.panels[0].panel_id.unwrap();
+        let message = Message {
+            message_id: "m-1".into(),
+            context_id: None,
+            task_id: None,
+            role: Role::User,
+            parts: vec![Part::text("do it")],
+            metadata: None,
+            extensions: Vec::new(),
+            reference_task_ids: Vec::new(),
+        };
+        let delta = back
+            .tasks
+            .create(
+                old,
+                "reviewer-1",
+                Principal::User,
+                message,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let task = delta.task_id.to_string();
+        back.apply_task_delta(delta);
         back.link_hosts(vec![host], vec![record.panels[0].clone()]);
         until("box to connect", || back.remote_target("box").is_ok()).await;
         for _ in 0..3 {
@@ -1484,6 +1511,20 @@ mod tests {
         }
         assert_eq!(back.hosts.restores.len(), 1);
         assert!(back.panels.is_empty());
+        assert_eq!(back.tasks.get(&task).unwrap().state, TaskState::Submitted);
+
+        let HooksWait::Since(since) = back.hosts.restores[0].hooks else {
+            panic!("not waiting: {:?}", back.hosts.restores[0].hooks);
+        };
+        back.hosts.restores[0].hooks = HooksWait::Since(since - HOOKS_WAIT);
+        back.poll_host_restores();
+        assert_eq!(back.hosts.restores[0].hooks, HooksWait::Over);
+        assert!(back.panels.is_empty());
+        let closed = back.tasks.get(&task).unwrap();
+        assert_eq!(closed.state, TaskState::Failed);
+        let told = serde_json::to_string(&closed.task.status).unwrap();
+        assert!(told.contains("then resume again"), "{told}");
+        back.persist_record();
         let recorded = SessionRecord::read(&back.session.root_dir).unwrap();
         assert_eq!(recorded.panels.len(), 1);
 

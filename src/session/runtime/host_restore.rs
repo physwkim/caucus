@@ -10,6 +10,7 @@
 //! link kills every other panel its host still has for the session.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -32,8 +33,25 @@ pub(super) struct HostRestore {
     /// What the session record keeps for it meanwhile.
     pub(super) record: PanelRecord,
     stage: Stage,
-    /// It waits for its host's caucus hooks, and that was told.
-    hookless: bool,
+    /// Its wait for its host's caucus hooks.
+    pub(super) hooks: HooksWait,
+}
+
+/// How long a sub-host claude panel waits for its host's caucus hooks before
+/// its tasks are closed: the host reports them only as its link connects.
+pub(super) const HOOKS_WAIT: Duration = Duration::from_secs(60);
+
+/// A sub-host claude panel's wait for its host's caucus hooks; each step is
+/// told once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HooksWait {
+    /// They were never found missing.
+    None,
+    /// They were found missing then.
+    Since(Instant),
+    /// Waited [`HOOKS_WAIT`]: its tasks are closed, and it stays in the
+    /// session record for a resume once they are installed.
+    Over,
 }
 
 enum Stage {
@@ -68,7 +86,7 @@ impl Multiplexer {
             old,
             record,
             stage: Stage::Linking,
-            hookless: false,
+            hooks: HooksWait::None,
         });
     }
 
@@ -144,15 +162,29 @@ impl Multiplexer {
             };
         }
         // Before the panel is touched: a claude starts only where its hooks
-        // are, and meanwhile it waits as for its host, its tasks kept.
+        // are, and meanwhile it waits as for its host.
         let record = &restore.record;
         let plan = self.relaunch_plan(&record.role, record.agent_cli, None, None);
         if plan.claude
             && let Err(why) = &info.claude_hooks
         {
-            if !restore.hookless {
-                warn!(host = %restore.host, role = %record.role, %why, "sub-host claude panel waits for caucus's hooks on its host");
-                restore.hookless = true;
+            match restore.hooks {
+                HooksWait::None => {
+                    warn!(host = %restore.host, role = %record.role, %why, "sub-host claude panel waits for caucus's hooks on its host");
+                    restore.hooks = HooksWait::Since(Instant::now());
+                }
+                HooksWait::Since(since) if since.elapsed() >= HOOKS_WAIT => {
+                    let fate = format!(
+                        "could not be restored on resume: on host {}: {why}, then resume again",
+                        restore.host
+                    );
+                    warn!(role = %record.role, %fate, "sub-host claude panel not started");
+                    if let Some(old) = record.panel_id {
+                        self.close_tasks_of(old, &fate);
+                    }
+                    restore.hooks = HooksWait::Over;
+                }
+                HooksWait::Since(_) | HooksWait::Over => {}
             }
             return Some(restore);
         }
