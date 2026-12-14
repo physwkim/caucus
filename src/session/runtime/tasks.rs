@@ -368,8 +368,7 @@ impl Multiplexer {
                     warn!(%panel, %task, "the user took a follow-up envelope's line; not delivered");
                     if let Err(err) = self.tasks.mark_delivered(task, upto) {
                         warn!(%task, %err, "taken follow-up not recorded; it will be sent again");
-                    }
-                    if let Some(Principal::Panel(delegator)) =
+                    } else if let Some(Principal::Panel(delegator)) =
                         self.tasks.info(task).map(|info| info.delegator)
                     {
                         let body = format!("your message was not delivered: {TAKEN_LINE}.");
