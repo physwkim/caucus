@@ -232,6 +232,12 @@ struct Common {
     /// order `created_at` cannot give within a millisecond. 0 on a task from
     /// before it was kept, which sorts first, as it is older.
     created_seq: u64,
+    /// The id the assignee had before its last move to a new id, which a
+    /// session record not yet rewritten still names: a resume cut short
+    /// between the move and the record's write finds the task from it.
+    tenant_was: Option<PanelId>,
+    /// The same for a panel delegator.
+    delegator_was: Option<PanelId>,
 }
 
 impl Common {
@@ -243,14 +249,25 @@ impl Common {
 
     /// Re-address the task after its panel came back under a new id (resume,
     /// restart). Touches the panel ids only — never the A2A task.
+    /// Whether a panel known as `old`, now or before its last move, holds
+    /// or delegated this task.
+    fn names(&self, old: PanelId) -> bool {
+        self.tenant == old
+            || self.tenant_was == Some(old)
+            || self.delegator == Principal::Panel(old)
+            || self.delegator_was == Some(old)
+    }
+
     fn rebind(&mut self, old: PanelId, new: PanelId) -> bool {
         let mut changed = false;
-        if self.tenant == old {
+        if self.tenant == old || self.tenant_was == Some(old) {
             self.tenant = new;
+            self.tenant_was = Some(old);
             changed = true;
         }
-        if self.delegator == Principal::Panel(old) {
+        if self.delegator == Principal::Panel(old) || self.delegator_was == Some(old) {
             self.delegator = Principal::Panel(new);
+            self.delegator_was = Some(old);
             changed = true;
         }
         changed
@@ -512,6 +529,10 @@ struct TaskFile {
     reported: u64,
     #[serde(default)]
     created_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_was: Option<PanelId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegator_was: Option<PanelId>,
 }
 
 impl TaskFile {
@@ -531,6 +552,8 @@ impl TaskFile {
             status_seq: c.status_seq,
             reported: c.reported,
             created_seq: c.created_seq,
+            tenant_was: c.tenant_was,
+            delegator_was: c.delegator_was,
         }
     }
 
@@ -553,6 +576,8 @@ impl TaskFile {
             status_seq: self.status_seq,
             reported: self.reported,
             created_seq: self.created_seq,
+            tenant_was: self.tenant_was,
+            delegator_was: self.delegator_was,
         };
         let open = |state| {
             Ok(Entry::Open(OpenTask {
@@ -697,6 +722,8 @@ impl TaskStore {
                 status_seq: 0,
                 reported: 0,
                 created_seq: self.next_created,
+                tenant_was: None,
+                delegator_was: None,
             },
             state: OpenState::Submitted,
             delivered: 0,
@@ -985,10 +1012,7 @@ impl TaskStore {
         let named: Vec<Entry> = self
             .tasks
             .values()
-            .filter(|e| {
-                let c = e.common();
-                c.tenant == old || c.delegator == Principal::Panel(old)
-            })
+            .filter(|e| e.common().names(old))
             .cloned()
             .collect();
         let mut moved = 0;
@@ -1672,6 +1696,27 @@ mod tests {
         assert_eq!(owed[0].tenant, fresh);
         f.store.mark_delivered(tid, 1).unwrap();
         assert_eq!(f.store.owed_reminder(fresh), vec![tid], "its reminder too");
+    }
+
+    /// A resume cut short after moving a task to its panels' new ids, before
+    /// the session record named them, finds the task again from the old ids
+    /// the record still names; once the record names the new ids, from those.
+    #[test]
+    fn a_rebind_is_found_again_from_the_id_the_record_still_names() {
+        let mut f = fixture();
+        let task = f.create();
+        f.store.rebind(f.worker, PanelId::new(), true);
+        f.store.rebind(f.main, PanelId::new(), true);
+        let mut again = TaskStore::open(f._tmp.path()).unwrap();
+        let (worker, main) = (PanelId::new(), PanelId::new());
+        assert_eq!(again.rebind(f.worker, worker, true), 1);
+        assert_eq!(again.rebind(f.main, main, true), 1);
+        let info = again.get(&task).unwrap();
+        assert_eq!(info.tenant, worker);
+        assert_eq!(info.delegator, Principal::Panel(main));
+        let next = PanelId::new();
+        assert_eq!(again.rebind(worker, next, true), 1);
+        assert_eq!(again.get(&task).unwrap().tenant, next);
     }
 
     /// Rebinding moves assignee and delegator ids, open or closed, and the

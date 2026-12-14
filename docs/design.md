@@ -2035,8 +2035,11 @@ kill된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에 맡�
 끝낸다. 한 주인이 셋을 한다(`TaskStore::close_tasks_of`). 세션 종료(shutdown)는 Task를 그대로 둔다. 패널이 `Exited`가
 된 것만으로는 바꾸지 않는다: `restart_panel`이 되살릴 수 있다. resume은 로컬 패널을 모두 되살린 뒤,
 열린 Task가 가리키는 패널 중 화면에도 없고 아직 돌아올 sub-host 패널도 아닌 것의 Task를 같은 주인으로
-닫는다(`close_orphaned_tasks`) — 재바인딩과 session record 쓰기 사이에 caucus가 죽으면 Task 파일은 새
-id를, record는 옛 id를 가리켜 아무도 그 Task를 되찾지 못하기 때문이다. 다만 `Exited` 패널은 그 id로 다시 돌지
+닫는다(`close_orphaned_tasks`). 재바인딩(resume, `restart_panel`, sub-host 복원)은 언제나 Task 파일을
+먼저 쓰고 session record를 나중에 쓰므로, 그 사이에 caucus가 죽으면 Task는 새 id를, record는 옛 id를
+가리킨다. 그래서 Task는 마지막으로 옮기기 전의 id(`tenantWas`, `delegatorWas`)를 함께 적고, 재바인딩은
+지금 id나 그 id 어느 쪽으로도 Task를 찾는다 — 중간에 끊긴 resume을 다시 하면 Task를 되찾는다. 패널 id는
+겹치지 않으므로 옛 id로 찾는 일은 record가 아직 그 id를 가리킬 때만 일어난다. 다만 `Exited` 패널은 그 id로 다시 돌지
 않으므로(재시작은 Task가 옮겨 가는 새 패널이다) envelope을 보내지 않고 새 Task도 받지 않는다 —
 화면에 없는 패널과 같다(`takes_envelopes`). 새 Task도, 열린 Task에 이어지는 메시지도
 `invalid_request`("has exited", 화면에 없으면 "is not on screen")로 거부된다(`takes_work`) — 아무것도 닿지
