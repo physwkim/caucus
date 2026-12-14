@@ -1598,6 +1598,11 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
   `condition_failed`(조건부 `send_keys`가 거부됨 — `state`·`role`을 함께 싣는다). A2A 오류 코드
   (`task_not_found` …)는 §13.4.
 
+**paste 본문에는 ESC가 없다.** 패널에 쓰는 텍스트는 모두 `deliver_text` → `plan_delivery`를 지나고,
+bracketed paste로 감쌀 때 본문의 ESC는 보이는 `␛`(U+241B)로 쓴다. 보내는 쪽이 누구든 본문 안의
+`ESC[201~`로 paste를 일찍 닫고 나머지를 키 입력으로 넣을 수 없다. 키는 `send_key`·`ctrl_c`·
+`select_option`만 보낸다.
+
 **조건부 `send_keys`.** `if_state`(상태 이름 배열, 비면 안 됨)·`if_role`(문자열) 중
 하나라도 주면 그 패널이 `list_panels`의 `state`·`role`로 조건을 만족할 때만 쓴다.
 판정과 쓰기는 모든 패널 입력을 직렬화하는 이벤트 루프의 같은 실행 안에서 일어나

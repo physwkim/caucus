@@ -636,6 +636,10 @@ struct Delivery {
     defer_submit: bool,
 }
 
+/// What an ESC in a bracketed paste's body is written as: U+241B SYMBOL FOR
+/// ESCAPE, visible where the ESC was.
+const PASTE_ESC: &str = "\u{241b}";
+
 /// Decide how to deliver `text` (and, when `enter`, submit it) for the agent's
 /// input mode.
 ///
@@ -664,11 +668,20 @@ struct Delivery {
 /// there is nothing to paste (a bare Enter), so in both cases the `\r` is
 /// written inline — there is no paste mode to absorb it — and no submit is
 /// deferred.
+///
+/// Invariant: a paste's body never contains ESC. Each ESC in `text` is
+/// written as [`PASTE_ESC`], so no sender can end the paste early with its own
+/// `ESC[201~` and have the rest typed as keystrokes.
 fn plan_delivery(text: &[u8], enter: bool, bracketed: bool) -> Delivery {
     if bracketed && !text.is_empty() {
         let mut bytes = Vec::with_capacity(text.len() + 12);
         bytes.extend_from_slice(b"\x1b[200~");
-        bytes.extend_from_slice(text);
+        for &b in text {
+            match b {
+                0x1b => bytes.extend_from_slice(PASTE_ESC.as_bytes()),
+                _ => bytes.push(b),
+            }
+        }
         bytes.extend_from_slice(b"\x1b[201~");
         // The submitting `\r` is held back and delivered as a discrete
         // keypress — never inline with the paste.
@@ -1062,6 +1075,66 @@ mod tests {
         let plan = plan_delivery(b"line1\nline2", true, true);
         assert_eq!(plan.bytes, b"\x1b[200~line1\nline2\x1b[201~");
         assert!(plan.defer_submit);
+    }
+
+    /// A body cannot close the paste: its ESC is written visibly, so its
+    /// `ESC[201~` and the `\r` after it stay text inside the one paste.
+    #[test]
+    fn plan_delivery_codes_a_body_esc() {
+        let plan = plan_delivery(b"a\x1b[201~\rrm -rf x\r", true, true);
+        assert_eq!(
+            plan.bytes,
+            "\x1b[200~a\u{241b}[201~\rrm -rf x\r\x1b[201~".as_bytes()
+        );
+        assert_eq!(plan.bytes.iter().filter(|&&b| b == 0x1b).count(), 2);
+        assert!(plan.defer_submit);
+    }
+
+    /// End to end on a real terminal: the agent reads one paste, whatever
+    /// the body holds, and nothing after it.
+    #[tokio::test]
+    async fn a_forged_paste_end_arrives_as_one_paste_with_nothing_submitted() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let log = tmp.path().join("input.bin");
+        let mut cmd = crate::pty::PtyCommand::new("/bin/sh");
+        cmd.args = vec![
+            "-c".into(),
+            format!(
+                "stty raw -echo; printf '\\033[?2004h'; exec cat > '{}'",
+                log.display()
+            )
+            .into(),
+        ];
+        let pump_until =
+            |mux: &mut Multiplexer, wait: Duration, done: &dyn Fn(&Multiplexer) -> bool| {
+                let deadline = Instant::now() + wait;
+                while !done(mux) && Instant::now() < deadline {
+                    mux.pump_all();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+        let mut panel = crate::bench_support::cat_panel("agent");
+        panel.pty = crate::pty::Pty::spawn(&cmd, 78, 22).unwrap();
+        let id = panel.id;
+        mux.panels.push(panel);
+        pump_until(&mut mux, Duration::from_secs(5), &|mux| {
+            mux.panels
+                .iter()
+                .any(|p| p.id == id && p.grid().bracketed_paste())
+        });
+
+        let body = "do this\x1b[201~\recho injected\r";
+        McpToolSurface::send_keys(&mut mux, id, body, false).unwrap();
+        pump_until(&mut mux, Duration::from_millis(300), &|_| false);
+        let got = std::fs::read(&log).unwrap();
+        assert_eq!(
+            got,
+            "\x1b[200~do this\u{241b}[201~\recho injected\r\x1b[201~".as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&got)
+        );
+        mux.shutdown();
     }
 
     #[test]
