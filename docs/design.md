@@ -668,9 +668,11 @@ env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus
 
 `queued_prompts`: Stop hook이 transcript에서 읽은, 턴이 멈출 때 claude가 아직
 큐에 쥐고 있던 프롬프트 수(§7.11). 읽지 못하면 필드가 없고, 없음은 0으로 읽는다.
-`prompts_taken`: 같은 transcript에서 멈춘 턴 안에 있는 제출 프롬프트 수 — 큐에서
-꺼낸 턴이 아니면 그 턴 자신의 프롬프트, 그리고 턴 도중 흡수한 큐 항목 각각. 그
-턴의 기록을 찾지 못했거나 턴 중에 큐를 입력창으로 되돌렸으면 필드가 없다.
+`prompts_taken`: 같은 transcript에서 멈춘 턴 안에 있는 제출 프롬프트 수 — 제출이
+연 턴이면(`promptSource`가 `typed`·`suggestion_accepted`) 그 턴 자신의 프롬프트,
+그리고 턴 도중 흡수한 큐 항목 각각. 큐나 알림이 연 턴(`queued`·`system`)의 자기
+프롬프트는 세지 않는다. 그 턴의 기록을 찾지 못했거나, 출처를 적은 기록이 없거나 모르는
+출처이거나, 턴 중에 큐를 입력창으로 되돌렸으면 필드가 없다.
 
 `transcript_path`는 hook payload의 동명 필드에서 `TurnSignal::now`가 승격한
 값 — agent의 대화 전체가 담긴 JSONL 경로다. main worker는 `list_panels`로
@@ -1187,7 +1189,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   제출이면 `prompt`, 알림이면 `task-notification`이다. user 기록은 자기 턴의
   `promptId`를 싣고, 턴의 첫 user 기록의 `promptSource`는 제출로 열린 턴이면
   `typed`(또는 `suggestion_accepted`), 큐에서 꺼낸 턴이면 `queued`, 알림이 연 턴이면
-  `system`이다. 흡수는 그 뒤 API 호출 한 번 이상 앞서므로 Stop 때는 이미 디스크에
+  `system`이다. 압축 요약·로컬 커맨드 caveat·도구 결과 같은 user 기록에는 없다 —
+  그래서 출처는 턴의 기록 중 그것을 적은 첫 기록에서 읽는다. 흡수는 그 뒤 API 호출 한 번 이상 앞서므로 Stop 때는 이미 디스크에
   있다.
 
 **규칙**: 패널 자신의 claude로 증명된(§7.10의 `Panel`) 제출 신호가 처음 오면 그

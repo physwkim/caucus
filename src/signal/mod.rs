@@ -68,10 +68,11 @@ pub struct TurnSignal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_prompts: Option<u32>,
     /// Submitted prompts the transcript shows in the stopping turn: its own
-    /// unless claude ran it from its queue, and each queued one claude took
-    /// in mid-turn. A submit carrying the turn's id that is not among them
-    /// is still queued. `None` when unread, or when claude pulled its queue
-    /// back into the input during the turn.
+    /// when a submit opened it, not when claude ran it from its queue or a
+    /// notification did, and each queued one claude took in mid-turn. A
+    /// submit carrying the turn's id that is not among them is still queued.
+    /// `None` when unread, when the turn's source is not known, or when
+    /// claude pulled its queue back into the input during the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts_taken: Option<u32>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.

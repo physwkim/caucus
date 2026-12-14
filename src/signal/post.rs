@@ -284,16 +284,22 @@ pub(crate) fn read_queue(path: &Path, prompt_id: Option<&str>) -> Option<QueueVi
     let mut queued: u32 = 0;
     let mut turn_seen = false;
     let mut popped = false;
-    let mut taken: u32 = 0;
+    // The turn's own prompt, once a record of the turn names its source:
+    // `Some(None)` for a source this does not know.
+    let mut opener: Option<Option<u32>> = None;
+    let mut absorbed: u32 = 0;
     loop {
         line.clear();
         if transcript.read_until(b'\n', &mut line).ok()? == 0 || line.last() != Some(&b'\n') {
             return Some(QueueView {
                 queued,
-                taken: (turn_seen && !popped).then_some(taken),
+                taken: opener
+                    .flatten()
+                    .filter(|_| !popped)
+                    .map(|own| own + absorbed),
             });
         }
-        let names_turn = !turn_seen
+        let names_turn = opener.is_none()
             && prompt_id.is_some_and(|id| !id.is_empty() && contains(&line, id.as_bytes()));
         let absorbs = turn_seen && contains(&line, QUEUED_COMMAND);
         if !names_turn && !absorbs && !contains(&line, QUEUE_RECORD) {
@@ -315,8 +321,12 @@ pub(crate) fn read_queue(path: &Path, prompt_id: Option<&str>) -> Option<QueueVi
             }
             Some("user") if names_turn && field("promptId") == prompt_id => {
                 turn_seen = true;
-                // A turn claude ran from its queue had no submit of its own.
-                taken = u32::from(field("promptSource") != Some("queued"));
+                opener = match field("promptSource") {
+                    Some("typed" | "suggestion_accepted") => Some(Some(1)),
+                    Some("queued" | "system") => Some(Some(0)),
+                    Some(_) => Some(None),
+                    None => None,
+                };
             }
             Some("attachment") if absorbs => {
                 let command = record.get("attachment");
@@ -324,7 +334,7 @@ pub(crate) fn read_queue(path: &Path, prompt_id: Option<&str>) -> Option<QueueVi
                 if mode("type") == Some("queued_command")
                     && mode("commandMode") != Some("task-notification")
                 {
-                    taken += 1;
+                    absorbed += 1;
                 }
             }
             _ => {}
@@ -1013,6 +1023,31 @@ mod tests {
         let taken = |id| read_queue(file.path(), Some(id)).unwrap().taken;
         assert_eq!(taken("p1"), Some(2));
         assert_eq!(taken("p0"), Some(4));
+    }
+
+    /// A turn's own prompt counts when a submit opened it, not when claude
+    /// ran it from its queue or a notification opened it; the first of its
+    /// records to name a source decides, and none, or one not known, leaves
+    /// the count unknown.
+    #[test]
+    fn read_queue_counts_an_opener_only_for_a_submit_source() {
+        let unsourced = "{\"type\":\"user\",\"promptId\":\"p1\"}\n";
+        let taken_in = |lines: &[&str]| {
+            read_queue(transcript(lines).path(), Some("p1"))
+                .unwrap()
+                .taken
+        };
+        for (source, own) in [
+            ("typed", Some(1)),
+            ("suggestion_accepted", Some(1)),
+            ("queued", Some(0)),
+            ("system", Some(0)),
+            ("a source not known", None),
+        ] {
+            assert_eq!(taken_in(&[&user("p1", source)]), own, "{source}");
+        }
+        assert_eq!(taken_in(&[unsourced, &user("p1", "typed")]), Some(1));
+        assert_eq!(taken_in(&[unsourced, &taken("prompt")]), None);
     }
 
     /// A turn whose records the transcript does not hold, or one in which
