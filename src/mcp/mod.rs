@@ -222,7 +222,10 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
             name: "send_keys",
             description: "Type text into a panel's terminal. With enter=true a \
                           newline is appended — the live way to deliver a prompt \
-                          or a slash command (/compact, /clear) to that agent.",
+                          or a slash command (/compact, /clear) to that agent. \
+                          If the user types into that line before its Enter, \
+                          the line is theirs and the call fails as not \
+                          submitted.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -238,8 +241,8 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
                         "items": { "type": "string" },
                         "minItems": 1,
                         "description": "Write only while the panel's list_panels state is one \
-                                        of these, checked at every write including a held-back \
-                                        Enter; otherwise refuse with the actual state."
+                                        of these, checked when the text is written; otherwise \
+                                        refuse with the actual state."
                     },
                     "if_role": {
                         "type": "string",
@@ -281,8 +284,8 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
                           agent has not started, or earlier input is still \
                           being written); refused or failed, with the reason \
                           and nothing written. A written or queued send that \
-                          later fails (not written in time, its Enter not \
-                          written) reaches you as a [caucus] notice. caucus \
+                          later fails (not written in time, not submitted) \
+                          reaches you as a [caucus] notice. caucus \
                           watches every panel it prompts, so just end your \
                           turn afterwards: it delivers each worker's result to \
                           you as that worker finishes, one at a time — you do \

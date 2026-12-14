@@ -139,11 +139,10 @@ pub enum A2aCall {
 }
 
 /// What a conditional `send_keys` requires of its panel: checked when its
-/// text is written and again when its held-back Enter is, in the one
-/// transition that writes panel input (`lane::step`), so nothing can change
-/// the panel between the check and the write. A held-back Enter whose panel
-/// has left the condition waits, its text pasted, until the panel is back in
-/// it; the send is answered when it is written.
+/// text is written, in the one transition that writes panel input
+/// (`lane::step`), so nothing can change the panel between the check and the
+/// write. Its Enter follows its text whatever the panel does meanwhile; the
+/// send is answered when it is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendCondition {
     /// The panel's `list_panels` state must be one of these; `None` accepts
@@ -878,10 +877,10 @@ pub enum ControlResponse {
     /// [`ControlReply::response`] sends it as an error.
     #[serde(skip)]
     Error { message: String },
-    /// A conditional `send_keys` wrote its text but gave up its Enter: the
-    /// text is in the panel's input, not submitted, so sending it again would
-    /// type it twice. Never a `result`: sent as an [`ErrorCode::Failed`]
-    /// error, like [`Self::Error`].
+    /// A `send_keys` wrote its text and did not submit it: the user typed
+    /// into the line before its Enter, which made the line theirs, or the
+    /// chooser its text answered went. Never a `result`: sent as an
+    /// [`ErrorCode::Failed`] error, like [`Self::Error`].
     #[serde(skip)]
     Unsubmitted { message: String },
     /// A conditional `send_keys` found its panel in `state` with `role`,

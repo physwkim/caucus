@@ -181,6 +181,10 @@ pub struct Multiplexer {
     claude_dir: Option<PathBuf>,
     /// The `prompt_id` a Hook-mode panel's submits last carried.
     hooked_turns: HashMap<PanelId, String>,
+    /// The turn a paste whose Enter is owed opened, by its panel's capture
+    /// count once open: closed if the user takes the line
+    /// ([`Multiplexer::withdraw_pasted_turn`]).
+    pasted_turn: HashMap<PanelId, usize>,
     /// The marked sends caucus pasted to claude panels that no Stop has
     /// reported claude took. While one submitted is left, the panel is
     /// working: claude runs it as a turn to come.
@@ -439,6 +443,7 @@ impl Multiplexer {
                 auto_answered: HashMap::new(),
                 claude_dir: crate::hook::home_claude_dir(),
                 hooked_turns: HashMap::new(),
+                pasted_turn: HashMap::new(),
                 sends: sends::SendBook::default(),
                 lost_turn_probe: HashMap::new(),
                 main_stranded_last_nudge: None,

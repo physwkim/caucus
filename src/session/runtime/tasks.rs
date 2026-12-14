@@ -122,20 +122,11 @@ pub(super) enum Notice {
     Reminder { task: TaskId, upto: usize },
 }
 
+/// The envelope being typed into a panel: its text and Enter are being
+/// written, and `reply` tells how it went.
 struct InFlight {
     sent: Sent,
-    stage: Stage,
-}
-
-/// How far the envelope being typed into a panel has got.
-enum Stage {
-    /// Its text and Enter are being written; `reply` tells how it went.
-    Typing(oneshot::Receiver<ControlResponse>),
-    /// Its text is in the panel's input but its Enter was given up: only the
-    /// Enter is owed, so the text is never typed twice.
-    Pasted,
-    /// Its owed Enter is being written.
-    Submitting(oneshot::Receiver<ControlResponse>),
+    reply: oneshot::Receiver<ControlResponse>,
 }
 
 enum Sent {
@@ -154,6 +145,15 @@ enum Sent {
 
 /// `[task <id> from <sender>] <body>`: a task, a message on it or caucus's
 /// word on it, for the panel the task is handed to.
+/// An envelope answered so is typed again without a warning: the panel was
+/// not ready for it, or the user took its line before its Enter.
+fn retried(answer: &Option<ControlResponse>) -> bool {
+    matches!(
+        answer,
+        Some(ControlResponse::Refused { .. } | ControlResponse::Unsubmitted { .. })
+    )
+}
+
 fn envelope(task: TaskId, sender: &str, body: &str) -> String {
     framed(format_args!("[task {task} from {}]", visible(sender)), body)
 }
@@ -333,8 +333,9 @@ impl Multiplexer {
     /// Type the next owed envelope into each panel that has none in flight,
     /// and settle the ones whose send has answered. Called once per
     /// event-loop tick. An instruction counts as delivered only once its
-    /// send is written; a refused one (the panel was on a chooser, or main
-    /// was not deliverable) is tried again on a later tick.
+    /// send is submitted; one refused (the panel was on a chooser, or main
+    /// was not deliverable) or not submitted (the user took its line) is
+    /// typed again on a later tick.
     pub fn poll_task_delivery(&mut self) {
         self.settle_reply_reports();
         let answered: Vec<PanelId> = self.outbox.in_flight.keys().copied().collect();
@@ -342,23 +343,11 @@ impl Multiplexer {
             let Some(flight) = self.outbox.in_flight.get_mut(&panel) else {
                 continue;
             };
-            let (reply, submitting) = match &mut flight.stage {
-                Stage::Typing(reply) => (reply, false),
-                Stage::Submitting(reply) => (reply, true),
-                Stage::Pasted => continue,
-            };
-            let answer = match reply.try_recv() {
+            let answer = match flight.reply.try_recv() {
                 Err(TryRecvError::Empty) => continue,
                 Ok(answer) => Some(answer),
                 Err(TryRecvError::Closed) => None,
             };
-            // Its text is in the panel's input: what is owed is its Enter.
-            if matches!(answer, Some(ControlResponse::Unsubmitted { .. }))
-                || submitting && matches!(answer, Some(ControlResponse::Refused { .. }))
-            {
-                flight.stage = Stage::Pasted;
-                continue;
-            }
             let Some(InFlight { sent, .. }) = self.outbox.in_flight.remove(&panel) else {
                 continue;
             };
@@ -374,7 +363,7 @@ impl Multiplexer {
                     }
                 }
                 (answer, Sent::Report { .. }) => {
-                    if !matches!(answer, Some(ControlResponse::Refused { .. })) {
+                    if !retried(&answer) {
                         warn!(%panel, ?answer, "task report not written; trying again");
                     }
                     self.outbox.reports_pending = true;
@@ -392,7 +381,7 @@ impl Multiplexer {
                 }
                 (Some(ControlResponse::Ok), Sent::Notice(Notice::Told(_))) => {}
                 (answer, Sent::Notice(notice)) => {
-                    if !matches!(answer, Some(ControlResponse::Refused { .. })) {
+                    if !retried(&answer) {
                         warn!(%panel, ?answer, "task notice not written; trying again");
                     }
                     self.outbox
@@ -402,24 +391,11 @@ impl Multiplexer {
                         .push_front(notice);
                 }
                 (answer, Sent::Instruction { .. }) => {
-                    if !matches!(answer, Some(ControlResponse::Refused { .. })) {
+                    if !retried(&answer) {
                         warn!(%panel, ?answer, "task envelope not written; trying again");
                     }
                     self.outbox.instructions_pending = true;
                 }
-            }
-        }
-
-        let pasted: Vec<PanelId> = self
-            .outbox
-            .in_flight
-            .iter()
-            .filter(|(_, flight)| matches!(flight.stage, Stage::Pasted))
-            .map(|(&panel, _)| panel)
-            .collect();
-        for panel in pasted {
-            if self.envelope_ready(panel) {
-                self.submit_pasted(panel);
             }
         }
 
@@ -565,23 +541,10 @@ impl Multiplexer {
 
     fn send_envelope(&mut self, panel: PanelId, text: String, sent: Sent) {
         let kind = self.envelope_kind(panel, &sent);
-        let rx = self.begin_envelope(panel, text, kind);
-        let stage = Stage::Typing(rx);
+        let reply = self.begin_envelope(panel, text, kind);
         self.outbox
             .in_flight
-            .insert(panel, InFlight { sent, stage });
-    }
-
-    /// Send the Enter owed by the envelope pasted into `panel`.
-    fn submit_pasted(&mut self, panel: PanelId) {
-        let Some(flight) = self.outbox.in_flight.get(&panel) else {
-            return;
-        };
-        let kind = self.envelope_kind(panel, &flight.sent);
-        let rx = self.begin_envelope(panel, String::new(), kind);
-        if let Some(flight) = self.outbox.in_flight.get_mut(&panel) {
-            flight.stage = Stage::Submitting(rx);
-        }
+            .insert(panel, InFlight { sent, reply });
     }
 
     /// Send `text` to `panel` as an envelope, submitted: written only while
@@ -2081,12 +2044,11 @@ mod tests {
             worker
         }
 
-        /// An envelope whose Enter was given up (its panel sat on a chooser
-        /// past the held Enter's deadline) is in the panel's input already:
-        /// once the panel is back, only its Enter is sent, never its text
-        /// again.
+        /// An envelope whose Enter a chooser holds, past any deadline, is
+        /// submitted by that Enter once the chooser goes: its text is typed
+        /// once.
         #[tokio::test]
-        async fn a_pasted_envelope_is_submitted_not_typed_again() {
+        async fn an_envelope_held_by_a_chooser_is_typed_once() {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let log = tmp.path().join("input.bin");
@@ -2141,11 +2103,51 @@ mod tests {
             mux.shutdown();
         }
 
-        /// The Enter sent again for a pasted envelope is its one submission:
-        /// the Enter given up withdrew the paste's prompt, so the single Stop
-        /// the envelope's turn brings settles the panel.
+        /// An envelope whose line the user takes before its Enter is not
+        /// delivered: the outbox types it again once the user's typing is
+        /// over, and only the Enter of that second paste delivers it.
         #[tokio::test]
-        async fn a_resent_enter_counts_its_envelope_once() {
+        async fn an_envelope_the_user_takes_is_typed_again() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let log = tmp.path().join("input.bin");
+            let worker = logged_panel(&mut mux, &log);
+            let manifest = crate::agent::manifest::AgentManifest::new(
+                mux.session.id,
+                worker,
+                "worker",
+                "worker-1",
+                crate::role::spec::AgentCli::Claude,
+                None,
+            );
+            mux.manifests.insert(worker, manifest);
+
+            delegate_as(&mut mux, Principal::User, worker, "do it");
+            mux.poll_task_delivery();
+            assert!(mux.submit_pending(worker));
+            user_types(&mut mux, worker);
+            assert!(!mux.submit_pending(worker));
+            deliver(&mut mux);
+            deliver(&mut mux);
+            assert_eq!(mux.tasks.undelivered().len(), 1, "not delivered");
+
+            mux.compose_since.clear();
+            for _ in 0..4 {
+                deliver(&mut mux);
+            }
+            assert!(mux.tasks.undelivered().is_empty(), "delivered");
+            let got = logged(&mut mux, worker, &log);
+            let sends = crate::signal::send_ids(&got);
+            assert_eq!(sends.len(), 2, "pasted twice: {got:?}");
+            assert_eq!(got.matches('\r').count(), 1, "one Enter: {got:?}");
+            assert!(got.ends_with(&format!("[caucus send {}]\u{1b}[201~\r", sends[1])));
+            mux.shutdown();
+        }
+
+        /// The held Enter of an envelope is its one submission: the single
+        /// Stop the envelope's turn brings settles the panel.
+        #[tokio::test]
+        async fn a_held_envelope_is_submitted_once() {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let log = tmp.path().join("input.bin");
@@ -2647,13 +2649,9 @@ mod tests {
                     None => drop(tx),
                 }
                 let sent = Sent::Notice(Notice::Told("[task 1 from user] canceled".into()));
-                mux.outbox.in_flight.insert(
-                    worker,
-                    InFlight {
-                        sent,
-                        stage: Stage::Typing(reply),
-                    },
-                );
+                mux.outbox
+                    .in_flight
+                    .insert(worker, InFlight { sent, reply });
                 deliver(&mut mux);
                 assert_eq!(mux.outbox.notices[&worker].len(), 1, "kept");
                 mux.outbox.notices.clear();

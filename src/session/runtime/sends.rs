@@ -25,9 +25,10 @@ struct Record {
 /// Every marked send caucus pasted to a panel that no Stop has reported
 /// claude took. A record is made at its paste, and removed only by a Stop
 /// that reports it ([`SendBook::take_reported`]), by the panel's
-/// conversation changing or the panel going ([`SendBook::forget`]), or by
-/// the reconcile of a lost turn that opened after its paste
-/// ([`SendBook::lost_turn`]).
+/// conversation changing or the panel going ([`SendBook::forget`]), by the
+/// reconcile of a lost turn that opened after its paste
+/// ([`SendBook::lost_turn`]), or by the user taking its line before its
+/// Enter ([`SendBook::dropped`]).
 #[derive(Default)]
 pub(super) struct SendBook(HashMap<PanelId, Vec<Record>>);
 
@@ -79,6 +80,17 @@ impl SendBook {
     pub(super) fn lost_turn(&mut self, panel: PanelId, opened: usize) {
         if let Some(records) = self.0.get_mut(&panel) {
             records.retain(|r| r.pasted_at > opened);
+            if records.is_empty() {
+                self.0.remove(&panel);
+            }
+        }
+    }
+
+    /// The user took the line holding `id`'s paste on `panel` before its
+    /// Enter: whatever they submit is theirs.
+    pub(super) fn dropped(&mut self, panel: PanelId, id: SendId) {
+        if let Some(records) = self.0.get_mut(&panel) {
+            records.retain(|r| r.id != id);
             if records.is_empty() {
                 self.0.remove(&panel);
             }

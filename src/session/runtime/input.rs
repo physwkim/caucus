@@ -57,7 +57,7 @@ enum ScreenTrack {
     /// to start anything yet.
     AwaitingSubmit,
     /// The prompt's `\r` was no longer owed at this instant — written, or
-    /// given up with the line left unsubmitted — and nothing has shown since.
+    /// given up — and nothing has shown since.
     /// An idle prompt [`PROMPT_EFFECT_TIMEOUT`] later means the prompt
     /// stalled.
     AwaitingEffect(Instant),
@@ -629,10 +629,10 @@ impl Multiplexer {
     /// turn `prompt_id` names, holding the caucus `sends` its markers name.
     /// Only a Hook-mode panel's submits count. A submit holding a paste
     /// whose Enter is owed means another key submitted it, so that Enter is
-    /// settled ([`Multiplexer::hook_came`]). Its sends are
-    /// submitted, a paste whose Enter was given up included, and the turn
-    /// opens as theirs (again, if a Stop closed it before their `\r`); a
-    /// submit with none caucus knows is someone else's prompt. Under a
+    /// settled ([`Multiplexer::hook_came`]). Its sends are submitted, and
+    /// the turn opens as theirs (again, if a Stop closed it before their
+    /// `\r`); a submit with none caucus knows is someone else's prompt, the
+    /// user's line holding a send's paste they took included. Under a
     /// `prompt_id` new to a running turn, that turn ended without a Stop,
     /// interrupted, so its capture closes. A submit consumes no send: claude
     /// submits a prompt it queues at once, before it runs it, so only its
@@ -671,9 +671,13 @@ impl Multiplexer {
             panel.begin_turn();
         }
         match sent {
-            Some(kind) if !working => self.open_turn(panel_id, kind),
+            Some(kind) if !working => {
+                self.open_turn(panel_id, kind);
+            }
             Some(_) => {}
-            None => self.open_turn(panel_id, Submission::Work),
+            None => {
+                self.open_turn(panel_id, Submission::Work);
+            }
         }
     }
 
@@ -1020,10 +1024,11 @@ impl Multiplexer {
     /// panel's watch. A prompt consumes the input line, so any compose hold
     /// on the panel is over — `compose_since` is cleared so what comes next
     /// is not held by a stale timestamp left from the line just sent.
-    pub(super) fn open_turn(&mut self, panel_id: PanelId, kind: Submission) {
+    /// Returns whether the panel went `Working` by it.
+    pub(super) fn open_turn(&mut self, panel_id: PanelId, kind: Submission) -> bool {
         self.compose_since.remove(&panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
-            return;
+            return false;
         };
         panel.begin_turn();
         let opened = matches!(panel.state(), PanelState::Spawning | PanelState::Idle);
@@ -1056,6 +1061,30 @@ impl Multiplexer {
         // same work twice.
         if kind == Submission::Work {
             self.arm_worker_watch(panel_id);
+        }
+        opened
+    }
+
+    /// The user took the line of a paste whose Enter was owed, or cleared it
+    /// with Ctrl-C: nothing was submitted, so the turn that paste opened
+    /// ([`Multiplexer::pasted_turn`]) closes, if it is still the panel's.
+    pub(super) fn withdraw_pasted_turn(&mut self, panel_id: PanelId) {
+        let Some(turn) = self.pasted_turn.remove(&panel_id) else {
+            return;
+        };
+        let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
+            return;
+        };
+        if panel.state() != PanelState::Working || panel.capture().total_turns() != turn {
+            return;
+        }
+        panel.end_turn();
+        let _ = lifecycle::transition(panel, PanelState::Idle);
+        self.lost_turn_probe.remove(&panel_id);
+        if let Some(manifest) = self.manifests.get_mut(&panel_id)
+            && let Err(err) = manifest::record_turn_reconciled(manifest, &self.session.root_dir)
+        {
+            warn!(panel = %panel_id, error = %err, "withdrawn turn manifest write failed");
         }
     }
 

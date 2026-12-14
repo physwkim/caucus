@@ -89,3 +89,10 @@ pub(crate) fn written(ok: bool) -> tokio::sync::oneshot::Receiver<bool> {
     tx.send(ok).unwrap();
     rx
 }
+
+/// The user types `x` into `panel`.
+pub(crate) fn user_types(mux: &mut Multiplexer, panel: PanelId) {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    mux.focus.set_focus(Some(panel));
+    mux.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+}

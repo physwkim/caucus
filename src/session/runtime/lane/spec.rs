@@ -22,28 +22,17 @@ struct Model {
 struct MEnter {
     id: InputId,
     due: Instant,
-    cond: Option<SendCondition>,
-    prompt: bool,
     local: bool,
     marker: Option<SendId>,
-    /// Nothing typed into the line since the paste.
-    intact: bool,
-    kind: Submission,
     chooser: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The line besides an owed paste: empty or the user's.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 enum MLine {
     #[default]
     Empty,
-    /// The user's, onto whatever was there.
     User,
-    /// Caucus text, as written.
-    Ours {
-        prompt: bool,
-        local: bool,
-        kind: Submission,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +49,8 @@ struct MWrite {
     opens: Option<Submission>,
     took: Vec<SendId>,
     marker: Option<SendId>,
+    /// The paste whose Enter was owed went unsubmitted, with its marker.
+    dropped: Option<Option<SendId>>,
     done: Vec<(InputId, Kind)>,
 }
 
@@ -99,6 +90,8 @@ fn kind(answer: &Answer) -> Kind {
 
 /// What a `\r` opens, takes and settles.
 type Pressed = (Option<Submission>, Vec<SendId>, Vec<(InputId, Kind)>);
+/// What a key that takes the line drops and settles.
+type Taken = (Option<Option<SendId>>, Vec<(InputId, Kind)>);
 
 enum Action {
     Enter,
@@ -109,10 +102,10 @@ enum Action {
     TimeOut,
 }
 
-fn holds(cond: &SendCondition, view: &View, own_working: bool) -> bool {
+fn holds(cond: &SendCondition, view: &View) -> bool {
     let states = match &cond.states {
         None => true,
-        Some(states) => states.contains(&view.state) || own_working && view.state == "working",
+        Some(states) => states.contains(&view.state),
     };
     let role = match &cond.role {
         None => true,
@@ -151,7 +144,7 @@ fn key_is(bytes: &[u8]) -> KeyIs {
         KeyIs::Enter
     } else if bytes == b"\x1b" {
         KeyIs::Esc
-    } else if matches!(bytes, b"" | b"\x1b[5~") {
+    } else if bytes.is_empty() {
         KeyIs::Nothing
     } else {
         KeyIs::Types
@@ -164,15 +157,12 @@ impl Model {
             if now < enter.due {
                 return None;
             }
-            let same_screen = view.chooser == enter.chooser;
-            let cond = enter
-                .cond
-                .as_ref()
-                .is_none_or(|c| holds(c, view, enter.prompt));
-            if same_screen && cond {
+            if view.chooser == enter.chooser {
                 return Some(Action::Enter);
             }
-            return (now >= enter.due + ENTER_HOLD_LIMIT).then_some(Action::GiveUp);
+            // Only a paste to a chooser that went is given up.
+            return (enter.chooser && now >= enter.due + ENTER_HOLD_LIMIT)
+                .then_some(Action::GiveUp);
         }
         match self.pending.front()? {
             MItem::Key(..) => Some(Action::Key),
@@ -187,19 +177,13 @@ impl Model {
                         None
                     };
                 }
-                let cond_fails = send
-                    .condition
-                    .as_ref()
-                    .is_some_and(|c| !holds(c, view, false));
+                let cond_fails = send.condition.as_ref().is_some_and(|c| !holds(c, view));
                 let not_ready = send.envelope && !view.envelope_ready;
                 let slash_busy = view.claude
                     && send.enter
                     && is_slash(&send.text)
                     && (!view.idle || self.command.is_some() || view.chooser);
-                let onto_ours = !send.text.is_empty()
-                    && !view.chooser
-                    && matches!(self.line, MLine::Ours { .. });
-                if cond_fails || not_ready || slash_busy || onto_ours {
+                if cond_fails || not_ready || slash_busy {
                     Some(Action::Refuse)
                 } else if view.composing {
                     send.now_only.then_some(Action::Refuse)
@@ -242,27 +226,24 @@ impl Model {
         match event {
             Event::Send(send) if send.now_only && !clear => answers.push((send.id, Kind::Refused)),
             Event::Send(send) => self.pending.push_back(MItem::Send(send, now)),
-            Event::Key { id, bytes, .. } if view.chooser => self.key(
-                Some(id),
-                &bytes,
-                What::Key,
-                (now, view),
-                &mut writes,
-                &mut answers,
-            ),
+            Event::Key { id, bytes, .. } if view.chooser => {
+                self.key(Some(id), &bytes, What::Key, (now, view), &mut writes)
+            }
             Event::Key { id, now_only, .. } if now_only && !clear => {
                 answers.push((id, Kind::Refused))
             }
             Event::Key { id, bytes, .. } => self.pending.push_back(MItem::Key(id, bytes)),
             Event::Interrupt { id } => {
-                self.ctrl_c(&mut answers);
+                let (dropped, mut done) = self.ctrl_c();
+                done.push((id, Kind::Written));
                 writes.push(MWrite {
                     input: Some(id),
                     what: What::Interrupt,
                     opens: None,
                     took: Vec::new(),
                     marker: None,
-                    done: vec![(id, Kind::Written)],
+                    dropped,
+                    done,
                 });
             }
             Event::Pick { id, .. } => writes.push(MWrite {
@@ -271,16 +252,10 @@ impl Model {
                 opens: None,
                 took: Vec::new(),
                 marker: None,
+                dropped: None,
                 done: vec![(id, Kind::Written)],
             }),
-            Event::User { bytes } => self.key(
-                None,
-                &bytes,
-                What::User,
-                (now, view),
-                &mut writes,
-                &mut answers,
-            ),
+            Event::User { bytes } => self.key(None, &bytes, What::User, (now, view), &mut writes),
             Event::Paste { text } if !view.bracketed => {
                 let text = if view.claude {
                     crate::signal::escape_markers(&text).into_owned()
@@ -296,46 +271,28 @@ impl Model {
                     }
                     if !run.is_empty() {
                         let typed = std::mem::take(&mut run);
-                        self.key(
-                            None,
-                            &typed,
-                            What::Paste,
-                            (now, view),
-                            &mut writes,
-                            &mut answers,
-                        );
+                        self.key(None, &typed, What::Paste, (now, view), &mut writes);
                     }
-                    self.key(
-                        None,
-                        b"\r",
-                        What::Paste,
-                        (now, view),
-                        &mut writes,
-                        &mut answers,
-                    );
+                    self.key(None, b"\r", What::Paste, (now, view), &mut writes);
                 }
                 if !run.is_empty() {
-                    self.key(
-                        None,
-                        &run,
-                        What::Paste,
-                        (now, view),
-                        &mut writes,
-                        &mut answers,
-                    );
+                    self.key(None, &run, What::Paste, (now, view), &mut writes);
                 }
             }
             Event::Paste { text } => {
-                if !text.is_empty() {
-                    self.edit(view);
-                }
+                let (dropped, done) = if text.is_empty() {
+                    (None, Vec::new())
+                } else {
+                    self.take_line(view)
+                };
                 writes.push(MWrite {
                     input: None,
                     what: What::Paste,
                     opens: None,
                     took: Vec::new(),
                     marker: None,
-                    done: Vec::new(),
+                    dropped,
+                    done,
                 });
             }
             Event::Hook { submitted } => {
@@ -367,38 +324,31 @@ impl Model {
         match action {
             Action::Enter => {
                 let enter = self.enter.take().expect("an Enter is owed");
-                let took: Vec<SendId> = enter.marker.filter(|_| enter.intact).into_iter().collect();
                 if !enter.chooser {
                     self.line = MLine::Empty;
                 }
-                if enter.local && !enter.chooser && view.claude {
+                if enter.local && view.claude {
                     self.command = Some(now);
                 }
                 writes.push(MWrite {
                     input: Some(enter.id),
                     what: What::Enter,
                     opens: None,
-                    took,
+                    took: enter.marker.into_iter().collect(),
                     marker: None,
+                    dropped: None,
                     done: vec![(enter.id, Kind::Submitted)],
                 });
             }
             Action::GiveUp => {
                 let enter = self.enter.take().expect("an Enter is owed");
                 answers.push((enter.id, Kind::Unsubmitted));
-                if !enter.chooser {
-                    self.line = MLine::Ours {
-                        prompt: enter.prompt || self.line != MLine::Empty,
-                        local: enter.local,
-                        kind: enter.kind,
-                    };
-                }
             }
             Action::Key => {
                 let Some(MItem::Key(id, bytes)) = self.pending.pop_front() else {
                     unreachable!("the head is a key");
                 };
-                self.key(Some(id), &bytes, What::Key, (now, view), writes, answers);
+                self.key(Some(id), &bytes, What::Key, (now, view), writes);
             }
             Action::Refuse | Action::TimeOut => {
                 let Some(MItem::Send(send, _)) = self.pending.pop_front() else {
@@ -429,6 +379,7 @@ impl Model {
                     opens: None,
                     took: Vec::new(),
                     marker: None,
+                    dropped: None,
                     done: vec![(id, Kind::Written)],
                 });
                 return;
@@ -441,12 +392,12 @@ impl Model {
                 opens,
                 took,
                 marker: None,
+                dropped: None,
                 done,
             });
             return;
         }
         let command = classify_local_slash_command(&send.text);
-        let prompt = command.is_none();
         let local = command == Some(LocalCommandKind::HookClosed)
             && !view.chooser
             && self.line == MLine::Empty;
@@ -458,6 +409,7 @@ impl Model {
             opens: None,
             took: Vec::new(),
             marker,
+            dropped: None,
             done: Vec::new(),
         };
         if send.enter && view.bracketed {
@@ -469,12 +421,8 @@ impl Model {
             self.enter = Some(MEnter {
                 id,
                 due: now + submit_delay_for(line.len()),
-                cond: send.condition,
-                prompt,
                 local,
                 marker,
-                intact: true,
-                kind: send.kind,
                 chooser: view.chooser,
             });
         } else if send.enter {
@@ -487,12 +435,9 @@ impl Model {
             }
             write.done.push((id, Kind::Submitted));
         } else {
+            // Handed to the user.
             if !view.chooser {
-                self.line = MLine::Ours {
-                    prompt: prompt || self.line != MLine::Empty,
-                    local,
-                    kind: send.kind,
-                };
+                self.line = MLine::User;
             }
             write.done.push((id, Kind::Written));
         }
@@ -500,8 +445,9 @@ impl Model {
     }
 
     /// A `\r` of `kind` that is not a send's own: the turn it opens, the
-    /// marked sends it takes, and what it settles. It runs the hook-closed
-    /// local command it submits to a claude.
+    /// marked sends it takes, and what it settles. On the line of an owed
+    /// paste it is that paste's Enter, and runs the hook-closed local
+    /// command it submits to a claude.
     fn press_enter(&mut self, now: Instant, view: &View, kind: Submission) -> Pressed {
         let mut done = Vec::new();
         if view.chooser {
@@ -510,59 +456,40 @@ impl Model {
             }
             return (None, Vec::new(), done);
         }
-        let (mut local, mut opened, mut took) = (false, false, Vec::new());
+        let line = std::mem::take(&mut self.line);
         if self.enter.as_ref().is_some_and(|e| !e.chooser) {
             let enter = self.enter.take().expect("checked");
-            (local, opened) = (enter.local, true);
-            took.extend(enter.marker.filter(|_| enter.intact));
             done.push((enter.id, Kind::Submitted));
-        }
-        let mut opens = None;
-        match std::mem::take(&mut self.line) {
-            MLine::Empty => {}
-            MLine::User => {
-                if !opened {
-                    opens = Some(kind);
-                }
+            if enter.local && view.claude {
+                self.command = Some(now);
             }
-            MLine::Ours {
-                prompt,
-                local: ours,
-                kind: k,
-                ..
-            } => {
-                local |= ours;
-                if prompt && !opened {
-                    opens = Some(k);
-                }
-            }
+            return (None, enter.marker.into_iter().collect(), done);
         }
-        if local && view.claude {
-            self.command = Some(now);
-        }
-        (opens, took, done)
+        let opens = (line == MLine::User).then_some(kind);
+        (opens, Vec::new(), done)
     }
 
-    /// The user's edit: the line is theirs, no longer the command caucus
-    /// pasted into it nor its text as written.
-    fn edit(&mut self, view: &View) {
-        if !view.chooser {
-            self.line = MLine::User;
-            if let Some(enter) = &mut self.enter
-                && !enter.chooser
-            {
-                enter.local = false;
-                enter.intact = false;
-            }
+    /// A key or paste of the user's reaches the line: it is theirs, and the
+    /// send whose paste it held is not submitted. Onto a chooser it answers
+    /// the chooser.
+    fn take_line(&mut self, view: &View) -> Taken {
+        if view.chooser {
+            return (None, Vec::new());
+        }
+        self.line = MLine::User;
+        match self.enter.take_if(|e| !e.chooser) {
+            Some(enter) => (Some(enter.marker), vec![(enter.id, Kind::Unsubmitted)]),
+            None => (None, Vec::new()),
         }
     }
 
-    fn ctrl_c(&mut self, answers: &mut Vec<(InputId, Kind)>) {
-        if let Some(enter) = self.enter.take() {
-            answers.push((enter.id, Kind::Interrupted));
-        }
+    fn ctrl_c(&mut self) -> Taken {
         self.line = MLine::Empty;
         self.command = None;
+        match self.enter.take() {
+            Some(enter) => (Some(enter.marker), vec![(enter.id, Kind::Interrupted)]),
+            None => (None, Vec::new()),
+        }
     }
 
     fn key(
@@ -572,23 +499,19 @@ impl Model {
         what: What,
         (now, view): (Instant, &View),
         writes: &mut Vec<MWrite>,
-        answers: &mut Vec<(InputId, Kind)>,
     ) {
-        let (opens, took, mut done) = match key_is(bytes) {
-            KeyIs::CtrlC => {
-                self.ctrl_c(answers);
-                (None, Vec::new(), Vec::new())
+        let ((opens, took), (dropped, mut done)) = match key_is(bytes) {
+            KeyIs::CtrlC => ((None, Vec::new()), self.ctrl_c()),
+            KeyIs::Enter => {
+                let (opens, took, done) = self.press_enter(now, view, Submission::Work);
+                ((opens, took), (None, done))
             }
-            KeyIs::Enter => self.press_enter(now, view, Submission::Work),
-            KeyIs::Types => {
-                self.edit(view);
-                (None, Vec::new(), Vec::new())
-            }
+            KeyIs::Types => ((None, Vec::new()), self.take_line(view)),
             KeyIs::Esc => {
                 self.command = None;
-                (None, Vec::new(), Vec::new())
+                ((None, Vec::new()), self.take_line(view))
             }
-            KeyIs::Nothing => (None, Vec::new(), Vec::new()),
+            KeyIs::Nothing => ((None, Vec::new()), (None, Vec::new())),
         };
         done.extend(id.map(|id| (id, Kind::Written)));
         writes.push(MWrite {
@@ -597,6 +520,7 @@ impl Model {
             opens,
             took,
             marker: None,
+            dropped,
             done,
         });
     }
@@ -625,10 +549,12 @@ const PASTES: &[&str] = &[
     "/compact\r",
     "esc \x1b[201~ inside",
 ];
-/// Keys, history recall (Up, Down) and Ctrl-U among them.
+/// Keys of every class: Enter, Ctrl-C, Esc, text, history recall, Ctrl-U,
+/// Delete and Forward Delete, cursor moves, Page Up, Tab, and the keys that
+/// add a line.
 const KEYS: &[&[u8]] = &[
     b"\r", b"a", b"\x03", b"\x1b[A", b"\x1b[B", b"\x15", b"\x1b[5~", b"\x1b", b"\n", b"\x1b\r",
-    b"\x7f",
+    b"\x7f", b"\x1b[3~", b"\x1b[D", b"\x1bOC", b"\t",
 ];
 const ADVANCES_MS: &[u64] = &[0, 50, 150, 3_000, 130_000, 700_000];
 
@@ -766,23 +692,29 @@ struct Seen<'a> {
     command: (Option<Instant>, Option<Instant>),
 }
 
+/// A send's text, as written.
+#[derive(Clone, Copy)]
+struct Pasted {
+    at: Instant,
+    marker: Option<SendId>,
+    /// Written to a chooser, as its answer, not to the input line.
+    chooser: bool,
+}
+
 /// The rules, checked from the writes and answers of each step.
 struct Checker {
     claude: bool,
     inputs: HashMap<InputId, Info>,
     answered: HashMap<InputId, Kind>,
     written: HashSet<InputId>,
-    pasted: HashMap<InputId, (Instant, Option<SendId>)>,
+    pasted: HashMap<InputId, Pasted>,
     last_queued: Option<InputId>,
     /// The send whose paste is written and whose Enter is owed.
     owed: Option<InputId>,
-    /// Caucus text written onto the line and not submitted.
+    /// The send whose text is on the input line, not submitted.
     ours: Option<InputId>,
     /// The line holds something.
     nonempty: bool,
-    /// Something was typed into the line since the paste whose Enter is
-    /// owed.
-    edited: bool,
 }
 
 impl Checker {
@@ -824,6 +756,20 @@ impl Checker {
         Ok(())
     }
 
+    /// Caucus never leaves its text in the input: text it wrote to the line
+    /// and did not submit is the paste whose Enter is owed.
+    fn nothing_left(&self) -> Result<(), TestCaseError> {
+        if let Some(ours) = self.ours {
+            prop_assert_eq!(
+                self.owed,
+                Some(ours),
+                "text of {} left in the input with no Enter owed",
+                ours
+            );
+        }
+        Ok(())
+    }
+
     fn check(&mut self, seen: &Seen, model: &Model) -> Result<(), TestCaseError> {
         let Seen {
             event,
@@ -845,16 +791,20 @@ impl Checker {
         // Whether any write submitted the line yet in this step, and whether
         // one submitted a hook-closed command caucus wrote to a claude.
         let (mut submitted, mut may_start) = (false, false);
+        // The input goes with its panel.
+        if matches!(event, Event::Broken { .. } | Event::Shutdown)
+            || view.presence != Presence::Live
+        {
+            (self.ours, self.nonempty) = (None, false);
+        }
         // A hook submitted the paste whose Enter is owed before anything this
-        // step writes; text left in the input it does not clear.
+        // step writes.
         if let Event::Hook { submitted: sends } = event
-            && let Some(ours) = self.ours
-            && self.owed == Some(ours)
-            && self
-                .pasted
-                .get(&ours)
-                .and_then(|(_, marker)| *marker)
+            && let Some(owed) = self.owed
+            && self.pasted[&owed]
+                .marker
                 .is_some_and(|m| sends.contains(&m))
+            && self.ours == Some(owed)
         {
             self.ours = None;
             self.nonempty = false;
@@ -871,10 +821,15 @@ impl Checker {
                     prop_assert!(!view.bracketed, "{id} timed out on a started panel");
                 }
                 Kind::Unsubmitted => {
-                    let (at, _) = self.pasted[id];
-                    prop_assert!(now >= at + ENTER_HOLD_LIMIT, "{id} given up early");
+                    let pasted = self.pasted[id];
+                    prop_assert!(pasted.chooser, "{id}: an Enter on the input line given up");
+                    prop_assert!(now >= pasted.at + ENTER_HOLD_LIMIT, "{id} given up early");
                 }
-                Kind::Interrupted => prop_assert!(self.pasted.contains_key(id)),
+                Kind::Interrupted => {
+                    return Err(TestCaseError::fail(format!(
+                        "{id} interrupted with no Ctrl-C written"
+                    )));
+                }
                 Kind::Submitted => {
                     let by_hook = matches!(event, Event::Hook { .. });
                     prop_assert!(by_hook, "{id} submitted outside a write or hook");
@@ -882,10 +837,12 @@ impl Checker {
                 _ => {}
             }
         }
+        self.nothing_left()?;
         for write in writes {
             let what = self.what(write, event);
             let nonempty_before = self.nonempty;
             let ours_before = self.ours;
+            let owed_before = self.owed;
             if let Some(id) = write.input
                 && self.written.insert(id)
                 && !self.inputs[&id].immediate
@@ -918,20 +875,27 @@ impl Checker {
                 prop_assert!(nonempty_before, "opened a turn for an empty line");
             }
             // A `\r` names as submitted only its own send's marker, or that
-            // of the paste whose Enter it is, nothing typed since.
-            let owed_marker = self
-                .owed
-                .filter(|_| !self.edited)
-                .and_then(|id| self.pasted[&id].1);
+            // of the paste whose Enter it is.
+            let owed_marker = owed_before.and_then(|id| self.pasted[&id].marker);
             for note in &write.notes {
-                if let Note::Submit { sends, .. } = note {
-                    for send in sends {
-                        let own = own_text && marker == Some(*send);
-                        prop_assert!(
-                            own || owed_marker == Some(*send),
-                            "a \\r named {send:?}, a marker the line may not hold as written"
-                        );
+                match note {
+                    Note::Submit { sends, .. } => {
+                        for send in sends {
+                            let own = own_text && marker == Some(*send);
+                            prop_assert!(
+                                own || owed_marker == Some(*send),
+                                "a \\r named {send:?}, a marker the line may not hold as written"
+                            );
+                        }
                     }
+                    Note::Dropped { send } => {
+                        prop_assert!(owed_before.is_some(), "dropped with no Enter owed");
+                        prop_assert_eq!(owed_marker, *send, "dropped another marker");
+                        let takes = matches!(what, What::Key | What::User | What::Paste)
+                            && !submits(write, what);
+                        prop_assert!(takes || what == What::Interrupt, "dropped by {what:?}");
+                    }
+                    _ => {}
                 }
             }
             if submits(write, what) && !view.chooser {
@@ -968,40 +932,52 @@ impl Checker {
                             "text of {id} written while the Enter of {owed} is owed"
                         )));
                     }
-                    if enter && !text.is_empty() && !write.bytes.ends_with(b"\r") {
-                        self.owed = Some(id);
-                        self.edited = false;
-                    }
-                    if !text.is_empty() && !view.chooser {
-                        prop_assert!(
-                            self.ours.is_none(),
-                            "text of {id} written onto unsubmitted caucus text"
+                    if !text.is_empty() {
+                        self.pasted.insert(
+                            id,
+                            Pasted {
+                                at: now,
+                                marker,
+                                chooser: view.chooser,
+                            },
                         );
                     }
-                    if write.bytes.ends_with(b"\r") && !view.chooser {
-                        self.ours = None;
-                        self.nonempty = false;
-                    } else if !text.is_empty() && !view.chooser {
-                        self.ours = Some(id);
-                        self.nonempty = true;
-                        self.pasted.insert(id, (now, marker));
-                    } else if !text.is_empty() {
-                        self.pasted.insert(id, (now, marker));
+                    if enter && !text.is_empty() && !write.bytes.ends_with(b"\r") {
+                        self.owed = Some(id);
+                    }
+                    if !view.chooser && !text.is_empty() {
+                        if write.bytes.ends_with(b"\r") {
+                            (self.ours, self.nonempty) = (None, false);
+                        } else if enter {
+                            (self.ours, self.nonempty) = (Some(id), true);
+                        } else {
+                            // Handed to the user.
+                            (self.ours, self.nonempty) = (None, true);
+                        }
+                    } else if !view.chooser && write.bytes.ends_with(b"\r") {
+                        (self.ours, self.nonempty) = (None, false);
                     }
                 }
                 What::Enter => {
                     let id = write.input.expect("a send");
-                    let (at, _) = self.pasted[&id];
-                    prop_assert!(now >= at + SUBMIT_DELAY_BASE, "Enter of {id} before due");
+                    let pasted = self.pasted[&id];
+                    prop_assert!(
+                        now >= pasted.at + SUBMIT_DELAY_BASE,
+                        "Enter of {id} before due"
+                    );
+                    prop_assert_eq!(
+                        view.chooser,
+                        pasted.chooser,
+                        "Enter of {} onto another screen than its paste's",
+                        id
+                    );
                     if !view.chooser {
                         prop_assert!(self.ours.is_none_or(|o| o == id), "Enter shared");
-                        self.ours = None;
-                        self.nonempty = false;
+                        (self.ours, self.nonempty) = (None, false);
                     }
                 }
                 What::Interrupt => {
-                    self.ours = None;
-                    self.nonempty = false;
+                    (self.ours, self.nonempty) = (None, false);
                     command = None;
                 }
                 What::Pick => {}
@@ -1010,33 +986,50 @@ impl Checker {
                     match key_is(&write.bytes) {
                         _ if bracketed_paste => {
                             if write.bytes.len() > 12 && !view.chooser {
-                                self.ours = None;
-                                self.nonempty = true;
-                                self.edited = true;
+                                (self.ours, self.nonempty) = (None, true);
                             }
                         }
                         KeyIs::CtrlC => {
-                            self.ours = None;
-                            self.nonempty = false;
+                            (self.ours, self.nonempty) = (None, false);
                             command = None;
                         }
-                        KeyIs::Esc => command = None,
                         KeyIs::Enter if !view.chooser => {
-                            self.ours = None;
-                            self.nonempty = false;
+                            (self.ours, self.nonempty) = (None, false);
                         }
-                        KeyIs::Types if !view.chooser => {
-                            self.ours = None;
-                            self.nonempty = true;
-                            self.edited = true;
+                        KeyIs::Esc | KeyIs::Types if !view.chooser => {
+                            (self.ours, self.nonempty) = (None, true);
                         }
                         _ => {}
+                    }
+                    if key_is(&write.bytes) == KeyIs::Esc {
+                        command = None;
                     }
                 }
             }
             for (id, answer) in &write.done {
-                self.answer(*id, kind(answer))?;
+                let answer = kind(answer);
+                match answer {
+                    // The user took the line holding its paste.
+                    Kind::Unsubmitted => {
+                        prop_assert_eq!(owed_before, Some(*id), "{} unsubmitted, not owed", id);
+                        prop_assert!(!view.chooser && !self.pasted[id].chooser);
+                        prop_assert!(
+                            matches!(what, What::Key | What::User | What::Paste),
+                            "{id} unsubmitted by {what:?}"
+                        );
+                    }
+                    Kind::Interrupted => {
+                        prop_assert_eq!(owed_before, Some(*id), "{} interrupted, not owed", id);
+                        prop_assert!(
+                            what == What::Interrupt || key_is(&write.bytes) == KeyIs::CtrlC,
+                            "{id} interrupted by {what:?}"
+                        );
+                    }
+                    _ => {}
+                }
+                self.answer(*id, answer)?;
             }
+            self.nothing_left()?;
             submitted |= submits(write, what);
         }
         let started = command_after == Some(now) && command_after != command;
@@ -1104,6 +1097,10 @@ fn normalize(checker: &Checker, writes: &[Write], event: &Event) -> Vec<MWrite> 
                 Note::Line { send, .. } => *send,
                 _ => None,
             }),
+            dropped: write.notes.iter().find_map(|note| match note {
+                Note::Dropped { send } => Some(*send),
+                _ => None,
+            }),
             done: write.done.iter().map(|(id, a)| (*id, kind(a))).collect(),
         })
         .collect()
@@ -1126,7 +1123,6 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         owed: None,
         ours: None,
         nonempty: false,
-        edited: false,
     };
     for step_gen in steps {
         now += Duration::from_millis(ADVANCES_MS[step_gen.advance]);
@@ -1204,7 +1200,7 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
                         .pasted
                         .iter()
                         .max_by_key(|(id, _)| **id)
-                        .and_then(|(_, (_, marker))| *marker),
+                        .and_then(|(_, pasted)| pasted.marker),
                     2 => Some(SendId::new()),
                     _ => None,
                 };

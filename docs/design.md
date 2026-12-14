@@ -1230,15 +1230,18 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
   `select_option`, 선택 메뉴가 떠 있을 때의 `send_key`는 곧바로 쓴다. 조건 판정·
   marker·답인지·envelope 준비·슬래시 규칙은 모두 바이트를 쓰는 순간의 `View`로 정한다.
   빚진 Enter는 paste와 그 Enter 사이(`submit_delay_for`, 100ms–2초)에만 있고, 그동안
-  다음 send는 기다린다 — 두 send가 한 Enter를 나누지 않는다. caucus가 쓰고 제출하지
-  않은 글(Enter 없는 send, Enter를 포기한 paste)이 입력창에 있으면 그 위에 글이 있는
-  send는 거부되고, Enter(빈 Enter send, `send_key("enter")`, 사용자의 Enter)가 그
-  글을 제출하거나 Ctrl-C가 지운다. 그 글을 고치는 키(글자, 지우기, 불러오기, paste)는
-  그것을 사용자가 친 글로 바꾼다. 키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다 —
-  ESC를 앞에 단 것(Alt-Enter), Ctrl-J, `\n`은 줄을 더한다. 사용자가 친 글은 예외다: send는
+  다음 send는 기다린다 — 두 send가 한 Enter를 나누지 않는다. caucus는 자기 글을
+  입력창에 남기지 않는다: 입력줄은 비었거나, 사용자의 것이거나, Enter를 빚진 send의
+  paste를 쓴 그대로 지닌다(`Line`은 `Empty`·`User` 둘뿐). 그 줄의 맨 `\r`은 누가
+  눌렀든 그 send의 Enter다. 다른 키나 paste(Alt-Enter, Ctrl-J, 화살표, Forward Delete,
+  Esc까지 모두)는 줄을 통째로 사용자에게 넘긴다: send는 `Unsubmitted`로 답하고, lane은
+  `Note::Dropped`를 내어 그 marker 기록을 지우고 그 paste가 연 턴을 닫는다. Ctrl-C는 줄을
+  지우고 send를 `Interrupted`로 답하며 같은 note를 낸다. 선택 메뉴가 떠 있는 동안의
+  키는 메뉴에 답하고 줄은 그대로 둔다. Enter 없는 send는 쓴 글을 사용자에게 넘긴다.
+  키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다. 사용자가 친 글 위에는 붙인다: send는
   사용자가 그 패널에 마지막으로 친 키 뒤 `COMPOSE_GRACE`(5초) 동안 기다렸다가
-  (`View::composing`, 패널마다) 그 위에 붙고, paste와 Enter 사이에 친 글은 함께
-  제출된다. 기다릴 수 없는 send(`now_only`)는 그동안 거부한다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
+  (`View::composing`, 패널마다) 그 위에 붙고, 그 Enter가 함께 제출한다. 기다릴 수 없는
+  send(`now_only`)는 그동안 거부한다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
   때만 쓰고, 차례가 왔을 때 바쁘면 쥐지 않고 거부한다 — 뒤의 send를 막지 않는다.
   hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 hook 모드 패널에서만, 그것을
   제출한 Enter부터 그 claude의 다음 hook, 쓰인 Esc·Ctrl-C, `COMMAND_LIMIT`(10분)
@@ -1250,21 +1253,20 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
   `send_key`의 답은 그때까지 기다린다. `broadcast`는 기다리지 않는다: 받아들인 순간
   패널마다 send가 어디 있는지로 곧바로 답한다 — `written`(글이 쓰였다), `queued`(아직
   아무것도 쓰이지 않았다), `refused`·`failed`(이유와 함께, 아무것도 쓰이지 않았다).
-  쓰이지 않은 것을 `ok`로 알리지 않는다. 그 뒤 실패한 send(시간 안에 쓰이지 않음, Enter를
-  포기함)는 broadcast를 부른 패널에 `[caucus]` notice로 알린다(`PanelNotice::Undelivered`).
+  쓰이지 않은 것을 `ok`로 알리지 않는다. 그 뒤 실패한 send(시간 안에 쓰이지 않음, 제출되지
+  않음)는 broadcast를 부른 패널에 `[caucus]` notice로 알린다(`PanelNotice::Undelivered`).
   부른 패널은 호출 줄의 `caller`다: `mcp-serve --caller <panel>`이 자기 호출마다 찍는다.
   caller가 없으면(사용자의 `caucus ctl`) 로그에 남기고, main에 기본으로 보내지 않는다.
 - **사용자 paste는 paste mode가 꺼져 있으면 키다**: 에이전트가 bracketed paste를 켜지
   않은 패널에 사용자가 붙여 넣은 글은 `\r`마다 끊어 키로 쓴다 — `\r` 하나는 그 앞 줄의
   제출, 나머지는 편집. 키 하나의 `\r` 규칙(`lane::submits`)과 같은 판정이다.
 - **marker는 쓴 그대로의 줄에만 있다**: `\r`이 제출했다고 이름 대는 marker
-  (`Note::Submit`의 `sends`)는 자기 send의 것, 또는 그 Enter가 맡은 paste의 것뿐이고,
-  뒤의 것은 paste 뒤 입력창에 아무것도 치지 않았을 때만이다. 입력창에 남은 글
-  (`Line::Left`)과 사용자가 고친 줄(`Line::User`)은 marker를 지니지 않는다 — 불러오기·
-  Ctrl-U·지우기가 그 글을 바꿨는지 lane은 모른다. 그런 글이 제출된 것은 그 marker를
-  실은 제출 신호만이 말한다.
+  (`Note::Submit`의 `sends`)는 자기 send의 것, 또는 그 Enter가 맡은 paste의 것뿐이다.
+  빚진 paste의 줄은 손대지 않은 그대로이므로 늘 그 marker를 지닌다. 사용자의 줄
+  (`Line::User`)은 marker를 지니지 않는다: 사용자가 가져간 paste의 기록은 지워졌으니,
+  그 marker를 실은 제출 신호는 사용자의 Work 턴을 연다.
 - **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
-  id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 다른 키가 그것을
+  id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 맨 `\r`이 그것을
   제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음). 없으면 Enter는 빚진 채 남는다: 그 paste는 아직 입력창에 있다.
   그리고 제출이 여는 턴의 종류를 정한다: caucus가 아는 send의 종류(작업 프롬프트가
   task envelope을 이긴다), 아는 것이 없으면 사용자의 턴이다. 제출은 send를 소비하지
@@ -1272,20 +1274,21 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
   Stop의 transcript만 말한다.
 - **send 기록**(`SendBook`): 기록은 claude 패널에 paste할 때 생기고, 상태는
   둘이다. `Pasted`는 Enter를 아직 쓰지 않은 것,
-  `Entered`는 caucus가 쓴 `\r`이 그 paste를 쓴 그대로 제출했거나 제출 신호가 그
-  marker를 실은 것이다. 포기한 Enter
-  (`ENTER_HOLD_LIMIT`이 지난)의 send는 `Pasted`로 남고, 뒤에 다른 키가
-  제출하면 그 제출이 `Entered`로 옮기고 턴에 종류를 준다. Stop에서 패널을
-  `Working`에 두는 것은 `Entered` 기록뿐이다. 기록을 지우는 길은 셋뿐이다: 그것을
-  받았다고 보고한 Stop, 대화가 바뀐 것(`/clear`, `/resume`, 새 transcript —
-  SessionStart가 다른 대화를 알리면 패널의 기록을 모두 버린다), 그리고 lost-turn
+  `Entered`는 그 줄의 `\r`이 제출했거나 제출 신호가 그 marker를 실은 것이다.
+  Stop에서 패널을 `Working`에 두는 것은 `Entered` 기록뿐이다. 기록을 지우는 길은
+  넷뿐이다: 그것을 받았다고 보고한 Stop, 대화가 바뀐 것(`/clear`, `/resume`, 새
+  transcript — SessionStart가 다른 대화를 알리면 패널의 기록을 모두 버린다),
+  사용자가 Enter 전에 그 줄을 가져간 것(`Note::Dropped`), 그리고 lost-turn
   reconcile. reconcile은 잃은 턴이 열리기 전에 paste한 기록만 버린다: 기록마다
   paste할 때 패널이 연 capture turn 수를 적어 두고, 잃은 턴의 번호 이하인 것을
   버린다. 그 턴이 도는 동안 paste한 send는 남아 제 턴을 기다린다. 패널이 없어지면
   그 기록도 함께 없어진다.
 - **턴을 여는 것**: caucus send의 paste(지금처럼 — watch와 조건부 send가 "send가
   곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. send의
-  턴이 Enter 전에 Stop으로 닫혔으면 그 제출이 같은 종류로 다시 연다.
+  턴이 Enter 전에 Stop으로 닫혔으면 그 제출이 같은 종류로 다시 연다. paste가 연 턴은
+  사용자가 그 줄을 가져가면 그 자리에서 닫힌다(`withdraw_pasted_turn`,
+  `TurnReconciled`) — 패널이 그 paste로 `Working`이 됐고 그 뒤 다른 턴이 열리지 않았을
+  때만. 이미 돌던 턴은 그대로 둔다.
 - **턴을 닫는 것**: Stop. Stop hook은 transcript 전체에서 claude가 받은 send의 id를
   읽어(`sends_taken`) 싣고 — 프롬프트 텍스트를 담은 `user` 기록(도구 결과는 빼고)과
   `queued_command` attachment에서만, 큐에 들어가 있을 뿐인 `enqueue`는 빼고 —
@@ -1296,8 +1299,8 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
   보이지 않는다. 다른 id의 제출은 그 턴이 Stop 없이 끊겼다는 뜻이라 capture turn을
   닫고 새로 연다 — caucus는 패널마다 마지막 `prompt_id`만 둔다.
 - **`\r`은 아무것도 세지 않는다**: hook 패널에서 lane의 `Note::Submit`은 세지도
-  턴을 열지도 않는다(`apply_write`). 빚진 Enter가 있는 동안 쓰인 다른 `\r`(사용자의
-  Enter, `send_key`)은 그 paste까지 제출하므로 lane이 그 Enter를 정산하고, 그
+  턴을 열지도 않는다(`apply_write`). 빚진 Enter가 있는 동안 쓰인 다른 맨 `\r`(사용자의
+  Enter, `send_key`)은 그 paste의 Enter이므로 lane이 그 Enter를 정산하고, 그
   paste의 marker를 실은 제출도 정산한다.
 - 로컬 커맨드의 lifecycle close는 턴도 상태도 건드리지 않는다 — claude가 그
   커맨드에 턴을 열지 않았다. hook-reply 배달이 이은 턴은 다음 Stop이 닫는다.
@@ -1857,23 +1860,22 @@ bracketed paste로 감쌀 때 본문의 ESC는 보이는 `␛`(U+241B)로 쓴다
 **조건부 `send_keys`.** `if_state`(상태 이름 배열, 비면 안 됨)·`if_role`(문자열) 중
 하나라도 주면 그 패널이 `list_panels`의 `state`·`role`로 조건을 만족할 때만 쓴다.
 판정과 쓰기는 모든 패널 입력을 직렬화하는 이벤트 루프의 같은 `lane::step` 안에서
-일어나 사이에 패널이 바뀔 수 없다. 조건은 받아들일 때가 아니라 텍스트를 쓰는 때에,
-bracketed paste에서 따로 보내는 제출 `\r`은 그것을 쓰는 때에 다시 판정한다(§7.11 입력
-lane). 턴은 텍스트가 PTY에 실제로 쓰일 때 열린다 — 기다린 send가 거부되면 열린 턴도
-없다. 이 send가 연 턴이 패널을 `working`으로 바꾸므로 나중 판정은 `working`도
-통과시킨다. 텍스트가 이미 붙여진 뒤의 `\r`은 거부하지 않고, 패널이 다시 조건을
-만족할 때까지 쥐고 있다가 그때 쓴다. paste를 쓴 화면과 지금 화면이 다를 때(그 사이
-선택 메뉴가 떴거나, 메뉴에 쓴 답이면 그 메뉴가 닫혔을 때)도 조건과 상관없이 쥔다 —
-`\r`이 옵션을 고르기 때문이다. 쥐는 것은 2분(`ENTER_HOLD_LIMIT`)까지다. 시간이
-지나면 `\r`을 버리고(텍스트는 입력창에 남는다) `failed`로 알린다. caucus 안에서는
-이 답이 따로 구분된다(`ControlResponse::Unsubmitted`): 텍스트가 이미 쓰였으니 같은
-send를 다시 보내면 두 번 쳐진다. 남은 텍스트 위에 다음 send를 붙이지 않는다 — 글이
-있는 send는 거부되고, 빈 Enter나 `send_key("enter")`가 그 줄을 제출하거나 `ctrl_c`가
-지운다. 버린 `\r`은 쓰인 적이 없으니 센 것도 거둘 것도 없고 패널 상태도 그대로다 —
-paste가 연 턴은 lost-turn probe가 판정한다(빚진 `\r`이 없어진 때부터 효과 시계).
-나중에 그 줄에 보내는 `\r`은 새 제출로 한 번 센다. 쥔 `\r` 뒤의 send는 기다린다.
-reply는 입력이 `\r`까지 다 쓰였을 때 `ok`, 텍스트를 쓰기 전에 거부되면 그때의
-상태로 `condition_failed`(아무것도 쓰지 않음)다. 패널이 사라지거나 종료하거나
+일어나 사이에 패널이 바뀔 수 없다. 조건은 받아들일 때가 아니라 텍스트를 쓰는 때에
+한 번 판정한다(§7.11 입력 lane). 턴은 텍스트가 PTY에 실제로 쓰일 때 열린다 — 기다린
+send가 거부되면 열린 턴도 없다. bracketed paste에서 따로 보내는 제출 `\r`은 조건을
+다시 보지 않는다. paste를 쓴 화면과 지금 화면이 다를 때만 쥔다 — `\r`이 옵션을 고르기
+때문이다. 입력줄에 쓴 paste 위로 선택 메뉴가 뜨면 메뉴가 닫힐 때까지 얼마든 쥐고, 닫히면
+쓴다. 메뉴에 쓴 답이면 그 메뉴가 닫힌 뒤 2분(`ENTER_HOLD_LIMIT`)까지 쥐고, 시간이
+지나면 `\r`을 버리고 `failed`로 알린다(텍스트는 메뉴와 함께 사라졌다). caucus는 자기
+텍스트를 입력창에 남기지 않는다. `\r`이 빚진 동안 사용자가 그 줄에 `\r` 말고 다른 키를
+치거나 붙여 넣으면 그 줄은 통째로 사용자의 것이 되고, send는 제출되지 않은 것으로
+실패한다(`failed`; caucus 안에서는 `ControlResponse::Unsubmitted`). 그 paste가 연 턴은
+그 자리에서 닫히고(`TurnReconciled`), marker 기록도 지운다 — 사용자가 나중에 그 줄을
+제출하면 submit hook이 그 marker를 이름 대도 기록이 없으니 사용자의 Work 턴이다.
+그 줄의 맨 `\r`은 누가 눌렀든 그 send의 Enter다. `ctrl_c`는 그 줄을 지우고 send를
+`failed`(interrupted)로 답한다. Enter 없는 send는 쓴 그대로 사용자에게 넘긴다. 쥔 `\r`
+뒤의 send는 기다린다. reply는 입력이 `\r`까지 다 쓰였을 때 `ok`, 텍스트를 쓰기 전에
+거부되면 그때의 상태로 `condition_failed`(아무것도 쓰지 않음)다. 패널이 사라지거나 종료하거나
 caucus가 종료하면 `failed`로 답한다.
 
 ```
@@ -2447,8 +2449,9 @@ reply 공용), question notice, broadcast 실패 notice, blocked-prompt notice, 
 `[task … report from …]` 줄을 지어내도 main에는 `\[task `로 보인다. 읽는 쪽에게 같은 머리로 보이는
 변형도 escape한다: `[` 뒤에 공백(탭·NBSP 포함)이 얼마든 오고 대소문자 상관없이 `task`가 오면 그 `[`를
 `\[`로 쓴다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
-거부되고 다음 tick에 다시 시도한다. 붙여진 뒤 `\r`을 버린 send(`Unsubmitted`)는 다시 치지 않는다 —
-그 envelope은 입력창에 있으므로, 패널이 다시 받을 수 있을 때 `\r`만 보낸다(`Stage::Pasted`). main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
+거부되고 다음 tick에 다시 시도한다. 사용자가 `\r` 전에 그 줄을 가져가 제출되지 않은 envelope
+(`Unsubmitted`)도 거부처럼 다음 tick에 다시 친다 — caucus 텍스트는 입력창에 남지 않으므로
+두 번 쳐지는 것은 사용자가 그 줄을 직접 제출했을 때뿐이다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
 입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
 메시지)와 정착 보고, 리마인더는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림 큐(취소,
 리마인더)는 메모리에만 있다 — 세션 재시작으로 잃은 취소는 Task 자체가 다시 말해 주고(닫힌 Task에 대한
