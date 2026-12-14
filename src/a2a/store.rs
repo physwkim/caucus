@@ -946,6 +946,9 @@ impl TaskStore {
         let mut next = open.clone();
         next.common.history.push(message.clone());
         let mut updates = vec![StreamResponse::Message(Box::new(message))];
+        // An answer resumes input-required. Auth-required waits on an
+        // approval given outside the conversation (the beamline gate's
+        // card), and the assignee's own `working` report resumes it.
         if next.state == OpenState::InputRequired {
             next.set(OpenState::Working, None, now);
         }
