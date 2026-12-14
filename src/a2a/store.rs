@@ -1052,12 +1052,14 @@ impl TaskStore {
     }
 
     /// Record that the delegator has been told of `task`'s status number
-    /// `seq`. A status set since then is still owed.
+    /// `seq`. A status set since then is still owed. The mark only moves
+    /// forward: a late acknowledgment of an older status leaves a newer mark
+    /// standing, so the newer report is not owed, and sent, again.
     pub fn mark_reported(&mut self, task: TaskId, seq: u64) -> std::io::Result<()> {
         let Some(entry) = self.tasks.get(&task) else {
             return Ok(());
         };
-        if entry.common().reported == seq {
+        if entry.common().reported >= seq {
             return Ok(());
         }
         let mut next = entry.clone();
@@ -1778,7 +1780,13 @@ mod tests {
             1,
             "a mark for an older status leaves the new one owed"
         );
-        f.store.mark_reported(tid, owed[0].status_seq).unwrap();
+        let newest = owed[0].status_seq;
+        f.store.mark_reported(tid, newest).unwrap();
+        f.store.mark_reported(tid, newest - 1).unwrap();
+        assert!(
+            f.store.owed_reports().is_empty(),
+            "a late mark for an older status does not reopen the newer report"
+        );
         let root = f.store.dir.parent().unwrap().to_path_buf();
         let again = TaskStore::open(&root).unwrap();
         assert!(again.owed_reports().is_empty(), "the mark is persisted");
