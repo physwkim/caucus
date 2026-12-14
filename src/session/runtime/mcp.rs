@@ -2839,6 +2839,11 @@ mod tests {
         let [first] = owed(&mux, id)[..] else {
             panic!("one marked paste");
         };
+        for s in &mut mux.pending_submits {
+            if let SubmitStage::Enter { due, .. } = &mut s.stage {
+                *due += Duration::from_secs(60);
+            }
+        }
         bracket_mode(&mut mux, id, false);
         McpToolSurface::send_keys(&mut mux, id, "second", true).unwrap();
         assert_eq!(owed(&mux, id), [first]);
