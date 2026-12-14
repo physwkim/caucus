@@ -1604,7 +1604,7 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
 ```
 
 - `method`는 MCP 툴 이름, `params`는 그 툴의 인자 그대로다(없거나 `null`이면 인자
-  없음). 디코딩은 메인 프로세스 한 곳(`ControlRequest::from_call`)에서만 하므로 MCP
+  없음). 디코딩은 메인 프로세스 한 곳(`ControlRequest::from_control_call`)에서만 하므로 MCP
   툴과 다른 클라이언트의 스키마가 갈라지지 않는다. 실행은 MCP 콜과 같은
   `drain_control` → `execute_control` 경로다.
 - `id`는 필수 문자열이고 reply에 그대로 돌아온다. 콜로 읽히지 않는 줄이면 `id`를
@@ -2056,7 +2056,7 @@ kill된 패널, 에이전트가 스스로 끝나 `Exited`가 된 패널, 또는 
 custom binding이고 URI는 `urn:caucus:a2a:control-socket:v1`이다(§5.8). TCP는 열지 않는다. §9 JSON-RPC
 바인딩(HTTP + SSE)이 아니라, 그 메서드 이름과 데이터 모델을 제어 소켓의 줄 단위 JSON(§10.3)에 올린
 것이다: 연결당 콜 하나, reply 한 줄, 스트림 메서드는 reply 뒤에 이벤트 줄. 디코딩은 다른 제어 콜과 같은
-`ControlRequest::from_call` 한 곳이다.
+`ControlRequest::from_control_call` 한 곳이다.
 
 ```
 → {"id":"g1","method":"SendMessage","caller":"<panel id>","serviceParams":{"A2A-Version":"1.0"},
