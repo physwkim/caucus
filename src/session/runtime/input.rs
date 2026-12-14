@@ -151,6 +151,24 @@ impl LostTurnProbe {
     }
 }
 
+/// A prompt caucus pasted into a submit-hooked panel
+/// ([`Multiplexer::handle_prompt_submit`]): its text as claude takes it, and
+/// what its turn was opened as.
+pub(super) struct SentPrompt {
+    pub(super) text: String,
+    pub(super) kind: Submission,
+}
+
+/// `text` as claude's submit hook carries it: line ends as `\n`, an ESC as
+/// the paste writes it, the ends trimmed.
+pub(super) fn submitted_form(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\x1b', super::mcp::PASTE_ESC)
+        .trim()
+        .to_string()
+}
+
 /// What a submitted line is, for [`Multiplexer::open_turn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Submission {
@@ -208,10 +226,12 @@ impl Multiplexer {
                 // same as the MCP `send_keys` path. An empty main submit is not
                 // a prompt: the keystroke still reaches the agent above, but no
                 // turn is opened and the panel stays put — though it still
-                // submits a paste whose Enter is owed.
-                if written && delivers_prompt {
+                // submits a paste whose Enter is owed. A submit-hooked panel's
+                // own hook says what a key submitted.
+                let hooked = self.submit_hooked.contains(&panel);
+                if written && !hooked && delivers_prompt {
                     self.note_prompt_delivered(panel);
-                } else if written && submit {
+                } else if written && !hooked && submit {
                     self.note_cr_written(panel, false);
                 }
             }
@@ -444,11 +464,15 @@ impl Multiplexer {
             return;
         }
 
-        // This boundary belongs to the prompt whose turn just ended. Consume it,
-        // and learn whether caucus delivered a further prompt while that turn
-        // was open — the CLI queued it, so the agent runs it next and this is
-        // *not* the panel's return to idle.
-        let queued_prompt_pending = self.consume_outstanding_prompt(signal.panel_id);
+        // Whether a prompt queued behind the turn that just ended runs next,
+        // making this *not* the panel's return to idle: a submit-hooked
+        // panel's claude says so itself; any other panel's boundary consumes
+        // the prompt it ends and reads what caucus delivered while it ran.
+        let queued_prompt_pending = if self.submit_hooked.contains(&signal.panel_id) {
+            signal.queued_prompts.is_some_and(|queued| queued > 0)
+        } else {
+            self.consume_outstanding_prompt(signal.panel_id)
+        };
 
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == signal.panel_id) else {
             // An unknown panel's reply sender (if any) drops here — allow.
@@ -511,6 +535,9 @@ impl Multiplexer {
         // idle boundary within one turn.
         if Some(signal.panel_id) == self.main_panel_id {
             self.main_last_boundary_hook_continued = delivered_by_hook;
+        }
+        if !delivered_by_hook {
+            self.turn_ids.remove(&signal.panel_id);
         }
 
         // A turn signal means the agent is idle, waiting for the next prompt —
@@ -595,7 +622,10 @@ impl Multiplexer {
             let _ = lifecycle::transition(panel, PanelState::Working);
         }
         self.record_prompt_delivered(panel_id);
-        self.note_prompt_outstanding(panel_id);
+        // A submit-hooked panel's continued turn ends at its next Stop.
+        if !self.submit_hooked.contains(&panel_id) {
+            self.note_prompt_outstanding(panel_id);
+        }
     }
 
     /// Ingest a lifecycle hook signal (`PostCompact` / `SessionStart`) — the
@@ -632,7 +662,82 @@ impl Multiplexer {
                     self.close_local_command(sig.panel_id, "/clear");
                 }
             }
+            LifecycleKind::PromptSubmit { prompt_id, prompt } => {
+                self.handle_prompt_submit(sig.panel_id, prompt_id, prompt.as_deref());
+            }
         }
+    }
+
+    /// Claude took a prompt on `panel_id` (`UserPromptSubmit`) into the turn
+    /// `prompt_id` names. The first puts the panel on its hooks: from then on
+    /// its `\r`s count nothing, and what they counted is dropped. A prompt
+    /// carrying a send's text is that send's, whose paste opened its turn
+    /// (again, if a Stop closed it before the send's `\r`); any other is one
+    /// caucus has not seen, which opens one. Under a `prompt_id` new to a
+    /// running turn, that turn ended without a Stop, interrupted, so its
+    /// capture closes.
+    pub(super) fn handle_prompt_submit(
+        &mut self,
+        panel_id: PanelId,
+        prompt_id: Option<String>,
+        prompt: Option<&str>,
+    ) {
+        let Some(working) = self
+            .panels
+            .iter()
+            .find(|p| p.id == panel_id)
+            .map(|p| p.state() == PanelState::Working)
+        else {
+            return;
+        };
+        let first = self.submit_hooked.insert(panel_id);
+        if first {
+            self.outstanding_prompts.remove(&panel_id);
+        }
+        if let Some(prompt) = prompt {
+            self.settle_submitted_enter(panel_id, prompt);
+        }
+        let sent = self.take_sent_prompts(panel_id, prompt);
+        let interrupted = working
+            && prompt_id
+                .as_ref()
+                .zip(self.turn_ids.get(&panel_id))
+                .is_some_and(|(new, running)| new != running);
+        if interrupted && let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) {
+            panel.end_turn();
+            panel.begin_turn();
+        }
+        if let Some(prompt_id) = prompt_id {
+            self.turn_ids.insert(panel_id, prompt_id);
+        }
+        match sent {
+            Some(kind) if !working => self.open_turn(panel_id, kind),
+            // The \r of a line typed before the hooks were known opened it.
+            None if !(first && working) => self.open_turn(panel_id, Submission::Work),
+            _ => {}
+        }
+    }
+
+    /// Take the prompts caucus sent `panel` that the submitted `prompt`
+    /// carries (every one when its text did not come), and what their turn
+    /// was opened as; `None` when it carries none.
+    fn take_sent_prompts(&mut self, panel: PanelId, prompt: Option<&str>) -> Option<Submission> {
+        let sent = self.sent_prompts.get_mut(&panel)?;
+        let mut kind = None;
+        sent.retain(|s| {
+            let carried = prompt.is_none_or(|prompt| prompt.contains(&s.text));
+            if carried {
+                kind = Some(match kind {
+                    Some(Submission::Work) => Submission::Work,
+                    _ => s.kind,
+                });
+            }
+            !carried
+        });
+        if sent.is_empty() {
+            self.sent_prompts.remove(&panel);
+        }
+        kind
     }
 
     /// Move the panel to the conversation its own `SessionStart` from
@@ -687,17 +792,19 @@ impl Multiplexer {
     /// turn and flip a `Working` panel back to `Idle` (via
     /// `lifecycle::transition`, Invariant I-5).
     fn close_local_command(&mut self, panel_id: PanelId, command: &str) {
-        let caucus_opened_no_turn = self.local_commands_without_turn.remove(&panel_id);
+        // A submit-hooked panel opened no turn for the command either way: claude
+        // submits none for it.
+        let opened_no_turn = self.local_commands_without_turn.remove(&panel_id)
+            || self.submit_hooked.contains(&panel_id);
         // A hand-typed command was counted as a prompt on the way in
         // (`note_prompt_delivered` cannot classify keystrokes), so this close is
         // its boundary and must consume it — otherwise the count never returns
         // to zero and the panel can never settle again.
-        let queued_prompt_pending =
-            !caucus_opened_no_turn && self.consume_outstanding_prompt(panel_id);
+        let queued_prompt_pending = !opened_no_turn && self.consume_outstanding_prompt(panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
-        if !caucus_opened_no_turn && !queued_prompt_pending {
+        if !opened_no_turn && !queued_prompt_pending {
             panel.end_turn();
             if panel.state() == PanelState::Working {
                 let _ = lifecycle::transition(panel, PanelState::Idle);
@@ -799,6 +906,7 @@ impl Multiplexer {
     fn reconcile_lost_turn(&mut self, panel_id: PanelId, loss: LostTurn) {
         self.lost_turn_probe.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
+        self.turn_ids.remove(&panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
@@ -999,6 +1107,9 @@ impl Multiplexer {
     /// an answer that resumes the open turn: one Stop still follows, so it
     /// counts nothing and an owed Enter stays owed.
     pub(super) fn note_cr_written(&mut self, panel_id: PanelId, own_prompt: bool) {
+        if self.submit_hooked.contains(&panel_id) {
+            return;
+        }
         let answers_blocked_prompt = self
             .panels
             .iter()

@@ -135,7 +135,7 @@ pub struct Multiplexer {
     /// Instant of the last *un-submitted* human keystroke to the main panel —
     /// i.e. the user may be mid-composing a line that has not been sent yet.
     /// Cleared the moment that line is submitted
-    /// ([`Multiplexer::note_prompt_delivered`]), so it never outlives the
+    /// ([`Multiplexer::open_turn`]), so it never outlives the
     /// compose and a stale timestamp from an already-submitted line cannot hold
     /// the next round. Gates round delivery: caucus holds an injected turn for
     /// `COMPOSE_GRACE` after this instant so the injection never lands in the
@@ -204,13 +204,28 @@ pub struct Multiplexer {
     /// real result was never reported at all.
     ///
     /// Symmetric accounting through one owner each: incremented only by
-    /// [`Multiplexer::note_prompt_delivered`] (and its hook-reply sibling), the
+    /// [`Multiplexer::note_cr_written`] (and its hook-reply sibling), the
     /// paths that actually submit a prompt; decremented only by
     /// [`Multiplexer::consume_outstanding_prompt`] at a real turn boundary. A
     /// non-zero remainder means the panel is *between* queued prompts, not
     /// between turns — the boundary re-opens a capture turn and keeps the panel
     /// `Working`, so the watch cannot latch until the last queued prompt ends.
+    ///
+    /// Kept only for panels not in `submit_hooked`.
     outstanding_prompts: HashMap<PanelId, u32>,
+    /// Panels whose own claude's `UserPromptSubmit` hook has reached caucus.
+    /// Its hooks report every turn of theirs: a submit opens one caucus did
+    /// not, and a Stop ends it unless prompts claude still holds queued run
+    /// next ([`crate::signal::TurnSignal::queued_prompts`]), so their `\r`s
+    /// count nothing. Every other panel (codex, a claude whose hooks predate
+    /// the submit hook or lost the panel's env) counts its `\r`s.
+    submit_hooked: HashSet<PanelId>,
+    /// The `prompt_id` of a submit-hooked panel's running turn, while known.
+    turn_ids: HashMap<PanelId, String>,
+    /// Prompts caucus pasted into a submit-hooked panel, opening their turns,
+    /// whose submit hook has not arrived: the submit carrying one is that
+    /// send's, not a prompt caucus has not seen.
+    sent_prompts: HashMap<PanelId, Vec<input::SentPrompt>>,
     /// Per-panel evidence for lost-turn reconciliation
     /// ([`Multiplexer::poll_lost_turns`], [`input::LostTurnProbe`]). Only
     /// panels currently `Working` carry an entry; it is dropped when the panel
@@ -462,6 +477,9 @@ impl Multiplexer {
                 auto_answered: HashMap::new(),
                 local_commands_without_turn: HashSet::new(),
                 outstanding_prompts: HashMap::new(),
+                submit_hooked: HashSet::new(),
+                turn_ids: HashMap::new(),
+                sent_prompts: HashMap::new(),
                 lost_turn_probe: HashMap::new(),
                 main_stranded_last_nudge: None,
                 layout_mode,

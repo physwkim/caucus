@@ -32,8 +32,9 @@ use crate::session::id::{PanelId, SessionId};
 /// Bumped on any incompatible frame change; a daemon refuses a client
 /// speaking another version instead of misreading its frames. 5: a signal
 /// names what started its claude as `no_claude` or `{claude: pid}`, where a
-/// build of 4 may send a bare pid, which fails the whole signal.
-pub const PROTO_VERSION: u32 = 5;
+/// build of 4 may send a bare pid, which fails the whole signal. 6: a
+/// `prompt_submit` lifecycle signal, a kind a build of 5 fails to read.
+pub const PROTO_VERSION: u32 = 6;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's

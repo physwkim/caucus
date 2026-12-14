@@ -21,10 +21,12 @@ pub(crate) const GLOBAL_HOOK_FILENAME: &str = "caucus-turn-signal";
 /// serves all of them: `Stop` passes no argument — the script defaults to
 /// posting a `stop` turn signal, keeping its settings command byte-identical
 /// to prior installs — while the lifecycle events name themselves, and
-/// `caucus signal post` lifts the payload's own `trigger` / `source` field
-/// from stdin. `PostCompact` + `SessionStart` exist because a local slash
-/// command (`/compact`, `/clear`) runs no agent turn: no Stop hook ever fires
-/// for it, so without them a panel given one wedges in `working` forever.
+/// `caucus signal post` lifts the payload's own `trigger` / `source` /
+/// `prompt` field from stdin. `PostCompact` + `SessionStart` exist because a
+/// local slash command (`/compact`, `/clear`) runs no agent turn: no Stop hook
+/// ever fires for it, so without them a panel given one wedges in `working`
+/// forever. `UserPromptSubmit` reports each prompt claude takes, the turns a
+/// panel's `\r`s cannot tell apart.
 ///
 /// This list is the whole truth about which caucus hooks belong in
 /// `settings.json`: `init` prunes caucus-owned hooks under *every* event the
@@ -36,6 +38,7 @@ pub(crate) const HOOK_EVENTS: &[(&str, Option<&str>)] = &[
     ("Stop", None),
     ("PostCompact", Some("post-compact")),
     ("SessionStart", Some("session-start")),
+    ("UserPromptSubmit", Some("prompt-submit")),
 ];
 
 /// The `settings.json` hook command for one installed event: the script path,
@@ -190,6 +193,10 @@ mod tests {
                 (
                     "SessionStart",
                     format!("{GLOBAL_HOOK_SCRIPT} session-start")
+                ),
+                (
+                    "UserPromptSubmit",
+                    format!("{GLOBAL_HOOK_SCRIPT} prompt-submit")
                 ),
             ]
         );

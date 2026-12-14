@@ -277,8 +277,11 @@ impl McpToolSurface for Multiplexer {
         p.write_input(&bytes)
             .map_err(|e| McpError::Tool(format!("select_option: {e}")))?;
         // Submitting a selection resumes the agent's turn — open a capture turn
-        // and flip the panel to `Working`, exactly like the `send_keys` path.
-        self.note_prompt_delivered(panel);
+        // and flip the panel to `Working`, exactly like the `send_keys` path. A
+        // submit-hooked panel's own hooks report the turn.
+        if !self.submit_hooked.contains(&panel) {
+            self.note_prompt_delivered(panel);
+        }
         Ok(())
     }
 }
@@ -570,12 +573,14 @@ enum SubmitStage {
     /// those pastes was an unconditional send's, the Enter is that send's and
     /// is written when due, whatever the conditions of the others. `prompt`:
     /// the line it submits is a prompt, not a local command, so the `\r`
-    /// that submits it counts one ([`Multiplexer::note_cr_written`]).
+    /// that submits it counts one ([`Multiplexer::note_cr_written`]). `lines`:
+    /// those pastes as claude's submit hook carries them.
     Enter {
         due: Instant,
         waiters: Vec<SendWaiter>,
         unconditional: bool,
         prompt: bool,
+        lines: Vec<String>,
     },
 }
 
@@ -662,7 +667,7 @@ struct Delivery {
 
 /// What an ESC in a bracketed paste's body is written as: U+241B SYMBOL FOR
 /// ESCAPE, visible where the ESC was.
-const PASTE_ESC: &str = "\u{241b}";
+pub(super) const PASTE_ESC: &str = "\u{241b}";
 
 /// Decide how to deliver `text` (and, when `enter`, submit it) for the agent's
 /// input mode.
@@ -820,26 +825,55 @@ impl Multiplexer {
         // accept the Enter. The prompt is counted only when that `\r` is
         // written; an Enter given up leaves the turn to
         // [`Multiplexer::poll_lost_turns`].
+        let prompt = self.classify_line(panel, text);
+        if prompt {
+            self.note_sent_prompt(panel, text, kind);
+        }
         if plan.defer_submit {
             // A bracketed paste's submitting `\r` was held out of the burst —
             // it must land as a discrete keypress once the agent has ingested
             // the paste, or it is swallowed during the `[Pasted text #N]`
             // commit. The hold scales with the paste size (the commit it races
-            // is larger for a bigger paste), so the byte count is threaded
-            // through.
-            let prompt = self.classify_line(panel, text);
-            self.enqueue_submit(panel, text.len(), waiter, prompt);
+            // is larger for a bigger paste), so the paste is threaded through.
+            self.enqueue_submit(panel, text, waiter, prompt);
             if prompt {
                 self.open_turn(panel, kind);
             }
             return Ok(None);
         }
-        let prompt = self.classify_line(panel, text);
         self.note_cr_written(panel, prompt);
         if prompt {
             self.open_turn(panel, kind);
         }
         Ok(waiter)
+    }
+
+    /// Remember the prompt `text` pasted into a submit-hooked `panel`, whose
+    /// turn opens as `kind`, for the submit hook that carries it. A `!` shell
+    /// line fires none.
+    fn note_sent_prompt(&mut self, panel: PanelId, text: &str, kind: Submission) {
+        let text = super::input::submitted_form(text);
+        if !self.submit_hooked.contains(&panel) || text.is_empty() || text.starts_with('!') {
+            return;
+        }
+        self.sent_prompts
+            .entry(panel)
+            .or_default()
+            .push(super::input::SentPrompt { text, kind });
+    }
+
+    /// Settle the Enter `panel` owes when claude took a `prompt` carrying
+    /// every paste it would submit: some other key submitted them, so its
+    /// sends are answered and it is not written.
+    pub(super) fn settle_submitted_enter(&mut self, panel: PanelId, prompt: &str) {
+        let submitted = self.pending_submits.iter().any(|s| {
+            s.panel == panel
+                && matches!(&s.stage, SubmitStage::Enter { lines, .. }
+                    if !lines.is_empty() && lines.iter().all(|line| prompt.contains(line)))
+        });
+        if submitted {
+            self.settle_owed_enter(panel);
+        }
     }
 
     /// Settle the Enter `panel` owes, which a `\r` written some other way
@@ -874,29 +908,39 @@ impl Multiplexer {
     fn enqueue_submit(
         &mut self,
         panel: PanelId,
-        paste_len: usize,
+        paste: &str,
         waiter: Option<SendWaiter>,
         prompt: bool,
     ) {
-        let due = Instant::now() + submit_delay_for(paste_len);
+        let due = Instant::now() + submit_delay_for(paste.len());
         let unconditional = waiter.is_none();
+        let line = super::input::submitted_form(paste);
         match self.pending_submits.iter_mut().find(|s| s.panel == panel) {
             Some(s) => {
-                let (mut waiters, merged_unconditional, merged_prompt) = match &mut s.stage {
-                    SubmitStage::Enter {
-                        waiters,
-                        unconditional,
-                        prompt,
-                        ..
-                    } => (std::mem::take(waiters), *unconditional, *prompt),
-                    SubmitStage::Booting(_) => (Vec::new(), false, false),
-                };
+                let (mut waiters, merged_unconditional, merged_prompt, mut lines) =
+                    match &mut s.stage {
+                        SubmitStage::Enter {
+                            waiters,
+                            unconditional,
+                            prompt,
+                            lines,
+                            ..
+                        } => (
+                            std::mem::take(waiters),
+                            *unconditional,
+                            *prompt,
+                            std::mem::take(lines),
+                        ),
+                        SubmitStage::Booting(_) => (Vec::new(), false, false, Vec::new()),
+                    };
                 waiters.extend(waiter);
+                lines.extend((!line.is_empty()).then_some(line));
                 s.stage = SubmitStage::Enter {
                     due,
                     waiters,
                     unconditional: unconditional || merged_unconditional,
                     prompt: prompt || merged_prompt,
+                    lines,
                 };
             }
             None => self.pending_submits.push(PendingSubmit {
@@ -906,6 +950,7 @@ impl Multiplexer {
                     waiters: waiter.into_iter().collect(),
                     unconditional,
                     prompt,
+                    lines: (!line.is_empty()).then_some(line).into_iter().collect(),
                 },
             }),
         }
@@ -984,6 +1029,7 @@ impl Multiplexer {
                     waiters,
                     unconditional,
                     prompt,
+                    lines,
                 } => {
                     still_pending.extend(self.write_enter(
                         panel,
@@ -991,6 +1037,7 @@ impl Multiplexer {
                         waiters,
                         unconditional,
                         prompt,
+                        lines,
                     ));
                 }
                 stage => still_pending.push(PendingSubmit { panel, stage }),
@@ -1016,6 +1063,7 @@ impl Multiplexer {
         mut waiters: Vec<SendWaiter>,
         unconditional: bool,
         prompt: bool,
+        lines: Vec<String>,
     ) -> Option<PendingSubmit> {
         let held = |mux: &mut Self, waiters: &[SendWaiter]| {
             waiters.iter().any(|w| w.still_met(mux, panel, "").is_err())
@@ -1034,6 +1082,7 @@ impl Multiplexer {
                             waiters,
                             unconditional,
                             prompt,
+                            lines,
                         },
                     });
                 }
@@ -1171,6 +1220,7 @@ mod tests {
                     waiters: Vec::new(),
                     unconditional: true,
                     prompt: true,
+                    lines: Vec::new(),
                 },
             }
         }
@@ -1309,11 +1359,11 @@ mod tests {
         let mut mux = mux(&tmp);
         let panel = PanelId::new();
 
-        mux.enqueue_submit(panel, 0, None, true);
+        mux.enqueue_submit(panel, "", None, true);
         let first_due = mux.pending_submits[0].due();
         assert_eq!(mux.pending_submits.len(), 1);
 
-        mux.enqueue_submit(panel, 0, None, true);
+        mux.enqueue_submit(panel, "", None, true);
         assert_eq!(mux.pending_submits.len(), 1, "same panel must not stack");
         assert!(
             mux.pending_submits[0].due() >= first_due,
@@ -2010,6 +2060,263 @@ mod tests {
 
         stop(&mut mux, id);
         assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    // ── panels on their submit hook ──
+
+    /// Claude took `prompt` on `id` into the turn `prompt_id`.
+    fn submitted(mux: &mut Multiplexer, id: PanelId, prompt_id: &str, prompt: &str) {
+        mux.handle_lifecycle(crate::signal::LifecycleSignal::now(
+            mux.session.id,
+            id,
+            crate::signal::LifecycleKind::PromptSubmit {
+                prompt_id: Some(prompt_id.to_string()),
+                prompt: Some(prompt.to_string()),
+            },
+            serde_json::Value::Null,
+        ));
+    }
+
+    /// `id`'s turn stopped with `queued` prompts claude still held.
+    fn stopped(mux: &mut Multiplexer, id: PanelId, queued: u32) {
+        let mut signal = crate::signal::TurnSignal::now(
+            mux.session.id,
+            id,
+            crate::signal::TurnKind::Stop,
+            None,
+            serde_json::Value::Null,
+        );
+        signal.queued_prompts = Some(queued);
+        mux.handle_signal(signal);
+    }
+
+    /// An agent panel whose claude's submit hook has reported a first,
+    /// finished prompt.
+    fn hooked_panel(mux: &mut Multiplexer) -> PanelId {
+        let id = agent_panel(mux);
+        bracket(mux, id);
+        submitted(mux, id, "p0", "first");
+        stopped(mux, id, 0);
+        assert_eq!(state_of(mux, id), PanelState::Idle);
+        id
+    }
+
+    fn prompts_delivered(mux: &Multiplexer, id: PanelId) -> usize {
+        mux.manifests[&id]
+            .lane_events()
+            .iter()
+            .filter(|e| e.kind == crate::agent::lane_event::LaneEventKind::PromptDelivered)
+            .count()
+    }
+
+    /// The first submit of a panel's own claude puts it on its hooks: what
+    /// its `\r`s counted goes, and its Stop ends the turn.
+    #[tokio::test]
+    async fn a_submit_puts_the_panel_on_its_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        mux.note_prompt_delivered(id);
+        assert_eq!(outstanding(&mux, id), 1);
+        let delivered = prompts_delivered(&mux, id);
+
+        submitted(&mut mux, id, "p1", "typed");
+        assert_eq!(outstanding(&mux, id), 0);
+        assert_eq!(prompts_delivered(&mux, id), delivered, "its \r opened it");
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        stopped(&mut mux, id, 0);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A prompt claude queued into the running turn and took into it ends
+    /// with that turn's one Stop.
+    #[tokio::test]
+    async fn a_prompt_taken_into_the_running_turn_ends_with_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "run the tests");
+        submitted(&mut mux, id, "p1", "and the docs");
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+
+        stopped(&mut mux, id, 0);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A prompt claude still holds queued at a Stop runs as the next turn:
+    /// the panel stays working, capturing it, until that turn's Stop.
+    #[tokio::test]
+    async fn a_prompt_still_queued_at_a_stop_keeps_the_panel_working() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "write a story");
+        submitted(&mut mux, id, "p1", "then a poem");
+
+        stopped(&mut mux, id, 1);
+        let panel = mux.panels.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(panel.state(), PanelState::Working);
+        let capture = panel.capture();
+        assert!(capture.total_turns() > capture.turns().len() + capture.spilled_turns());
+        stopped(&mut mux, id, 0);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A prompt under a new id while a turn runs: that turn was interrupted
+    /// without a Stop, so its capture closes and the new one's opens.
+    #[tokio::test]
+    async fn a_submit_under_a_new_id_closes_the_interrupted_turn() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "long task");
+        let closed = |mux: &Multiplexer| {
+            let panel = mux.panels.iter().find(|p| p.id == id).unwrap();
+            panel.capture().turns().len()
+        };
+        let before = closed(&mux);
+
+        submitted(&mut mux, id, "p2", "something else");
+        assert_eq!(closed(&mux), before + 1);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        mux.shutdown();
+    }
+
+    /// A send opens its turn at its paste, its Enter only delivers, and the
+    /// submit carrying it is that send's: nothing is counted or opened again.
+    #[tokio::test]
+    async fn a_sends_submit_is_the_send_not_a_new_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        McpToolSurface::send_keys(&mut mux, id, "review the diff", true).unwrap();
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        let delivered = prompts_delivered(&mux, id);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(outstanding(&mux, id), 0);
+
+        submitted(&mut mux, id, "p1", "review the diff");
+        assert_eq!(prompts_delivered(&mux, id), delivered);
+        stopped(&mut mux, id, 0);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A Stop that lands before a send's Enter ends the running turn; the
+    /// send's submit, when its Enter goes, opens its turn again.
+    #[tokio::test]
+    async fn a_stop_before_a_sends_enter_leaves_the_send_to_its_submit() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "typed task");
+        McpToolSurface::send_keys(&mut mux, id, "queued task", true).unwrap();
+        stopped(&mut mux, id, 0);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+
+        submitted(&mut mux, id, "p2", "queued task");
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        stopped(&mut mux, id, 0);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A submit carrying the paste an Enter is owed for means another key
+    /// submitted it: the Enter is settled, its send answered, and not written.
+    #[tokio::test]
+    async fn a_submit_carrying_an_owed_paste_settles_its_enter() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "pasted", true, when(&["idle", "working"], None), tx);
+        assert!(mux.submit_pending(id));
+
+        submitted(&mut mux, id, "p1", "pasted\nand typed");
+        assert!(!mux.submit_pending(id));
+        assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
+        mux.shutdown();
+    }
+
+    /// On its hooks a `\r` that submits nothing — a menu pick, a newline key,
+    /// an empty Enter — changes nothing: an owed Enter stays owed and the
+    /// panel stays as it was; only claude's submit opens a turn.
+    #[tokio::test]
+    async fn keys_on_hooks_open_and_settle_nothing() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        mux.main_panel_id = Some(id);
+        mux.focus.set_focus(Some(id));
+        mux.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        mux.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        mux.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        show_menu(&mut mux, id);
+        McpToolSurface::select_option(&mut mux, id, 1).unwrap();
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+
+        mux.screen_scan_cache.remove(&id);
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "pasted", true, when(&["idle", "working"], None), tx);
+        mux.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        show_menu(&mut mux, id);
+        McpToolSurface::select_option(&mut mux, id, 1).unwrap();
+        assert!(mux.submit_pending(id));
+        assert_eq!(outstanding(&mux, id), 0);
+        mux.shutdown();
+    }
+
+    /// A task envelope's submit opens its turn as the envelope's, again
+    /// after a Stop closed it: its result comes back as the task, unwatched.
+    #[tokio::test]
+    async fn a_task_envelopes_submit_opens_no_watch() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        mux.main_panel_id = Some(agent_panel(&mut mux));
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_if(
+            id,
+            "<task>envelope</task>",
+            true,
+            when(&["idle", "working"], None),
+            tx,
+            Submission::TaskEnvelope,
+        );
+        stopped(&mut mux, id, 0);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+
+        submitted(&mut mux, id, "p2", "<task>envelope</task>");
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        assert!(!mux.worker_watched(id));
+        mux.shutdown();
+    }
+
+    /// A local command closes no turn on hooks: claude opened none for it.
+    #[tokio::test]
+    async fn a_local_command_on_hooks_leaves_the_running_turn() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "long task");
+        mux.handle_lifecycle(crate::signal::LifecycleSignal::now(
+            mux.session.id,
+            id,
+            crate::signal::LifecycleKind::PostCompact {
+                trigger: crate::signal::CompactTrigger::Manual,
+            },
+            serde_json::Value::Null,
+        ));
+        assert_eq!(state_of(&mux, id), PanelState::Working);
         mux.shutdown();
     }
 

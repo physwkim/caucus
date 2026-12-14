@@ -179,6 +179,12 @@ impl Multiplexer {
         if matched_by == UnboundMatch::Lineage {
             self.log_lineage_claim(panel_id, &sig);
         }
+        // Its hooks lost the panel's env, so its submits cannot reach caucus:
+        // the panel counts its `\r`s again.
+        if self.submit_hooked.remove(&panel_id) {
+            self.turn_ids.remove(&panel_id);
+            self.sent_prompts.remove(&panel_id);
+        }
         let wants_reply = Some(panel_id) == self.main_panel_id;
         let bound = TurnSignal {
             session_id: self.session.id,
@@ -189,6 +195,7 @@ impl Multiplexer {
             transcript_path: sig.transcript_path,
             wants_reply,
             claude: None,
+            queued_prompts: None,
             raw_hook_payload: sig.raw_hook_payload,
         };
         self.handle_signal_with_reply(bound, if wants_reply { reply } else { None });
@@ -904,6 +911,101 @@ mod tests {
 
         let payload = serde_json::json!({ "session_id": "conv-main" });
         mux.ingest_signal(env_stop(&mux, main, own, payload), None, None);
+        assert_eq!(state_of(&mux, main), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// `claude`'s submit of a prompt on `panel` into the turn `prompt_id`.
+    fn env_submit(
+        mux: &Multiplexer,
+        panel: PanelId,
+        claude: Option<HookClaude>,
+        prompt_id: &str,
+    ) -> SignalEvent {
+        let mut signal = LifecycleSignal::now(
+            mux.session.id,
+            panel,
+            crate::signal::LifecycleKind::PromptSubmit {
+                prompt_id: Some(prompt_id.into()),
+                prompt: Some("a prompt".into()),
+            },
+            serde_json::Value::Null,
+        );
+        signal.claude = claude;
+        SignalEvent::Lifecycle(signal)
+    }
+
+    /// `claude`'s Stop on `panel`, `queued` prompts still held.
+    fn env_stop_queued(
+        mux: &Multiplexer,
+        panel: PanelId,
+        claude: Option<HookClaude>,
+        queued: u32,
+    ) -> SignalEvent {
+        let payload = serde_json::json!({ "session_id": "conv-main" });
+        let SignalEvent::Turn(mut signal) = env_stop(mux, panel, claude, payload) else {
+            unreachable!()
+        };
+        signal.queued_prompts = Some(queued);
+        SignalEvent::Turn(signal)
+    }
+
+    /// A claude the panel runs submits under the panel's env too: that puts
+    /// nothing on hooks, so the panel's own Stop still ends its counted turn,
+    /// whatever that claude holds queued.
+    #[tokio::test]
+    async fn a_nested_claudes_submit_leaves_the_panel_counting() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = panel_with_known_id(&mut mux, "conv-main");
+        mux.note_prompt_delivered(id);
+        let (own, nested) = claudes();
+
+        mux.ingest_signal(env_submit(&mux, id, nested, "n1"), None, None);
+        mux.ingest_signal(env_stop_queued(&mux, id, own, 1), None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A Stop that reaches caucus without the panel's env means its submits
+    /// cannot either: the panel counts its `\r`s again.
+    #[tokio::test]
+    async fn an_unbound_stop_returns_the_panel_to_counting() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = panel_with_known_id(&mut mux, "conv-known");
+        let cwd = mux.session.repo_path.clone();
+        let (own, _) = claudes();
+        mux.ingest_signal(env_submit(&mux, id, own, "p1"), None, None);
+        mux.note_prompt_delivered(id);
+        assert!(!mux.outstanding_prompts.contains_key(&id));
+
+        mux.handle_unbound_signal(unbound_stop("conv-known", None, &cwd), None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.note_prompt_delivered(id);
+        assert_eq!(mux.outstanding_prompts.get(&id), Some(&1));
+        mux.shutdown();
+    }
+
+    /// A round a hooked main's Stop hook delivers continues its turn, which
+    /// its next Stop ends: the delivery counts nothing.
+    #[tokio::test]
+    async fn a_hook_delivery_on_hooks_ends_at_the_next_stop() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = panel_with_known_id(&mut mux, "conv-main");
+        mux.main_panel_id = Some(main);
+        let (own, _) = claudes();
+        mux.ingest_signal(env_submit(&mux, main, own, "p1"), None, None);
+        mux.enqueue_question_notice(PanelId::new(), "reviewer".into(), "which API?".into());
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        mux.ingest_signal(env_stop_queued(&mux, main, own, 0), Some(tx), None);
+        assert!(rx.try_recv().is_ok(), "the notice rides the Stop");
+        assert_eq!(state_of(&mux, main), PanelState::Working);
+        assert!(!mux.outstanding_prompts.contains_key(&main));
+
+        mux.ingest_signal(env_stop_queued(&mux, main, own, 0), None, None);
         assert_eq!(state_of(&mux, main), PanelState::Idle);
         mux.shutdown();
     }

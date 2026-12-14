@@ -345,7 +345,8 @@ pub enum SignalCommand {
 
 /// CLI spelling of the signal kinds `caucus signal post` accepts: the
 /// [`TurnKind`]s the Stop hook posts, plus the lifecycle hooks (`post-compact`,
-/// `session-start`) whose payloads carry their own discriminant on stdin.
+/// `session-start`, `prompt-submit`) whose payloads carry their own
+/// discriminant on stdin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum SignalKindArg {
     Stop,
@@ -353,6 +354,7 @@ pub enum SignalKindArg {
     Error,
     PostCompact,
     SessionStart,
+    PromptSubmit,
 }
 
 impl SignalKindArg {
@@ -363,7 +365,9 @@ impl SignalKindArg {
             SignalKindArg::Stop => Some(TurnKind::Stop),
             SignalKindArg::ToolBlocked => Some(TurnKind::ToolBlocked),
             SignalKindArg::Error => Some(TurnKind::Error),
-            SignalKindArg::PostCompact | SignalKindArg::SessionStart => None,
+            SignalKindArg::PostCompact
+            | SignalKindArg::SessionStart
+            | SignalKindArg::PromptSubmit => None,
         }
     }
 
@@ -373,6 +377,7 @@ impl SignalKindArg {
         match self {
             SignalKindArg::PostCompact => Some(LifecycleHook::PostCompact),
             SignalKindArg::SessionStart => Some(LifecycleHook::SessionStart),
+            SignalKindArg::PromptSubmit => Some(LifecycleHook::PromptSubmit),
             SignalKindArg::Stop | SignalKindArg::ToolBlocked | SignalKindArg::Error => None,
         }
     }
@@ -1195,7 +1200,8 @@ mod tests {
         );
     }
 
-    /// The lifecycle kinds parse (`--kind post-compact` / `session-start` are
+    /// The lifecycle kinds parse (`--kind post-compact` / `session-start` /
+    /// `prompt-submit` are
     /// what the shared hook script passes as its argument), and every kind maps
     /// to exactly one of the two dispatch paths: a turn kind or a lifecycle
     /// hook, never both, never neither — the invariant behind `run_signal`'s
@@ -1209,6 +1215,7 @@ mod tests {
             (SignalKindArg::Error, "error"),
             (SignalKindArg::PostCompact, "post-compact"),
             (SignalKindArg::SessionStart, "session-start"),
+            (SignalKindArg::PromptSubmit, "prompt-submit"),
         ] {
             let cli = Cli::try_parse_from([
                 "caucus",

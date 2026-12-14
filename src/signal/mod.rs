@@ -61,6 +61,11 @@ pub struct TurnSignal {
     /// say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<HookClaude>,
+    /// Prompts claude still held queued when the turn stopped, read by the
+    /// hook from its transcript: one or more runs as the next turn. `None`
+    /// when unknown, which reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_prompts: Option<u32>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -86,6 +91,7 @@ impl TurnSignal {
             transcript_path,
             wants_reply: false,
             claude: None,
+            queued_prompts: None,
             raw_hook_payload,
         }
     }
@@ -206,8 +212,9 @@ pub enum CompactTrigger {
 }
 
 /// What kind of lifecycle event a [`LifecycleSignal`] carries. Serialised
-/// internally tagged on `kind` (`post_compact` / `session_start`) so the wire
-/// vocabulary stays disjoint from turn signals and notes.
+/// internally tagged on `kind` (`post_compact` / `session_start` /
+/// `prompt_submit`) so the wire vocabulary stays disjoint from turn signals
+/// and notes.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LifecycleKind {
@@ -220,13 +227,21 @@ pub enum LifecycleKind {
     /// string so a source this binary does not know is ignored, not a parse
     /// failure that drops the line.
     SessionStart { source: String },
+    /// Claude took a submitted prompt (`UserPromptSubmit` hook). `prompt_id`
+    /// names the turn it runs in: a new one, or the running turn's when
+    /// claude queued it. `prompt` is `None` when too long to post.
+    PromptSubmit {
+        prompt_id: Option<String>,
+        prompt: Option<String>,
+    },
 }
 
 /// One session-lifecycle signal, posted by the `PostCompact` / `SessionStart`
-/// hooks to the caucus socket (`docs/design.md` §7). Not a turn boundary by
-/// itself: the runtime (`Multiplexer::handle_lifecycle`) decides whether it
-/// closes a local-command phase (`/compact`, `/clear`) — the completions the
-/// Stop hook can never report, because a local builtin runs no agent turn.
+/// / `UserPromptSubmit` hooks to the caucus socket (`docs/design.md` §7). Not
+/// a turn boundary by itself: the runtime (`Multiplexer::handle_lifecycle`)
+/// decides whether it closes a local-command phase (`/compact`, `/clear`) —
+/// the completions the Stop hook can never report, because a local builtin
+/// runs no agent turn — and a submitted prompt opens a turn.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LifecycleSignal {
     pub session_id: SessionId,
@@ -266,9 +281,9 @@ impl LifecycleSignal {
 /// exactly what it already posts — discrimination is by shape, which cannot
 /// collide: the three `kind` vocabularies are disjoint
 /// (`stop|tool_blocked|error` vs `progress|artifact|question` vs
-/// `post_compact|session_start`), a note lacks `raw_hook_payload` while the
-/// others lack `body`, and an unbound line is the only one carrying the
-/// `unbound` marker while lacking `panel_id`.
+/// `post_compact|session_start|prompt_submit`), a note lacks
+/// `raw_hook_payload` while the others lack `body`, and an unbound line is the
+/// only one carrying the `unbound` marker while lacking `panel_id`.
 ///
 /// Serialising an event yields a line that parses back to the same variant,
 /// which is how a sub-host daemon forwards what its own signal server parsed.

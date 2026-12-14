@@ -75,6 +75,7 @@ pub(crate) fn run(
     let mut signal = TurnSignal::now(session_id, panel_id, kind, last_message, raw_hook_payload);
     signal.wants_reply = wants_reply;
     signal.claude = hook_claude();
+    signal.queued_prompts = signal.transcript_path.as_deref().and_then(queued_prompts);
     if !wants_reply {
         return send_line(sock_path, &signal);
     }
@@ -184,20 +185,27 @@ fn discover_socks(dir: &Path) -> Vec<std::path::PathBuf> {
 pub(crate) enum LifecycleHook {
     PostCompact,
     SessionStart,
+    PromptSubmit,
 }
 
-/// Run `caucus signal post --kind post-compact|session-start` — post one
-/// [`LifecycleSignal`] from a Claude Code `PostCompact` / `SessionStart` hook.
+/// Longest prompt, JSON-escaped, a prompt-submit signal carries; a longer one
+/// is posted without its text, as the line would pass the socket's cap.
+const MAX_POSTED_PROMPT_BYTES: usize = 768 * 1024;
+
+/// Run `caucus signal post --kind post-compact|session-start|prompt-submit` —
+/// post one [`LifecycleSignal`] from a Claude Code `PostCompact` /
+/// `SessionStart` / `UserPromptSubmit` hook.
 ///
 /// Reads the hook payload from stdin like [`run`] and lifts the discriminating
 /// field out of it: `trigger` (`manual` / `auto`) for `PostCompact`, `source`
-/// (`startup` / `resume` / `clear` / `compact`) for `SessionStart`. A payload
-/// whose field is absent or (for `trigger`) unknown posts nothing — it does not
-/// even open the socket: with no readable discriminant the runtime could take
-/// no decision from the line, and a hook process must never fail the panel it
-/// runs in. Never prints to stdout: `SessionStart` hook stdout is injected
-/// into the agent's context by Claude Code, so any output here would leak into
-/// the panel's conversation.
+/// (`startup` / `resume` / `clear` / `compact`) for `SessionStart`, the prompt
+/// and its `prompt_id` for `UserPromptSubmit`. A payload whose field is absent
+/// or (for `trigger`) unknown posts nothing — it does not even open the
+/// socket: with no readable discriminant the runtime could take no decision
+/// from the line, and a hook process must never fail the panel it runs in.
+/// Never prints to stdout: `SessionStart` and `UserPromptSubmit` hook stdout
+/// is injected into the agent's context by Claude Code, so any output here
+/// would leak into the panel's conversation.
 pub(crate) fn run_lifecycle(
     sock_path: &Path,
     session_id: SessionId,
@@ -208,9 +216,20 @@ pub(crate) fn run_lifecycle(
     std::io::stdin()
         .read_to_string(&mut payload_text)
         .context("read Claude hook payload from stdin")?;
-    let raw: serde_json::Value =
+    let mut raw: serde_json::Value =
         serde_json::from_str(payload_text.trim()).unwrap_or(serde_json::Value::Null);
+    let Some(kind) = lifecycle_kind(hook, &mut raw) else {
+        return Ok(());
+    };
+    let mut signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
+    signal.claude = hook_claude();
+    send_line(sock_path, &signal)
+}
 
+/// The lifecycle event `hook` reports in its payload `raw`, or `None` when
+/// the payload names none. A submitted prompt moves out of `raw` into the
+/// kind, so the line carries it once.
+fn lifecycle_kind(hook: LifecycleHook, raw: &mut serde_json::Value) -> Option<LifecycleKind> {
     let field = |key: &str| {
         raw.get(key)
             .and_then(serde_json::Value::as_str)
@@ -225,17 +244,62 @@ pub(crate) fn run_lifecycle(
                 trigger: CompactTrigger::Auto,
             },
             // Unknown or absent trigger: no decision can be taken from it.
-            _ => return Ok(()),
+            _ => return None,
         },
-        LifecycleHook::SessionStart => match field("source") {
-            Some(source) => LifecycleKind::SessionStart { source },
-            None => return Ok(()),
+        LifecycleHook::SessionStart => LifecycleKind::SessionStart {
+            source: field("source")?,
         },
+        LifecycleHook::PromptSubmit => {
+            let prompt_id = field("prompt_id");
+            let prompt = raw
+                .as_object_mut()
+                .and_then(|payload| payload.remove("prompt"))?;
+            let prompt = serde_json::to_string(&prompt)
+                .is_ok_and(|json| json.len() <= MAX_POSTED_PROMPT_BYTES)
+                .then(|| prompt.as_str().map(str::to_string))
+                .flatten();
+            LifecycleKind::PromptSubmit { prompt_id, prompt }
+        }
     };
-    let mut signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
-    signal.claude = hook_claude();
-    send_line(sock_path, &signal)
+    Some(kind)
 }
+
+/// How many prompts claude holds queued, from the `queue-operation` records of
+/// its transcript at `path`. Claude writes a turn's queue drain only after its
+/// Stop hooks run, so read from a Stop hook this counts the prompts that run
+/// as the next turn. `None` when the transcript cannot be read or holds a
+/// record this does not know.
+pub(crate) fn queued_prompts(path: &Path) -> Option<u32> {
+    use std::io::BufRead;
+    let mut transcript = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut line = Vec::new();
+    let mut queued: u32 = 0;
+    loop {
+        line.clear();
+        if transcript.read_until(b'\n', &mut line).ok()? == 0 || line.last() != Some(&b'\n') {
+            return Some(queued);
+        }
+        if !line
+            .windows(QUEUE_RECORD.len())
+            .any(|window| window == QUEUE_RECORD)
+        {
+            continue;
+        }
+        let record: serde_json::Value = serde_json::from_slice(&line).ok()?;
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("queue-operation") {
+            continue;
+        }
+        queued = match record.get("operation")?.as_str()? {
+            "enqueue" => queued.checked_add(1)?,
+            "remove" | "dequeue" => queued.checked_sub(1)?,
+            "popAll" => 0,
+            _ => return None,
+        };
+    }
+}
+
+/// The type tag that marks a queue record in a claude transcript.
+const QUEUE_RECORD: &[u8] = b"\"queue-operation\"";
 
 /// The claude that ran this hook process: the one `CLAUDE_PID` names.
 fn hook_claude() -> Option<HookClaude> {
@@ -810,6 +874,79 @@ mod tests {
         bare.kill().unwrap();
         bare.wait().unwrap();
         assert_eq!(started_by, None);
+    }
+
+    fn transcript(lines: &[&str]) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for line in lines {
+            write!(file, "{line}").unwrap();
+        }
+        file
+    }
+
+    fn queue(operation: &str) -> String {
+        format!(
+            "{{\"type\":\"queue-operation\",\"operation\":\"{operation}\",\"sessionId\":\"s\"}}\n"
+        )
+    }
+
+    /// Claude's queue at a Stop: what it enqueued less what a turn took in
+    /// or drained, a pull back into the input emptying it.
+    #[test]
+    fn queued_prompts_counts_what_claude_holds() {
+        let held = |ops: &[&str]| {
+            let lines: Vec<String> = ops.iter().map(|op| queue(op)).collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            queued_prompts(transcript(&lines).path())
+        };
+        assert_eq!(held(&[]), Some(0));
+        assert_eq!(held(&["enqueue", "remove"]), Some(0));
+        assert_eq!(held(&["enqueue", "enqueue"]), Some(2));
+        assert_eq!(held(&["enqueue", "enqueue", "dequeue"]), Some(1));
+        assert_eq!(held(&["enqueue", "enqueue", "popAll", "enqueue"]), Some(1));
+        assert_eq!(held(&["remove"]), None, "more taken than queued");
+        assert_eq!(held(&["enqueue", "peek"]), None, "an operation not known");
+    }
+
+    /// Other records, a record that only quotes the tag, and a line claude
+    /// has not finished writing are not queue operations.
+    #[test]
+    fn queued_prompts_reads_queue_records_only() {
+        let file = transcript(&[
+            "{\"type\":\"user\",\"message\":\"say \\\"queue-operation\\\"\"}\n",
+            &queue("enqueue"),
+            "{\"type\":\"queue-operation\",\"operation\":\"dequeue\"",
+        ]);
+        assert_eq!(queued_prompts(file.path()), Some(1));
+        assert_eq!(queued_prompts(Path::new("/nonexistent/t.jsonl")), None);
+    }
+
+    /// A submit posts its prompt and turn once, in the kind; past the cap it
+    /// goes without its text.
+    #[test]
+    fn a_prompt_submit_carries_its_prompt_in_the_kind() {
+        let mut raw = serde_json::json!({ "prompt": "fix it", "prompt_id": "p1" });
+        assert_eq!(
+            lifecycle_kind(LifecycleHook::PromptSubmit, &mut raw),
+            Some(LifecycleKind::PromptSubmit {
+                prompt_id: Some("p1".into()),
+                prompt: Some("fix it".into()),
+            })
+        );
+        assert_eq!(raw, serde_json::json!({ "prompt_id": "p1" }));
+
+        let long = "x".repeat(MAX_POSTED_PROMPT_BYTES);
+        let mut raw = serde_json::json!({ "prompt": format!("\"{long}") });
+        assert_eq!(
+            lifecycle_kind(LifecycleHook::PromptSubmit, &mut raw),
+            Some(LifecycleKind::PromptSubmit {
+                prompt_id: None,
+                prompt: None,
+            })
+        );
+        let mut raw = serde_json::json!({ "prompt_id": "p1" });
+        assert_eq!(lifecycle_kind(LifecycleHook::PromptSubmit, &mut raw), None);
     }
 
     #[test]

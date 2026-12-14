@@ -43,9 +43,10 @@ const TURN_SIGNAL_SCRIPT: &str = "#!/bin/sh\n\
 # the Claude hook payload is read from stdin by `caucus signal post`.\n\
 #\n\
 # One script serves every caucus hook event: settings.json invokes it bare for\n\
-# Stop (the default below) and with an argument for the lifecycle events\n\
-# (`post-compact` / `session-start`), which report a local /compact or /clear\n\
-# finishing — completions the Stop hook never fires for.\n\
+# Stop (the default below) and with an argument for the lifecycle events:\n\
+# `post-compact` / `session-start` report a local /compact or /clear\n\
+# finishing — completions the Stop hook never fires for — and `prompt-submit`\n\
+# each prompt claude takes.\n\
 kind=\"${1:-stop}\"\n\
 #\n\
 # The hooks are installed globally (~/.claude/settings.json), so they also\n\

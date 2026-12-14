@@ -593,8 +593,8 @@ caucus가 tmux 안에서 돌든 밖에서 돌든 구성상 동일하고, 패널 
 설치한다 — Claude `~/.claude/settings.json`에 merge하고 `.bak` 백업을 남긴다.
 ssh 서브호스트에서는 `caucus host bridge`가 연결될 때마다 같은 설치를 돌린다 —
 hook이 이미 최신이면 settings.json은 건드리지 않는다.
-같은 설치가 `PostCompact` / `SessionStart` hook도 함께 wire한다 —
-스크립트는 하나이고, 이벤트별 인자만 다르다 (§7.9). 설치는 `HOOK_EVENTS`가 나열한
+같은 설치가 `PostCompact` / `SessionStart` / `UserPromptSubmit` hook도 함께
+wire한다 — 스크립트는 하나이고, 이벤트별 인자만 다르다 (§7.9, §7.11). 설치는 `HOOK_EVENTS`가 나열한
 이벤트만 남기고, settings.json에 있는 **다른 모든** 이벤트의 caucus hook은
 제거한다 — caucus가 은퇴시킨 이벤트(예: 미출시 빌드가 설치한 `PreCompact`)가
 이제는 받지 않는 인자로 스크립트를 계속 호출하는 것을 막는다.
@@ -619,7 +619,8 @@ hook을 실행하게 되어 어떤 패널도 신호를 보내지 못하고 어�
 #!/bin/sh
 # CAUCUS_* env는 caucus가 패널 spawn 시 주입. Claude hook payload는 stdin JSON.
 # $1은 hook 이벤트 인자: Stop 항목은 인자 없이(기본 stop), PostCompact/
-# SessionStart 항목은 post-compact / session-start를 넘긴다 (§7.9).
+# SessionStart 항목은 post-compact / session-start를 넘긴다 (§7.9),
+# UserPromptSubmit 항목은 prompt-submit을 넘긴다 (§7.11).
 kind="${1:-stop}"
 # PATH에 caucus가 없으면 main이 이 호스트에 둔 사본을 쓴다.
 command -v caucus >/dev/null 2>&1 || PATH="$HOME/.caucus/bin:$PATH"
@@ -664,6 +665,9 @@ env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus
 ```
 
 `kind`: `stop | tool_blocked | error`.
+
+`queued_prompts`: Stop hook이 transcript에서 읽은, 턴이 멈출 때 claude가 아직
+큐에 쥐고 있던 프롬프트 수(§7.11). 읽지 못하면 필드가 없고, 없음은 0으로 읽는다.
 
 `transcript_path`는 hook payload의 동명 필드에서 `TurnSignal::now`가 승격한
 값 — agent의 대화 전체가 담긴 JSONL 경로다. main worker는 `list_panels`로
@@ -1147,6 +1151,63 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   claude로는 실측하지 않았다. 읽지 못하면 위처럼 센다.
 - `caucus signal note`·`caucus task update`는 agent의 셸에서 쓰라고 만든 채널이라
   상속 env를 그대로 신뢰한다(턴을 끝내지 않는다).
+
+### 7.11 제출 신호 (UserPromptSubmit) — 턴은 claude가 센다
+
+**문제**: caucus는 자기가 쓰거나 넘긴 `\r`로 프롬프트 제출을 세 왔다
+(`outstanding_prompts`, I-9). 그런데 `\r`은 제출이 아닐 수 있고(선택 메뉴의 답,
+빈 Enter, 줄바꿈 키), 제출이어도 턴 하나와 짝지어지지 않는다. 같은 카운터에서
+세 번 연속 리뷰가 Enter 회계의 엣지를 찾았다.
+
+**실측**(claude 2.1.346, hook payload와 transcript 기록):
+
+- `UserPromptSubmit`는 타이핑한 프롬프트, paste+Enter, 턴 도중 큐에 넣은
+  프롬프트에 발화한다. 빈 Enter, Ctrl+J·Alt+Enter, 권한 메뉴 답, `/compact`·
+  `/clear`·`/status`, `!cmd` 셸 줄에는 발화하지 않는다. 모든 payload에
+  `prompt_id`가 있고 그것이 턴의 이름이다. 큐에 넣은 프롬프트의 제출은 넣는
+  순간, 돌고 있는 턴의 `prompt_id`로 발화한다.
+- 그래서 제출 수 ≠ Stop 수다. 도구 호출 중 큐에 넣은 프롬프트는 돌던 턴에
+  흡수된다(Stop 하나). 텍스트만 출력하는 중 넣은 것은 Stop 뒤 새 `prompt_id`의
+  턴으로 돈다(제출 없이). 둘을 넣으면 한 턴으로 함께 빠진다. Esc로 끊긴 턴은
+  Stop이 없다.
+- transcript의 `queue-operation` 기록(`enqueue` / `remove` / `dequeue` /
+  `popAll`)에서, Stop hook 시점의 enqueue − remove − dequeue(popAll은 0으로)는
+  다음 턴이 따를 때 정확히 0보다 크다. claude는 턴 종료 후의 drain을 Stop hook이
+  끝난 뒤 쓰기 때문이다. 9/9 Stop에서 맞았다(Stop 70ms 전에 넣은 경우 포함).
+
+**규칙**: 패널 자신의 claude(§7.10의 `Nested`가 아닌)의 제출 신호가 처음 오면
+그 패널은 hook으로 옮긴다(`submit_hooked`). 그때부터:
+
+- **턴을 여는 것**: caucus send의 paste(지금처럼 — watch와 조건부 send가 "send가
+  곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. send가
+  보낸 텍스트를 담은 제출은 그 send의 것이다(`sent_prompts`, 포함 관계로 묶는다 —
+  긴 paste는 `<pasted_content>`로 감싸이지만 본문은 그대로다). 그 send의 턴이
+  Enter 전에 Stop으로 닫혔으면 제출이 같은 종류로 다시 연다.
+- **턴을 닫는 것**: Stop. `queued_prompts > 0`이면 다음 턴이 따르므로 `Working`을
+  유지하고 capture turn을 다시 연다. 돌고 있는 턴의 `prompt_id`와 다른 id의
+  제출은 그 턴이 Stop 없이 끊겼다는 뜻이라 capture turn을 닫고 새로 연다.
+- **`\r`은 아무것도 세지 않는다**: 빚진 Enter는 전달만 한다. 키 경로·
+  `select_option`·send의 `\r` 어디서도 `note_cr_written`이 세거나 정산하지
+  않는다. 빚진 Enter가 걸린 paste를 모두 담은 제출이 오면 다른 키가 그것을
+  제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음).
+- 로컬 커맨드의 lifecycle close는 턴도 상태도 건드리지 않는다 — claude가 그
+  커맨드에 턴을 열지 않았다. hook-reply 배달이 이은 턴은 다음 Stop이 닫는다.
+
+**경로 선택**: 제출 신호를 본 적 없는 패널(codex, 이 hook이 없는 구버전 설치)은
+I-9의 `\r` 카운터 그대로다. env 없는 Stop(§7.8)이 hook 패널로 해석되면 그
+패널은 카운터로 돌아간다 — 그 패널의 제출 신호는 env 없이 올 수 없다(unbound
+경로는 lifecycle 신호를 싣지 않는다).
+
+**알려진 한계**
+
+- codex와 제출 hook이 없는 설치는 카운터 경로에 남는다. codex 0.175에는
+  `UserPromptSubmit`/`Stop` hook이 있지만 `codex exec`에서 `-c hooks.*`로는
+  발화하지 않아 검증하지 못했다.
+- env를 잃은 re-host 패널은 첫 unbound Stop에서 카운터로 돌아간다.
+- 손으로 친 `!cmd` 셸 줄은 제출 신호가 없어 hook 패널에서 `Working`으로 잡히지
+  않는다. caucus send의 `!` 줄은 paste가 턴을 연다.
+- 프롬프트가 신호 한 줄에 담기지 않을 만큼 길면(JSON으로 768 KiB 초과) 텍스트
+  없이 오고, 그 패널의 모든 미결 send에 묶인다.
 
 ---
 
@@ -1902,7 +1963,7 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
 - **MUST NOT (정착 트리거)**: 턴을 **연 주체만** 그 턴을 닫는다. `poll_worker_watch`는 패널이
   `Working`을 벗어난 것만 보고 정착시키므로, 자기가 열지 않은 턴을 닫는 경로는 곧 오탐 latch다.
   두 경로가 이를 위반했다.
-- **MUST (미결 프롬프트 회계)**: 턴이 이미 열려 있는 패널에 프롬프트를 보내면 agent CLI가
+- **MUST (미결 프롬프트 회계, 제출 hook이 없는 패널)**: 턴이 이미 열려 있는 패널에 프롬프트를 보내면 agent CLI가
   **큐에 넣을 뿐** 턴을 시작하지 않는다 — `begin_turn`은 no-op, `arm_worker_watch`도 이미 감시
   중이라 no-op이므로 caucus에는 그 프롬프트의 흔적이 남지 않았다. 그래서 **앞선 턴의 Stop**이
   큐에 대기 중인 프롬프트의 경계로 오인되어, 패널이 `Idle`이 되고 watch가 앞 턴 출력을 latch해
@@ -1917,18 +1978,22 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   하나이고, 유실 턴을 재조정하는 `reconcile_lost_turn`이 패널의 잔량을 통째로 비운다. 잔량이 남으면 그 경계는 턴 사이가 아니라 **큐에 대기
   중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시 다시 연다
   (열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이 사라진다).
+  제출 hook으로 옮긴 패널(§7.11)은 이 카운터를 쓰지 않는다: 잔량은 Stop이 싣는
+  `queued_prompts`, claude 자신의 큐다.
 - **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅(`close_local_command`)은
   **caucus가 분류해 턴을 열지 않은 경우**(`local_commands_without_turn` 마커) 턴도 패널 상태도
   건드리지 않는다. 그러지 않으면 compact 진행 중 도착해 CLI 큐에 대기 중인 프롬프트의 턴을
   compact 완료가 닫아버리고, watch는 그 프롬프트가 하지도 않은 작업의 **직전 턴 출력**을
   latch해 main에 배달한다(실제 발생한 오탐). 마커가 없는 패널은 사람이 직접 친 경우로,
-  분류가 불가능해 턴이 열려 있고 Stop 훅도 오지 않으므로 이 훅이 유일한 owner다.
+  분류가 불가능해 턴이 열려 있고 Stop 훅도 오지 않으므로 이 훅이 유일한 owner다. 제출 hook
+  패널(§7.11)은 직접 친 커맨드에도 턴을 열지 않으므로 close가 아무것도 건드리지 않는다.
 - **Enforcement**: `WorkerWatch.settled` / `.captured`는 private 필드이고 `poll_worker_watch`만
   쓴다. `watch_ready`는 latch(`settled`)와 정체 경보 시계(`stall`)만 읽고 `self.panels`의 상태로
   재판정하지 않는다(gone 판정 제외). `stall`은 `poll_worker_watch`(패널 grid generation이 바뀌면
   재무장), `after_handoff`(경보를 넘기면 `Alarmed`), `queue_tasks`의 `fallback_secs`(창 재설정)만
   쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. `local_commands_without_turn`은 분류 지점(`send_keys`)에서만 삽입되고
-  `close_local_command`에서만 소비된다. `outstanding_prompts`의 증가는
+  `close_local_command`에서만 소비된다. `submit_hooked` 패널의 `\r`은 `note_cr_written`
+  첫 줄에서 아무것도 세지 않는다. `outstanding_prompts`의 증가는
   `note_prompt_outstanding`(`note_cr_written`과 hook-reply 형제에서만), 감소는 `consume_outstanding_prompt` 단
   하나씩이고, 비우는 것은 `reconcile_lost_turn`(유실 턴 재조정)뿐이며, 두 맵 모두
   `detach_panel`에서 패널과 함께 사라진다.
