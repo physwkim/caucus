@@ -666,13 +666,9 @@ env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus
 
 `kind`: `stop | tool_blocked | error`.
 
-`queued_prompts`: Stop hook이 transcript에서 읽은, 턴이 멈출 때 claude가 아직
-큐에 쥐고 있던 프롬프트 수(§7.11) — 그 claude가 쓰기 시작한 offset 뒤의 기록만 센다.
-읽지 못했으면 필드가 없고, hook 패널은 그때 `Working`을 유지한다.
-`prompts_taken`: 같은 transcript에서 멈춘 턴 안에 있는 제출 프롬프트 수 — 그 턴
-자신의 프롬프트(큐나 알림이 연 턴, 곧 `promptSource`가 `queued`·`system`이면 빼고;
-출처를 적은 기록이 없으면 센다), 그리고 턴 도중 흡수한 큐 항목 각각. 그 턴의 기록을
-찾지 못했거나, 모르는 출처이거나, 턴 중에 큐를 입력창으로 되돌렸으면 필드가 없다.
+`sends_taken`: Stop hook이 transcript에서 읽은, claude가 받아 돌린 caucus send의
+id(§7.11) — 프롬프트 텍스트를 담은 `user` 기록과 턴에 흡수된 `queued_command`
+attachment의 marker 줄에서. 하나도 없거나 읽지 못했으면 필드가 없다.
 
 `transcript_path`는 hook payload의 동명 필드에서 `TurnSignal::now`가 승격한
 값 — agent의 대화 전체가 담긴 JSONL 경로다. main worker는 `list_panels`로
@@ -1177,77 +1173,59 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   흡수된다(Stop 하나). 텍스트만 출력하는 중 넣은 것은 Stop 뒤 새 `prompt_id`의
   턴으로 돈다(제출 없이). 둘을 넣으면 한 턴으로 함께 빠진다. Esc로 끊긴 턴은
   Stop이 없다.
-- transcript의 `queue-operation` 기록(`enqueue` / `remove` / `dequeue` /
-  `popAll`)에서, Stop hook 시점의 enqueue − remove − dequeue(popAll은 0으로)는
-  다음 턴이 따를 때 0보다 크다. claude는 턴 종료 후의 drain을 Stop hook이 끝난
-  뒤 쓰기 때문이다. 9/9 Stop에서 맞았다(Stop 70ms 전에 넣은 경우 포함). 단 claude는
-  기록을 만든 뒤 100–117ms 지나서야 디스크에 쓴다(실측 세 번). Stop hook 전에는 그때까지의
-  기록을 쓰는 것으로 보인다 — Stop 15–350ms 전에 큐에 들어간 26개는 모두 보였다 —
-  그러나 Stop 3ms 전에 들어간 하나는 Stop hook이 보지 못했다.
-- 큐는 claude 프로세스의 메모리에 있다. 프롬프트가 큐에 있는 채 kill된 claude의
-  enqueue는 짝 없이 transcript에 남고, `--resume`은 같은 파일에 이어 쓰면서 그 큐를
-  되살리지 않는다(실측). transcript에는 프로세스 시작을 적는 기록이 없다. 그래서
-  위치로 가른다: claude의 SessionStart hook(`startup`·`resume`·`clear`)이 그
-  순간의 transcript 길이를 `CLAUDE_PID`별로 소켓 옆 `<소켓 이름>.floors/`에 적고,
-  같은 claude의 Stop hook은 그 offset부터 읽는다(`compact`는 같은 프로세스라 그대로
-  둔다). hook은 claude가 도는 기계에서 돌므로 sub-host 패널의 transcript도 그
-  자리에서 읽는다 — main caucus는 sub-host의 transcript를 읽을 수 없고, sub-host
-  daemon은 main의 답을 기다리지 않고 hook을 놓아 준다. offset이 없거나 다른
-  transcript의 것이면 처음부터 읽는다: 남은 enqueue가 큐를 많게 셀 뿐이라 패널이
-  `Working`에 남고 lost-turn probe가 닫는다. 실측(2.1.346): 큐에 하나를 남기고 kill한
-  뒤 resume한 claude의 Stop은 `queued_prompts` 0을 보냈다(파일 전체로 세면 1). 읽지
-  못한 기록(깨진 줄, 모르는 operation)은 그 줄만 건너뛰고, 빈 큐에서 꺼내는 기록은
-  0 아래로 내리지 않는다.
-- 큐에는 제출된 프롬프트 말고도 background task 알림이 들어간다(제출 신호 없음).
-  턴에 흡수된 항목은 `queued_command` attachment로 기록되고 `commandMode`가
-  제출이면 `prompt`, 알림이면 `task-notification`이다. user 기록은 자기 턴의
-  `promptId`를 싣고, 턴의 첫 user 기록의 `promptSource`는 제출로 열린 턴이면
-  `typed`(또는 `suggestion_accepted`), 큐에서 꺼낸 턴이면 `queued`, 알림이 연 턴이면
-  `system`이다. 압축 요약·로컬 커맨드 caveat·도구 결과 같은 user 기록에는 없다 —
-  그래서 출처는 턴의 기록 중 그것을 적은 첫 기록에서 읽는다. 흡수는 그 뒤 API 호출 한 번 이상 앞서므로 Stop 때는 이미 디스크에
-  있다.
+- caucus가 send 끝에 단 marker 줄 `[caucus send <ULID>]`은 제출 신호의 `prompt`에
+  그대로 실린다: Enter를 늦춘 paste, 한 Enter로 함께 제출된 paste들(id가 모두 한
+  제출에), `<pasted_content>`로 감싼 긴 paste, paste 뒤에 사용자가 친 글, 입력창에
+  남아 있던 글 뒤의 paste. 텍스트와 `\r`을 bracketed paste 없이 한 번에 쓰면
+  claude는 그 묶음을 paste로 받아 `\r`이 제출하지 않았고, marker는 다음 Enter에
+  실려 갔다.
+- 턴 도중 흡수된 프롬프트에는 `user` 기록이 없다: 텍스트는 `queued_command`
+  attachment(`commandMode` `prompt`)에만 있다(그 밖에는 queue-operation의
+  `enqueue`·`remove`와 API 요청 기록). 흡수는 그 뒤 API 호출 한 번 이상 앞서므로
+  Stop 때는 이미 디스크에 있다. Stop 뒤 큐에서 꺼낸 프롬프트는 제출 신호 없이 턴을
+  열고, 그 `user` 기록(`promptSource` `queued`, 새 `promptId`)은 Stop hook 뒤에
+  쓰인다 — 그 턴의 Stop이 그것을 본다.
+- background task 알림도 큐에 들어가고, claude가 그것을 돌릴 때 marker 없는 제출
+  신호가 온다.
 
 **규칙**: 패널 자신의 claude로 증명된(§7.10의 `Panel`) 제출 신호가 처음 오면 그
 패널은 hook으로 옮긴다(`submit_hooked`). `Unproven`·`Nested`의 제출은 버린다 —
 codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
 
+- **send는 스스로를 밝힌다**: caucus가 claude 패널(manifest의 `agent_cli`가
+  claude)에 Enter로 제출하는 텍스트는, 슬래시 커맨드와 `!` 셸 줄이 아니면 끝에
+  marker 줄 `[caucus send <id>]`을 단다. claude 패널에는 텍스트와 `\r`을 한 번에
+  쓰지 않는다: 텍스트는 언제나 bracketed paste로, Enter는 따로, 빚진 Enter와 같은
+  경로로 쓴다. bracketed paste가 아직 꺼져 있으면(부팅 중) 켜질 때까지 쓰지 않고
+  들고 있다가, `PASTE_MODE_TIMEOUT`(120초)이 지나면 아무것도 쓰지 않았다고 에러로
+  답한다. codex와 manifest 없는 패널에는 marker도 send 기록도 없다.
+- **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
+  id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 다른 키가 그것을
+  제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음) — 패널을 hook에 올리는
+  첫 제출도 같다. 없으면 Enter는 빚진 채 남는다: 그 paste는 아직 입력창에 있다.
+  그리고 제출이 여는 턴의 종류를 정한다: caucus가 아는 send의 종류(작업 프롬프트가
+  task envelope을 이긴다), 아는 것이 없으면 사용자의 턴이다. 제출은 send를 소비하지
+  않는다 — claude는 큐에 넣는 프롬프트도 넣는 순간 제출하므로, 받아 돌렸다는 것은
+  Stop의 transcript만 말한다.
+- **send 기록**: hook에 오른 패널만 `submitted_sends`에 send를 둔다. 넣는 곳은
+  `record_submitted` 하나다 — Enter를 쓴 때, 또는 제출이 빚진 Enter를 정산한 때.
+  포기하거나(`HELD_ENTER_TIMEOUT`) 부팅으로 버린 Enter의 send는 기록되지 않는다.
+  빼는 곳은 Stop의 보고, lost-turn reconcile(남은 것을 모두), 패널 제거다.
 - **턴을 여는 것**: caucus send의 paste(지금처럼 — watch와 조건부 send가 "send가
-  곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. caucus가
-  쓴 send(한 Enter가 제출하는 paste들)는 쓴 순서로 `written_sends`에 남고, 제출은 그
-  중 아직 묶이지 않은, 제출이 담고 있는 가장 오래된 send 하나에 묶인다(`bind_submit`)
-  — 한 제출에 send 하나, 한 send에 제출 하나. 담음은 claude가 고쳐 쓴 꼴에서 본다:
-  claude는 탭을 공백 넷으로, CRLF를 LF로 바꾸고, 끝을 trim하고, 긴 paste를 위치에
-  따라 줄바꿈이 다른 `<pasted_content>` 태그로 감싸고, 한 Enter로 제출된 paste들을
-  구분자 없이 잇는다(2.1.346 실측). 그래서 양쪽에서 그 태그와 공백을 모두 지운 꼴로
-  비교한다. 입력창에 남은 글 뒤의 paste, 사용자가 paste 뒤에 친 글도 그 send의
-  제출이다. 묶인 send의 Enter가 아직 빚진 것이면 다른 키가 제출한 것이라 그 Enter를
-  정산한다(send에 `ok`, 쓰지 않음). 텍스트 없는 제출은 Enter가 쓰인 send 중 가장
-  오래된 것에 묶인다. send의 턴이 Enter 전에 Stop으로 닫혔으면 제출이 같은 종류로
-  다시 연다. 묶이지 않은 send를 버리는 것은 lost-turn reconcile뿐이고, 잃은 턴이
-  열리기 전에 쓴 send만 버린다: send마다 쓸 때의 패널 턴 번호(턴이 열릴 때마다 하나씩
-  는다)를 적어 두고, reconcile은 지금 턴보다 앞선 번호의 send를 버린다. 잃은 턴이
-  도는 중에 쓴 send는 남아 제 제출을 기다린다. Enter를 포기하거나
-  (`HELD_ENTER_TIMEOUT`) 부팅으로 버려도 paste는 입력창에 남으므로 send는 남는다.
-  아직 hook에 오르지 않은 패널은 Enter를 빚진 send만 둔다 — 패널을 hook에 올릴
-  제출이 그것일 수 있다. Enter를 쓰면 그 `\r`은 패널의 카운터가 세므로 버린다.
-- **턴을 닫는 것**: Stop. 다음 턴이 따르면 `Working`을 유지하고 capture turn을
-  다시 연다. 따르는 조건은 둘 중 하나다: transcript가 큐에 남은 항목을 보이거나
-  (`queued_prompts > 0`), 멈춘 턴의 id를 실은 제출이 transcript가 그 턴 안에 보인
-  제출(`prompts_taken`)보다 많다. 제출 신호는 claude가 큐에 넣기 전에 오므로,
-  기록이 아직 디스크에 없는 Stop 직전의 제출도 센다. caucus는 패널마다 마지막
-  제출의 id와 그 id를 실은 제출 수만 둔다(`HookedTurn`) — 턴을 연 제출도, 큐에
-  들어간 제출도 같은 하나로 센다. 어느 것이 턴을 열었는지는 Stop hook이
-  `promptSource`로 가른다. 그래서 큐에서 꺼낸 턴(제출 없이 열려 id를 모르는 턴) 동안의
-  제출도 그 턴의 Stop에서 맞게 세고, 틀린 예측이 다음 턴으로 넘어가지 않는다. 다른
-  id의 제출은 그 턴이 Stop 없이 끊겼다는 뜻이라 capture turn을 닫고 새로 연다. 제출
-  수는 같은 id의 Stop에만 쓰인다. transcript가 말하지 못한 것은 `Working`을 유지한다:
-  `queued_prompts`가 없거나, 그 턴에 제출이 있는데 `prompts_taken`이 없으면 다음 턴이
-  따르는 것으로 본다. 따르지 않는 턴은 lost-turn probe가 닫지만, 끝났다고 본 턴이
-  실제로 돌면 아무도 보지 못한다.
+  곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. send의
+  턴이 Enter 전에 Stop으로 닫혔으면 그 제출이 같은 종류로 다시 연다.
+- **턴을 닫는 것**: Stop. Stop hook은 transcript 전체에서 claude가 받은 send의 id를
+  읽어(`sends_taken`) 싣고 — 프롬프트 텍스트를 담은 `user` 기록(도구 결과는 빼고)과
+  `queued_command` attachment에서만, 큐에 들어가 있을 뿐인 `enqueue`는 빼고 —
+  caucus는 그 send를 기록에서 지운다. 보고되지 않은 send가 남았으면 claude가 아직
+  돌리지 않은 것이라 `Working`을 유지하고 capture turn을 다시 연다. 돌지 않을
+  send는 lost-turn probe가 패널을 닫으며 모두 버린다. 사용자가 턴 뒤에 큐에 넣은
+  프롬프트는 추적하지 않는다: 그 패널은 Stop에서 `Idle`이 되고, 큐에서 꺼낸 턴은
+  보이지 않는다. 다른 id의 제출은 그 턴이 Stop 없이 끊겼다는 뜻이라 capture turn을
+  닫고 새로 연다 — caucus는 패널마다 마지막 `prompt_id`만 둔다.
 - **`\r`은 아무것도 세지 않는다**: 빚진 Enter는 전달만 한다. 키 경로·
   `select_option`·send의 `\r` 어디서도 `note_cr_written`이 세거나 정산하지
-  않는다. 빚진 Enter의 send에 묶인 제출이 오면 다른 키가 그것을 제출한 것이라
-  그 Enter를 정산한다(send에 `ok`, 쓰지 않음).
+  않는다. 빚진 Enter는 그 paste의 marker를 실은 제출이 정산한다.
 - 로컬 커맨드의 lifecycle close는 턴도 상태도 건드리지 않는다 — claude가 그
   커맨드에 턴을 열지 않았다. hook-reply 배달이 이은 턴은 다음 Stop이 닫는다.
 
@@ -1264,16 +1242,17 @@ I-9의 `\r` 카운터 그대로다. env 없는 Stop(§7.8)이 hook 패널로 해
 - env를 잃은 re-host 패널은 첫 unbound Stop에서 카운터로 돌아간다.
 - 손으로 친 `!cmd` 셸 줄은 제출 신호가 없어 hook 패널에서 `Working`으로 잡히지
   않는다. caucus send의 `!` 줄은 paste가 턴을 연다.
-- 프롬프트가 신호 한 줄에 담기지 않을 만큼 길면(JSON으로 768 KiB 초과) 텍스트
-  없이 오고, 그 패널의 모든 미결 send에 묶인다.
-- Stop 직전에 큐에 들어간 background task 알림은 제출 신호가 없어 보이지 않을 수
-  있다 — 그러면 패널은 `Idle`이 되고 그 알림의 턴은 잡히지 않는다.
-- 턴 중에 큐를 입력창으로 되돌리면(`popAll`) 그 턴의 제출 수를 쓰지 않고
-  transcript만 본다 — 되돌린 뒤 Stop 직전에 다시 낸 프롬프트는 위 알림처럼
-  놓친다.
-- caucus가 센 제출이 큐에 들어가지 않으면(사용자의 다른 `UserPromptSubmit` hook이
-  막은 경우) 그 턴의 Stop은 다음 턴이 따른다고 읽어 패널이 `Working`에 남는다.
-  다음 턴의 Stop이나 lost-turn reconcile이 닫는다.
+- background task 알림이 연 턴은 marker가 없어 사용자의 턴으로 열린다.
+- caucus send를 큐에서 입력창으로 되돌리면(`popAll`) 그 send는 보고되지 않아
+  패널이 `Working`에 남는다. 다시 제출되어 돈 턴의 Stop이나 lost-turn reconcile이
+  닫는다. caucus send의 제출을 사용자의 다른 `UserPromptSubmit` hook이 막은 때도
+  같다.
+- Enter 없이 쓴 텍스트에는 marker가 없다. 뒤에 따로 쓴 Enter가 그것을 제출하면
+  사용자의 턴으로 열린다.
+- marker 줄은 패널 화면과 transcript에 그대로 보인다.
+- Stop hook은 Stop마다 transcript 전체를 읽는다.
+- marker id를 싣지 않는 구버전 hook 바이너리(sub-host의 사본 등)와 짝지어지면
+  send가 보고되지 않아 매 턴을 lost-turn reconcile이 닫는다.
 - `list_panels`의 상태는 manifest의 lane event에서 나오고 Stop마다
   `TurnCompleted`가 기록되므로, 큐에 있던 프롬프트의 턴 동안에도 `idle`로 보인다.
   watch가 보는 패널 상태는 `Working`이다. 카운터 경로도 같다.
@@ -2047,8 +2026,8 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   하나이고, 유실 턴을 재조정하는 `reconcile_lost_turn`이 패널의 잔량을 통째로 비운다. 잔량이 남으면 그 경계는 턴 사이가 아니라 **큐에 대기
   중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시 다시 연다
   (열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이 사라진다).
-  제출 hook으로 옮긴 패널(§7.11)은 이 카운터를 쓰지 않는다: 잔량은 Stop이 싣는
-  `queued_prompts`, claude 자신의 큐다.
+  제출 hook으로 옮긴 패널(§7.11)은 이 카운터를 쓰지 않는다: 잔량은 Stop이 아직
+  보고하지 않은 caucus send다(`submitted_sends`).
 - **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅(`close_local_command`)은
   **caucus가 분류해 턴을 열지 않은 경우**(`local_commands_without_turn` 마커) 턴도 패널 상태도
   건드리지 않는다. 그러지 않으면 compact 진행 중 도착해 CLI 큐에 대기 중인 프롬프트의 턴을

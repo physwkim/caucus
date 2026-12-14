@@ -4,6 +4,7 @@ use crate::agent::manifest;
 use crate::agent::provenance::{self, LaneCommitProvenance};
 use crate::input::CaucusCommand;
 use crate::panel::lifecycle::{self, PanelState};
+use crate::session::id::SendId;
 use crate::signal::{
     AgentNote, CompactTrigger, LifecycleKind, LifecycleSignal, NoteKind, TurnSignal,
 };
@@ -151,112 +152,14 @@ impl LostTurnProbe {
     }
 }
 
-/// The sends caucus wrote to a panel that no submit has bound yet, oldest
-/// first ([`Multiplexer::bind_submit`]). A send is the pastes one Enter
-/// submits. A panel not on its submit hooks keeps one only while its Enter
-/// is owed, for the submit that may put it on them: once written, its `\r`
-/// is the panel's count.
-#[derive(Default)]
-pub(super) struct WrittenSends {
-    /// The panel's turn: one more each time one opens on it.
-    turn: u64,
-    next_id: u64,
-    sends: Vec<WrittenSend>,
-}
-
-pub(super) struct WrittenSend {
-    pub(super) id: u64,
-    /// The pastes, in [`submitted_form`].
-    form: String,
-    /// What their turn was opened as.
+/// A send caucus submits to a claude panel, known by the marker line its
+/// text ends with ([`crate::signal::marked`]): claude's submit and its
+/// transcript carry the id, so nothing about the send is inferred from text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MarkedSend {
+    pub(super) id: SendId,
+    /// What its turn is opened as.
     pub(super) kind: Submission,
-    /// The panel's turn when the first of them was written.
-    turn: u64,
-}
-
-impl WrittenSends {
-    pub(super) fn opened_turn(&mut self) {
-        self.turn += 1;
-    }
-
-    /// Write `form`, opening its turn as `kind`, into the send whose Enter
-    /// is `owed`, or as a new send. Returns the send's id.
-    pub(super) fn write(&mut self, owed: Option<u64>, form: &str, kind: Submission) -> u64 {
-        if let Some(send) = owed.and_then(|id| self.sends.iter_mut().find(|s| s.id == id)) {
-            send.form.push_str(form);
-            if kind == Submission::Work {
-                send.kind = Submission::Work;
-            }
-            return send.id;
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        self.sends.push(WrittenSend {
-            id,
-            form: form.to_string(),
-            kind,
-            turn: self.turn,
-        });
-        id
-    }
-
-    /// Take the oldest send a submitted `prompt`, in [`submitted_form`],
-    /// contains: one send to a submit. A prompt that came without its text
-    /// takes the oldest whose Enter is written, not the one `owed`.
-    pub(super) fn bind(&mut self, prompt: Option<&str>, owed: Option<u64>) -> Option<WrittenSend> {
-        let at = self.sends.iter().position(|s| match prompt {
-            Some(prompt) => prompt.contains(s.form.as_str()),
-            None => Some(s.id) != owed,
-        })?;
-        Some(self.sends.remove(at))
-    }
-
-    pub(super) fn forget(&mut self, id: u64) {
-        self.sends.retain(|s| s.id != id);
-    }
-
-    /// The turn open now was lost: the sends written before it opened
-    /// belong to it or to earlier turns, and no submit will bind them.
-    pub(super) fn lost_turn(&mut self) {
-        let turn = self.turn;
-        self.sends.retain(|s| s.turn >= turn);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HookedTurn {
-    prompt_id: String,
-    submits: u32,
-}
-
-/// `text` reduced to what survives claude's rewriting of a submitted
-/// prompt, so a paste and the submit that carries it compare equal. Claude
-/// turns a tab into four spaces and CRLF into LF, trims the end, and wraps a
-/// long paste in `<pasted_content>` tags with newlines that vary with its
-/// place: whitespace and those tags go. An ESC reads as the paste writes it.
-pub(super) fn submitted_form(text: &str) -> String {
-    let mut form = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let tag = ["<pasted_content", "</pasted_content"]
-            .iter()
-            .filter_map(|tag| rest.find(tag))
-            .min();
-        let (kept, tail) = rest.split_at(tag.unwrap_or(rest.len()));
-        for c in kept.chars().filter(|c| !c.is_whitespace()) {
-            match c {
-                '\x1b' => form.push_str(super::mcp::PASTE_ESC),
-                c => form.push(c),
-            }
-        }
-        match tail.find('>') {
-            Some(end) => rest = &tail[end + 1..],
-            None => {
-                form.extend(tail.chars().filter(|c| !c.is_whitespace()));
-                return form;
-            }
-        }
-    }
 }
 
 /// What a submitted line is, for [`Multiplexer::open_turn`].
@@ -560,7 +463,7 @@ impl Multiplexer {
         // the prompt it ends and reads what caucus delivered while it ran.
         let hooked = self.submit_hooked.contains(&signal.panel_id);
         let queued_prompt_pending = if hooked {
-            self.hooked_turn_continues(&signal)
+            self.take_reported_sends(&signal)
         } else {
             self.consume_outstanding_prompt(signal.panel_id)
         };
@@ -758,19 +661,23 @@ impl Multiplexer {
         }
     }
 
-    /// Claude took a prompt on `panel_id` (`UserPromptSubmit`) into the turn
-    /// `prompt_id` names. The first puts the panel on its hooks: from then on
-    /// its `\r`s count nothing, and what they counted is dropped. A prompt
-    /// holding a send's text is that send's ([`Multiplexer::bind_submit`]),
-    /// whose paste opened its turn (again, if a Stop closed it before the
-    /// send's `\r`); any other is one caucus has not seen, which opens one. Under a `prompt_id` new to a
-    /// running turn, that turn ended without a Stop, interrupted, so its
-    /// capture closes.
+    /// A prompt was submitted on `panel_id` (`UserPromptSubmit`) into the
+    /// turn `prompt_id` names, holding the caucus `sends` its markers name.
+    /// The first puts the panel on its hooks: from then on its `\r`s count
+    /// nothing, and what they counted is dropped. A submit holding a paste
+    /// whose Enter is owed means another key submitted it, so that Enter is
+    /// settled ([`Multiplexer::settle_enter_submitted`]). The turn opens as
+    /// its sends' (again, if a Stop closed it before their `\r`); a submit
+    /// with none caucus knows is someone else's prompt. Under a `prompt_id`
+    /// new to a running turn, that turn ended without a Stop, interrupted, so
+    /// its capture closes. A submit consumes no send: claude submits a prompt
+    /// it queues at once, before it runs it, so only its Stop's transcript
+    /// says a send was taken ([`Multiplexer::take_reported_sends`]).
     pub(super) fn handle_prompt_submit(
         &mut self,
         panel_id: PanelId,
         prompt_id: Option<String>,
-        prompt: Option<&str>,
+        sends: &[SendId],
     ) {
         let Some(working) = self
             .panels
@@ -784,20 +691,16 @@ impl Multiplexer {
         if first {
             self.outstanding_prompts.remove(&panel_id);
         }
-        let sent = self.bind_submit(panel_id, prompt);
+        self.settle_enter_submitted(panel_id, sends);
+        let sent = self.kind_of_sends(panel_id, sends);
         let prior = self.hooked_turns.remove(&panel_id);
-        let mut interrupted = false;
+        let interrupted = working
+            && prompt_id
+                .as_ref()
+                .zip(prior)
+                .is_some_and(|(id, prior)| *id != prior);
         if let Some(prompt_id) = prompt_id {
-            let submits = match prior {
-                Some(prior) if prior.prompt_id == prompt_id => prior.submits + 1,
-                Some(_) => {
-                    interrupted = working;
-                    1
-                }
-                None => 1,
-            };
-            self.hooked_turns
-                .insert(panel_id, HookedTurn { prompt_id, submits });
+            self.hooked_turns.insert(panel_id, prompt_id);
         }
         if interrupted && let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) {
             panel.end_turn();
@@ -811,26 +714,37 @@ impl Multiplexer {
         }
     }
 
-    /// Whether another turn may follow the submit-hooked panel's Stop
-    /// `signal`: claude still holds a queued prompt, or more submits carried
-    /// the stopping turn's id than its transcript shows in that turn. A
-    /// submit reaches caucus before claude writes it down as queued, so this
-    /// sees one queued just before the Stop. What the transcript could not
-    /// tell keeps the panel working: the lost-turn probe ends a turn that
-    /// does not follow, while one taken as ended would run unseen.
-    fn hooked_turn_continues(&self, signal: &TurnSignal) -> bool {
-        let Some(queued) = signal.queued_prompts else {
-            return true;
+    /// What the turn of a submit holding `sends` opens as: the kind of the
+    /// sends caucus knows among them, a prompt's dominating a task
+    /// envelope's; `None` when it knows none.
+    fn kind_of_sends(&self, panel_id: PanelId, sends: &[SendId]) -> Option<Submission> {
+        let kinds: Vec<Submission> = self
+            .submitted_sends
+            .get(&panel_id)?
+            .iter()
+            .filter(|send| sends.contains(&send.id))
+            .map(|send| send.kind)
+            .collect();
+        match kinds.first()? {
+            _ if kinds.contains(&Submission::Work) => Some(Submission::Work),
+            kind => Some(*kind),
+        }
+    }
+
+    /// Drop the sends of the submit-hooked panel that its Stop `signal`
+    /// reports claude took, and say whether any is left: submitted, not yet
+    /// taken, so claude runs it as a turn to come and the panel keeps
+    /// working. The lost-turn probe drops a send that never runs.
+    fn take_reported_sends(&mut self, signal: &TurnSignal) -> bool {
+        let Some(sends) = self.submitted_sends.get_mut(&signal.panel_id) else {
+            return false;
         };
-        let submitted = self
-            .hooked_turns
-            .get(&signal.panel_id)
-            .filter(|turn| Some(turn.prompt_id.as_str()) == signal.prompt_id())
-            .map_or(0, |turn| turn.submits);
-        queued > 0
-            || signal
-                .prompts_taken
-                .map_or(submitted > 0, |taken| submitted > taken)
+        sends.retain(|send| !signal.sends_taken.contains(&send.id));
+        if sends.is_empty() {
+            self.submitted_sends.remove(&signal.panel_id);
+            return false;
+        }
+        true
     }
 
     /// Move the panel to the conversation its own `SessionStart` from
@@ -1000,9 +914,7 @@ impl Multiplexer {
         self.lost_turn_probe.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);
-        if let Some(sends) = self.written_sends.get_mut(&panel_id) {
-            sends.lost_turn();
-        }
+        self.submitted_sends.remove(&panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
@@ -1215,7 +1127,9 @@ impl Multiplexer {
         if answers_blocked_prompt {
             return;
         }
-        let owed_prompt = self.settle_owed_enter(panel_id);
+        let owed_prompt = self
+            .settle_owed_enter(panel_id)
+            .is_some_and(|settled| settled.prompt);
         if own_prompt || owed_prompt {
             self.note_prompt_outstanding(panel_id);
         }
@@ -1238,9 +1152,6 @@ impl Multiplexer {
         let opened = matches!(panel.state(), PanelState::Spawning | PanelState::Idle);
         if opened {
             let _ = lifecycle::transition(panel, PanelState::Working);
-            if let Some(sends) = self.written_sends.get_mut(&panel_id) {
-                sends.opened_turn();
-            }
             // The phase starts here, so its effect is timed: from now when the
             // `\r` went inline, from once no Enter is owed otherwise.
             let generation = panel.grid().generation();
@@ -1592,6 +1503,7 @@ mod tests {
         );
         let agent_id = mf.agent_id;
         mux.manifests.insert(id, mf);
+        input_up(mux, id);
         mux.note_prompt_delivered(id);
         (id, agent_id)
     }

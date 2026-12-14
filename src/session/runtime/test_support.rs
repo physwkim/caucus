@@ -21,6 +21,13 @@ pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
     mux
 }
 
+/// `panel`'s agent turned bracketed paste on, as a claude does once its
+/// input is up: caucus writes it no text before.
+pub(crate) fn input_up(mux: &mut Multiplexer, panel: PanelId) {
+    let p = mux.panels.iter_mut().find(|p| p.id == panel).unwrap();
+    p.grid.advance(b"\x1b[?2004h");
+}
+
 /// Put `panel` on a sub-host link that never comes up, so none of its output
 /// can reach main.
 pub(crate) fn cut_feed(mux: &mut Multiplexer, panel: PanelId, tmp: &TempDir) {

@@ -13,7 +13,26 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::session::id::{PanelId, SessionId};
+use crate::session::id::{PanelId, SendId, SessionId};
+
+/// What starts the line that ends a text caucus submits to a claude panel:
+/// `[caucus send <id>]`. Claude keeps the line in the submit its hook sees
+/// and in the transcript records of the prompt, so the send is known there
+/// by its id alone.
+const SEND_MARKER: &str = "[caucus send ";
+
+/// `text` ending with the marker line of the send `id`.
+pub(crate) fn marked(text: &str, id: SendId) -> String {
+    format!("{text}\n{SEND_MARKER}{id}]")
+}
+
+/// The ids of the send markers in `text`, in order.
+pub(crate) fn send_ids(text: &str) -> Vec<SendId> {
+    text.split(SEND_MARKER)
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']')?.0.parse().ok())
+        .collect()
+}
 
 /// What kind of turn-completion event the signal carries (`docs/design.md`
 /// §7.4). Serialised lowercase: `stop | tool_blocked | error`.
@@ -61,21 +80,12 @@ pub struct TurnSignal {
     /// say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<HookClaude>,
-    /// Prompts claude still held queued when the turn stopped, read by the
-    /// hook from the transcript records its claude wrote since it started:
-    /// one or more runs as the next turn. `None` when the transcript could
-    /// not be read, which keeps a submit-hooked panel working. A prompt
-    /// queued just before the Stop can be missing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued_prompts: Option<u32>,
-    /// Submitted prompts the transcript shows in the stopping turn: its own
-    /// unless claude ran it from its queue or a notification did, and each
-    /// queued one claude took in mid-turn. A submit carrying the turn's id
-    /// that is not among them is still queued. `None` when unread, when the
-    /// turn's source is one this does not know, or when claude pulled its
-    /// queue back into the input during the turn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompts_taken: Option<u32>,
+    /// The caucus sends the transcript shows claude took into a turn, read
+    /// by the hook: the `[caucus send <id>]` markers in its prompts and in the
+    /// queued prompts it took in mid-turn. Empty when the transcript could
+    /// not be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends_taken: Vec<SendId>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -101,8 +111,7 @@ impl TurnSignal {
             transcript_path,
             wants_reply: false,
             claude: None,
-            queued_prompts: None,
-            prompts_taken: None,
+            sends_taken: Vec::new(),
             raw_hook_payload,
         }
     }
@@ -243,12 +252,14 @@ pub enum LifecycleKind {
     /// string so a source this binary does not know is ignored, not a parse
     /// failure that drops the line.
     SessionStart { source: String },
-    /// Claude took a submitted prompt (`UserPromptSubmit` hook). `prompt_id`
-    /// names the turn it runs in: a new one, or the running turn's when
-    /// claude queued it. `prompt` is `None` when too long to post.
+    /// A prompt was submitted (`UserPromptSubmit` hook). `prompt_id` names
+    /// the turn it runs in: a new one, or the running turn's when claude
+    /// queued it. `sends`: the caucus sends it holds, by their markers; none
+    /// for a prompt someone typed.
     PromptSubmit {
         prompt_id: Option<String>,
-        prompt: Option<String>,
+        #[serde(default)]
+        sends: Vec<SendId>,
     },
 }
 

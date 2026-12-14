@@ -15,12 +15,12 @@
 
 use std::io::Read;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::session::id::{PanelId, SessionId};
+use crate::session::id::{PanelId, SendId, SessionId};
 
 use super::MAX_REPLY_LINE_BYTES;
 use super::{
@@ -76,13 +76,7 @@ pub(crate) fn run(
     signal.wants_reply = wants_reply;
     signal.claude = hook_claude();
     if let Some(path) = signal.transcript_path.as_deref() {
-        let from = signal
-            .claude
-            .map_or(0, |claude| floor(&floors(sock_path), claude.pid, path));
-        if let Some(view) = read_queue(path, from, signal.prompt_id()) {
-            signal.queued_prompts = Some(view.queued);
-            signal.prompts_taken = view.taken;
-        }
+        signal.sends_taken = sends_taken(path);
     }
     if !wants_reply {
         return send_line(sock_path, &signal);
@@ -196,10 +190,6 @@ pub(crate) enum LifecycleHook {
     PromptSubmit,
 }
 
-/// Longest prompt, JSON-escaped, a prompt-submit signal carries; a longer one
-/// is posted without its text, as the line would pass the socket's cap.
-const MAX_POSTED_PROMPT_BYTES: usize = 768 * 1024;
-
 /// Run `caucus signal post --kind post-compact|session-start|prompt-submit` —
 /// post one [`LifecycleSignal`] from a Claude Code `PostCompact` /
 /// `SessionStart` / `UserPromptSubmit` hook.
@@ -231,91 +221,12 @@ pub(crate) fn run_lifecycle(
     };
     let mut signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
     signal.claude = hook_claude();
-    note_start(&floors(sock_path), &signal);
     send_line(sock_path, &signal)
 }
 
-/// Where the hooks posting to `sock_path` keep, for each claude by its pid,
-/// the transcript offset it started writing at: beside the socket, named
-/// after it, on the machine the claude runs on.
-fn floors(sock_path: &Path) -> PathBuf {
-    sock_path.with_extension("floors")
-}
-
-/// A claude starting a process (`startup`, `resume`) or a conversation
-/// (`clear`) writes its transcript from its current end on: keep that
-/// offset in `floors` for its Stop hooks ([`floor`]). A compaction goes on
-/// in the same process. Files of claudes no longer running go.
-fn note_start(floors: &Path, signal: &LifecycleSignal) {
-    let LifecycleKind::SessionStart { source } = &signal.kind else {
-        return;
-    };
-    let (Some(claude), Some(transcript)) = (
-        signal.claude,
-        super::extract_transcript_path(&signal.raw_hook_payload),
-    ) else {
-        return;
-    };
-    if !matches!(source.as_str(), "startup" | "resume" | "clear")
-        || std::fs::create_dir_all(floors).is_err()
-    {
-        return;
-    }
-    if let Ok(entries) = std::fs::read_dir(floors) {
-        for entry in entries.flatten() {
-            let gone = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.split('.').next()?.parse().ok())
-                .is_some_and(|pid| !running(pid));
-            if gone {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-    let floor = TranscriptFloor {
-        offset: std::fs::metadata(&transcript).map_or(0, |meta| meta.len()),
-        transcript,
-    };
-    let path = floors.join(claude.pid.to_string());
-    let staged = path.with_extension("new");
-    let written = serde_json::to_vec(&floor)
-        .ok()
-        .is_some_and(|bytes| std::fs::write(&staged, bytes).is_ok());
-    if written {
-        let _ = std::fs::rename(&staged, &path);
-    }
-}
-
-/// The offset in `transcript` the claude `pid` started writing at, as its
-/// SessionStart hook kept it in `floors`; 0, the whole transcript, when it
-/// kept none for that transcript.
-fn floor(floors: &Path, pid: u32, transcript: &Path) -> u64 {
-    std::fs::read(floors.join(pid.to_string()))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<TranscriptFloor>(&bytes).ok())
-        .filter(|floor| floor.transcript == transcript)
-        .map_or(0, |floor| floor.offset)
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct TranscriptFloor {
-    transcript: PathBuf,
-    offset: u64,
-}
-
-fn running(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: signal 0 sends nothing; it only checks the process exists.
-    let sent = unsafe { libc::kill(pid, 0) };
-    sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
 /// The lifecycle event `hook` reports in its payload `raw`, or `None` when
-/// the payload names none. A submitted prompt moves out of `raw` into the
-/// kind, so the line carries it once.
+/// the payload names none. A submitted prompt leaves `raw` for the ids of
+/// the sends it holds: the line carries no prompt text.
 fn lifecycle_kind(hook: LifecycleHook, raw: &mut serde_json::Value) -> Option<LifecycleKind> {
     let field = |key: &str| {
         raw.get(key)
@@ -341,118 +252,72 @@ fn lifecycle_kind(hook: LifecycleHook, raw: &mut serde_json::Value) -> Option<Li
             let prompt = raw
                 .as_object_mut()
                 .and_then(|payload| payload.remove("prompt"))?;
-            let prompt = serde_json::to_string(&prompt)
-                .is_ok_and(|json| json.len() <= MAX_POSTED_PROMPT_BYTES)
-                .then(|| prompt.as_str().map(str::to_string))
-                .flatten();
-            LifecycleKind::PromptSubmit { prompt_id, prompt }
+            let sends = prompt.as_str().map_or_else(Vec::new, super::send_ids);
+            LifecycleKind::PromptSubmit { prompt_id, sends }
         }
     };
     Some(kind)
 }
 
-/// What claude's transcript at `path` shows of its queue as the turn
-/// `prompt_id` stops: how many prompts it holds queued, and how many
-/// submitted prompts are in that turn. Claude writes a turn's queue
-/// drain only after its Stop hooks run, so read from a Stop hook the queued
-/// ones run as the next turn. The queue lives in the claude process, so it
-/// is read from the offset `from` that process started writing at: one
-/// killed with a prompt queued leaves its enqueue in a transcript a resume
-/// goes on writing. A record this cannot read counts for nothing, and a
-/// queue it cannot follow counts no lower than empty. `None` when the
-/// transcript cannot be read.
-pub(crate) fn read_queue(path: &Path, from: u64, prompt_id: Option<&str>) -> Option<QueueView> {
-    use std::io::{BufRead, Seek};
-    let mut file = std::fs::File::open(path).ok()?;
-    let from = if file.metadata().ok()?.len() < from {
-        0
-    } else {
-        from
+/// The caucus sends claude took into a turn of the conversation whose
+/// transcript is at `path`: the markers in its prompts — the text of a
+/// `user` record, not a tool's result — and in the queued prompts it took in
+/// mid-turn, which it records as `queued_command` attachments and in no
+/// `user` record. A queued prompt is in neither until claude takes it.
+/// Every id seen is a send taken, however old, so the whole transcript is
+/// read; a line this cannot read is skipped. Empty when the transcript
+/// cannot be read.
+pub(crate) fn sends_taken(path: &Path) -> Vec<SendId> {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
     };
-    file.seek(std::io::SeekFrom::Start(from)).ok()?;
     let mut transcript = std::io::BufReader::new(file);
     let mut line = Vec::new();
-    let mut queued: u32 = 0;
-    let mut turn_seen = false;
-    let mut popped = false;
-    // The turn's own prompt, once a record of the turn names its source:
-    // `Some(None)` for a source this does not know.
-    let mut opener: Option<Option<u32>> = None;
-    let mut absorbed: u32 = 0;
+    let mut taken = std::collections::BTreeSet::new();
     loop {
         line.clear();
-        if transcript.read_until(b'\n', &mut line).ok()? == 0 || line.last() != Some(&b'\n') {
-            // A turn no record of which names its source counts its own.
-            let own = opener.unwrap_or(Some(1));
-            return Some(QueueView {
-                queued,
-                taken: own
-                    .filter(|_| turn_seen && !popped)
-                    .map(|own| own + absorbed),
-            });
+        if !matches!(transcript.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            return taken.into_iter().collect();
         }
-        let names_turn = opener.is_none()
-            && prompt_id.is_some_and(|id| !id.is_empty() && contains(&line, id.as_bytes()));
-        let absorbs = turn_seen && contains(&line, QUEUED_COMMAND);
-        if !names_turn && !absorbs && !contains(&line, QUEUE_RECORD) {
-            continue;
-        }
-        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
+        let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        let field = |key: &str| record.get(key).and_then(serde_json::Value::as_str);
-        match field("type") {
-            Some("queue-operation") => match field("operation") {
-                Some("enqueue") => queued = queued.saturating_add(1),
-                Some("remove" | "dequeue") => queued = queued.saturating_sub(1),
-                Some("popAll") => {
-                    popped |= turn_seen;
-                    queued = 0;
-                }
-                _ => {}
-            },
-            Some("user") if names_turn && field("promptId") == prompt_id => {
-                turn_seen = true;
-                opener = match field("promptSource") {
-                    Some("typed" | "suggestion_accepted") => Some(Some(1)),
-                    Some("queued" | "system") => Some(Some(0)),
-                    Some(_) => Some(None),
-                    None => None,
-                };
-            }
-            Some("attachment") if absorbs => {
-                let command = record.get("attachment");
-                let mode = |key| command?.get(key)?.as_str();
-                if mode("type") == Some("queued_command")
-                    && mode("commandMode") != Some("task-notification")
-                {
-                    absorbed += 1;
-                }
-            }
-            _ => {}
+        if super::send_ids(text).is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(text) else {
+            continue;
+        };
+        let prompt = match record.get("type").and_then(serde_json::Value::as_str) {
+            Some("user") => record.get("message").and_then(|m| m.get("content")),
+            Some("attachment") => record
+                .get("attachment")
+                .filter(|a| {
+                    a.get("type").and_then(serde_json::Value::as_str) == Some("queued_command")
+                })
+                .and_then(|a| a.get("prompt")),
+            _ => None,
+        };
+        for text in prompt.into_iter().flat_map(prompt_texts) {
+            taken.extend(super::send_ids(text));
         }
     }
 }
 
-/// [`read_queue`]'s reading: see [`TurnSignal::queued_prompts`] and
-/// [`TurnSignal::prompts_taken`].
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct QueueView {
-    pub(crate) queued: u32,
-    pub(crate) taken: Option<u32>,
+/// The text of a prompt as a transcript record holds it: one string, or
+/// blocks of which only the `text` ones are the prompt's.
+fn prompt_texts(prompt: &serde_json::Value) -> Vec<&str> {
+    match prompt {
+        serde_json::Value::String(text) => vec![text],
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text")?.as_str())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
-}
-
-/// The type tag that marks a queue record in a claude transcript.
-const QUEUE_RECORD: &[u8] = b"\"queue-operation\"";
-
-/// The attachment type of a queued prompt claude took into a running turn.
-const QUEUED_COMMAND: &[u8] = b"\"queued_command\"";
 
 /// The claude that ran this hook process: the one `CLAUDE_PID` names.
 fn hook_claude() -> Option<HookClaude> {
@@ -1048,233 +913,154 @@ mod tests {
         file
     }
 
-    fn queue(operation: &str) -> String {
-        format!(
-            "{{\"type\":\"queue-operation\",\"operation\":\"{operation}\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"sessionId\":\"s\"}}\n"
-        )
-    }
-
-    /// Claude's queue at a Stop: what it enqueued less what a turn took in
-    /// or drained, a pull back into the input emptying it.
-    #[test]
-    fn queued_prompts_counts_what_claude_holds() {
-        let held = |ops: &[&str]| {
-            let lines: Vec<String> = ops.iter().map(|op| queue(op)).collect();
-            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-            read_queue(transcript(&lines).path(), 0, None).map(|view| view.queued)
-        };
-        assert_eq!(held(&[]), Some(0));
-        assert_eq!(held(&["enqueue", "remove"]), Some(0));
-        assert_eq!(held(&["enqueue", "enqueue"]), Some(2));
-        assert_eq!(held(&["enqueue", "enqueue", "dequeue"]), Some(1));
-        assert_eq!(held(&["enqueue", "enqueue", "popAll", "enqueue"]), Some(1));
-    }
-
-    /// A record the reader cannot follow counts for nothing and leaves the
-    /// rest counted: one it cannot parse, one without a timestamp or with an
-    /// operation it does not know, and a take from a queue it sees empty,
-    /// which counts no lower than empty.
-    #[test]
-    fn read_queue_skips_only_a_record_it_cannot_follow() {
-        let file = transcript(&[
-            &queue("dequeue"),
-            &queue("enqueue"),
-            "{\"type\":\"queue-operation\",\"operation\":\n",
-            "{\"type\":\"queue-operation\",\"operation\":\"enqueue\"}\n",
-            &queue("peek"),
-            &queue("enqueue"),
-        ]);
-        assert_eq!(read_queue(file.path(), 0, None).unwrap().queued, 3);
-    }
-
-    /// Other records, a record that only quotes the tag, and a line claude
-    /// has not finished writing are not queue operations.
-    #[test]
-    fn queued_prompts_reads_queue_records_only() {
-        let file = transcript(&[
-            "{\"type\":\"user\",\"message\":\"say \\\"queue-operation\\\"\"}\n",
-            &queue("enqueue"),
-            "{\"type\":\"queue-operation\",\"operation\":\"dequeue\"",
-        ]);
-        let view = read_queue(file.path(), 0, None);
-        assert_eq!(view.map(|view| view.queued), Some(1));
-        let missing = read_queue(Path::new("/nonexistent/t.jsonl"), 0, None);
-        assert_eq!(missing, None);
-    }
-
-    fn user(prompt_id: &str, source: &str) -> String {
-        format!(
-            "{{\"type\":\"user\",\"promptId\":\"{prompt_id}\",\"promptSource\":\"{source}\"}}\n"
-        )
-    }
-
-    fn taken(mode: &str) -> String {
-        format!(
-            "{{\"type\":\"attachment\",\"attachment\":{{\"type\":\"queued_command\",\"commandMode\":\"{mode}\"}}}}\n"
-        )
-    }
-
-    /// The submitted prompts in the stopping turn: its own when it was
-    /// submitted, not when claude ran it from its queue, and each it took in
-    /// from its first record on, a notification it took in aside.
-    #[test]
-    fn read_queue_counts_the_prompts_in_the_turn() {
-        let file = transcript(&[
-            &user("p0", "typed"),
-            &taken("prompt"),
-            &user("p1", "queued"),
-            &taken("prompt"),
-            &taken("task-notification"),
-            &user("p1", "queued"),
-            &taken("prompt"),
-        ]);
-        let taken = |id| read_queue(file.path(), 0, Some(id)).unwrap().taken;
-        assert_eq!(taken("p1"), Some(2));
-        assert_eq!(taken("p0"), Some(4));
-    }
-
-    /// The queue is read from where the running claude started writing,
-    /// as its SessionStart hook kept it: an enqueue before that is a killed
-    /// process's that a resume goes on writing after. With no offset kept
-    /// for the transcript, the whole of it is read.
-    #[test]
-    fn read_queue_counts_what_the_running_claude_queued() {
-        let floors = tempfile::tempdir().unwrap();
-        let file = transcript(&[&queue("enqueue")]);
-        let resumed = std::fs::metadata(file.path()).unwrap().len();
-        let own = std::process::id();
-        let start = |source: &str| {
-            let mut signal = LifecycleSignal::now(
-                SessionId::new(),
-                PanelId::new(),
-                LifecycleKind::SessionStart {
-                    source: source.into(),
+    /// Claude 2.1.346's transcript records of the prompts it took, trimmed
+    /// to their shape, holding the sends `id(n)`: a typed prompt (1); a
+    /// prompt queued during a turn and taken into it — its enqueue, its
+    /// removal, its `queued_command` attachment, the request it rode — (2);
+    /// one claude ran as a turn after the queue held it (3); one still
+    /// queued (4); a tool's result quoting a marker (5); a prompt in text
+    /// blocks (6) beside an image; a line cut short (7).
+    fn took(id: impl Fn(usize) -> String) -> Vec<String> {
+        let line = |record: serde_json::Value| format!("{record}\n");
+        let prompt = |n, text: &str| format!("{text}\n[caucus send {}]", id(n));
+        vec![
+            line(serde_json::json!({
+                "type": "user", "promptId": "p1", "promptSource": "typed",
+                "message": { "role": "user", "content": prompt(1, "Run the tests.") },
+            })),
+            line(serde_json::json!({
+                "type": "queue-operation", "operation": "enqueue",
+                "timestamp": "2026-12-14T15:25:21.560Z", "content": prompt(2, "Also lint."),
+            })),
+            line(serde_json::json!({
+                "type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn",
+                "timestamp": "2026-12-14T15:25:23.658Z", "content": prompt(2, "Also lint."),
+            })),
+            line(serde_json::json!({
+                "type": "user", "promptId": "p1",
+                "message": { "role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "t1",
+                    "content": format!("echo {}", prompt(5, "quoted")),
+                }]},
+            })),
+            line(serde_json::json!({
+                "type": "attachment",
+                "attachment": {
+                    "type": "queued_command", "prompt": prompt(2, "Also lint."),
+                    "commandMode": "prompt", "humanTurn": true,
                 },
-                serde_json::json!({ "transcript_path": file.path() }),
+            })),
+            line(serde_json::json!({
+                "type": "api-request-blob",
+                "message": { "role": "user", "content": [{
+                    "type": "text",
+                    "text": format!("The user sent a new message while you were working:\n{}", prompt(2, "Also lint.")),
+                }]},
+            })),
+            line(serde_json::json!({
+                "type": "queue-operation", "operation": "enqueue",
+                "timestamp": "2026-12-14T15:25:33.978Z", "content": prompt(3, "Then the docs."),
+            })),
+            line(serde_json::json!({
+                "type": "queue-operation", "operation": "dequeue",
+                "timestamp": "2026-12-14T15:25:46.834Z",
+            })),
+            line(serde_json::json!({
+                "type": "user", "promptId": "p2", "promptSource": "queued",
+                "message": { "role": "user", "content": prompt(3, "Then the docs.") },
+            })),
+            line(serde_json::json!({
+                "type": "queue-operation", "operation": "enqueue",
+                "timestamp": "2026-12-14T15:26:00.000Z", "content": prompt(4, "And the changelog."),
+            })),
+            line(serde_json::json!({
+                "type": "user", "promptId": "p3", "promptSource": "typed",
+                "message": { "role": "user", "content": [
+                    { "type": "image", "source": { "type": "base64", "data": "" } },
+                    { "type": "text", "text": prompt(6, "Look at this.") },
+                ]},
+            })),
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"content\":\"{}",
+                prompt(7, "cut")
+            ),
+        ]
+    }
+
+    /// The sends claude took are the markers in the prompts it ran and the
+    /// queued prompts it took mid-turn; a queued prompt is not taken until
+    /// then, and a marker anywhere else is no send claude took.
+    #[test]
+    fn sends_taken_reads_the_prompts_claude_ran() {
+        let ids: Vec<SendId> = (0..8).map(|_| SendId::new()).collect();
+        let lines = took(|n| ids[n].to_string());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let taken: std::collections::BTreeSet<SendId> =
+            sends_taken(transcript(&lines).path()).into_iter().collect();
+        assert_eq!(taken, [ids[1], ids[2], ids[3], ids[6]].into());
+
+        assert!(sends_taken(Path::new("/nonexistent/t.jsonl")).is_empty());
+    }
+
+    /// A submit posts the ids of the sends its prompt holds, as claude
+    /// 2.1.346 submitted them: pastes one Enter submitted, a long paste
+    /// wrapped in tags, text typed after a paste and left before it. The
+    /// prompt's text is not posted; a prompt without a marker holds none.
+    #[test]
+    fn a_prompt_submit_posts_the_ids_of_its_sends() {
+        let ids: Vec<SendId> = (0..3).map(|_| SendId::new()).collect();
+        let marker = |n: usize| format!("[caucus send {}]", ids[n]);
+        let long: String = (0..60).map(|n| format!("line {n} of filler\n")).collect();
+        let cases = [
+            (
+                format!(
+                    "Reply with exactly: a\n{}Reply with exactly: b\n{}\nignore this line\n{}",
+                    marker(0),
+                    marker(1),
+                    marker(2)
+                ),
+                vec![ids[0], ids[1], ids[2]],
+            ),
+            (
+                format!(
+                    "\n\n<pasted_content id=\"2415\">\nReply with exactly: c\n{long}{}\n</pasted_content id=\"2415\">\n",
+                    marker(0)
+                ),
+                vec![ids[0]],
+            ),
+            (
+                format!("Reply: d\n{} and also say hi", marker(1)),
+                vec![ids[1]],
+            ),
+            (
+                format!("leftover words Reply: e\n{}", marker(2)),
+                vec![ids[2]],
+            ),
+            ("fix it [caucus send nonsense]".into(), vec![]),
+        ];
+        for (prompt, sends) in cases {
+            let mut raw = serde_json::json!({ "prompt": prompt, "prompt_id": "p1" });
+            assert_eq!(
+                lifecycle_kind(LifecycleHook::PromptSubmit, &mut raw),
+                Some(LifecycleKind::PromptSubmit {
+                    prompt_id: Some("p1".into()),
+                    sends,
+                })
             );
-            signal.claude = Some(HookClaude {
-                pid: own,
-                started_by: None,
-            });
-            note_start(floors.path(), &signal);
-        };
-        let queued = |pid| {
-            let from = floor(floors.path(), pid, file.path());
-            read_queue(file.path(), from, None).unwrap().queued
-        };
-        assert_eq!(queued(own), 1, "no offset kept");
-        start("resume");
-        assert_eq!(floor(floors.path(), own, file.path()), resumed);
-        assert_eq!(queued(own), 0);
-        assert_eq!(queued(own + 1), 1, "another claude's offset");
-        assert_eq!(floor(floors.path(), own, Path::new("/other.jsonl")), 0);
-
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(file.path())
-            .and_then(|mut file| std::io::Write::write_all(&mut file, queue("enqueue").as_bytes()))
-            .unwrap();
-        start("compact");
-        assert_eq!(queued(own), 1, "a compaction goes on in the process");
-        start("clear");
-        assert_eq!(queued(own), 0);
-    }
-
-    /// The offset of a claude no longer running goes when another starts.
-    #[test]
-    fn a_start_drops_the_offsets_of_claudes_gone() {
-        let floors = tempfile::tempdir().unwrap();
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
-        gone.wait().unwrap();
-        let stale = floors.path().join(gone.id().to_string());
-        std::fs::write(&stale, b"{}").unwrap();
-        let mut signal = LifecycleSignal::now(
-            SessionId::new(),
-            PanelId::new(),
-            LifecycleKind::SessionStart {
-                source: "startup".into(),
-            },
-            serde_json::json!({ "transcript_path": "/t.jsonl" }),
-        );
-        signal.claude = Some(HookClaude {
-            pid: std::process::id(),
-            started_by: None,
-        });
-        note_start(floors.path(), &signal);
-        assert!(!stale.exists());
-        assert!(floors.path().join(std::process::id().to_string()).exists());
-    }
-
-    /// A turn's own prompt counts unless claude ran it from its queue or a
-    /// notification opened it: the first of its records to name a source
-    /// decides, one not known leaves the count unknown, and none counts it.
-    #[test]
-    fn read_queue_counts_an_opener_only_for_a_submit_source() {
-        let unsourced = "{\"type\":\"user\",\"promptId\":\"p1\"}\n";
-        let taken_in = |lines: &[&str]| {
-            read_queue(transcript(lines).path(), 0, Some("p1"))
-                .unwrap()
-                .taken
-        };
-        for (source, own) in [
-            ("typed", Some(1)),
-            ("suggestion_accepted", Some(1)),
-            ("queued", Some(0)),
-            ("system", Some(0)),
-            ("a source not known", None),
-        ] {
-            assert_eq!(taken_in(&[&user("p1", source)]), own, "{source}");
+            assert_eq!(raw, serde_json::json!({ "prompt_id": "p1" }));
         }
-        assert_eq!(taken_in(&[unsourced, &user("p1", "queued")]), Some(0));
-        assert_eq!(taken_in(&[unsourced, &taken("prompt")]), Some(2));
-    }
-
-    /// A turn whose records the transcript does not hold, or one in which
-    /// claude pulled its queue back into the input, tells nothing of what
-    /// is in it.
-    #[test]
-    fn read_queue_cannot_tell_what_an_unseen_or_popped_turn_holds() {
-        let file = transcript(&[&user("p1", "typed"), &taken("prompt")]);
-        assert_eq!(read_queue(file.path(), 0, Some("p2")).unwrap().taken, None);
-        assert_eq!(read_queue(file.path(), 0, None).unwrap().taken, None);
-
-        let popped = transcript(&[&queue("popAll"), &user("p1", "typed"), &queue("popAll")]);
-        assert_eq!(
-            read_queue(popped.path(), 0, Some("p1")).unwrap().taken,
-            None
-        );
-        let before = transcript(&[&queue("popAll"), &user("p1", "typed")]);
-        assert_eq!(
-            read_queue(before.path(), 0, Some("p1")).unwrap().taken,
-            Some(1)
-        );
-    }
-
-    /// A submit posts its prompt and turn once, in the kind; past the cap it
-    /// goes without its text.
-    #[test]
-    fn a_prompt_submit_carries_its_prompt_in_the_kind() {
-        let mut raw = serde_json::json!({ "prompt": "fix it", "prompt_id": "p1" });
-        assert_eq!(
-            lifecycle_kind(LifecycleHook::PromptSubmit, &mut raw),
-            Some(LifecycleKind::PromptSubmit {
-                prompt_id: Some("p1".into()),
-                prompt: Some("fix it".into()),
-            })
-        );
-        assert_eq!(raw, serde_json::json!({ "prompt_id": "p1" }));
-
-        let long = "x".repeat(MAX_POSTED_PROMPT_BYTES);
-        let mut raw = serde_json::json!({ "prompt": format!("\"{long}") });
-        assert_eq!(
-            lifecycle_kind(LifecycleHook::PromptSubmit, &mut raw),
-            Some(LifecycleKind::PromptSubmit {
-                prompt_id: None,
-                prompt: None,
-            })
-        );
         let mut raw = serde_json::json!({ "prompt_id": "p1" });
         assert_eq!(lifecycle_kind(LifecycleHook::PromptSubmit, &mut raw), None);
+    }
+
+    /// A marked text gives its id back.
+    #[test]
+    fn a_marked_text_names_its_send() {
+        let id = SendId::new();
+        assert_eq!(
+            crate::signal::send_ids(&crate::signal::marked("go", id)),
+            [id]
+        );
     }
 
     #[test]

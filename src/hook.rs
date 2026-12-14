@@ -21,8 +21,8 @@ pub(crate) const GLOBAL_HOOK_FILENAME: &str = "caucus-turn-signal";
 /// serves all of them: `Stop` passes no argument — the script defaults to
 /// posting a `stop` turn signal, keeping its settings command byte-identical
 /// to prior installs — while the lifecycle events name themselves, and
-/// `caucus signal post` lifts the payload's own `trigger` / `source` /
-/// `prompt` field from stdin. `PostCompact` + `SessionStart` exist because a
+/// `caucus signal post` lifts the payload's own `trigger` / `source` field,
+/// or the send ids in its `prompt`, from stdin. `PostCompact` + `SessionStart` exist because a
 /// local slash command (`/compact`, `/clear`) runs no agent turn: no Stop hook
 /// ever fires for it, so without them a panel given one wedges in `working`
 /// forever. `UserPromptSubmit` reports each prompt claude takes, the turns a

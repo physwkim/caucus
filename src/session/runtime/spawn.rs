@@ -668,7 +668,7 @@ impl Multiplexer {
         self.outstanding_prompts.remove(&panel_id);
         self.submit_hooked.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);
-        self.written_sends.remove(&panel_id);
+        self.submitted_sends.remove(&panel_id);
         self.lost_turn_probe.remove(&panel_id);
 
         // Keep `main_panel_id` an accurate invariant: it points to a live

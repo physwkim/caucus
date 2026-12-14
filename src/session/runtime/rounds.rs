@@ -3263,6 +3263,7 @@ mod tests {
             eprintln!("skipping: no agent CLI on PATH");
             return;
         };
+        input_up(&mut mux, main);
         mux.main_panel_id = Some(main);
         mux.note_prompt_delivered(main);
         mux.handle_signal(TurnSignal::now(
@@ -4315,6 +4316,9 @@ mod tests {
         mux.main_compose_since = Some(Instant::now());
         mux.poll_worker_watches();
         assert_eq!(mux.watches[watch_of(&mux, sub)].backlog, ["second"]);
+        mux.enters_due();
+        mux.poll_pending_submits();
+        mux.poll_lost_turns();
 
         let grid = &mut mux.panels.iter_mut().find(|p| p.id == sub).unwrap().grid;
         grid.advance(b"\x1b[2J\x1b[H");
@@ -4352,6 +4356,7 @@ mod tests {
             None,
         );
         mux.manifests.insert(sub, mf);
+        input_up(mux, sub);
         (main, sub)
     }
 
@@ -4575,6 +4580,7 @@ mod tests {
     /// settle path the stranded-main tests share. Returns the panel id.
     fn spawn_idle(mux: &mut Multiplexer, role: &str) -> Option<PanelId> {
         let id = mux.spawn_panel(role, None, None, None).ok()?;
+        input_up(mux, id);
         let session_id = mux.session.id;
         mux.note_prompt_delivered(id);
         mux.handle_signal(TurnSignal::now(
@@ -4648,6 +4654,7 @@ mod tests {
         mux.main_panel_id = Some(main);
         let mf = AgentManifest::new(mux.session.id, main, "main", "main", AgentCli::Claude, None);
         mux.manifests.insert(main, mf);
+        input_up(&mut mux, main);
         let draw = |mux: &mut Multiplexer, screen: &str| {
             let panel = mux.panels.iter_mut().find(|p| p.id == main).unwrap();
             panel
