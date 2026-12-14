@@ -487,8 +487,20 @@ pub struct Undelivered {
     pub delegator: Principal,
     pub created_at: DateTime<Utc>,
     /// `delivered` once this message has gone out ([`TaskStore::mark_delivered`]).
+    /// The message itself is [`TaskStore::instruction`]`(task_id, upto)`,
+    /// read only for the one envelope sent: the scan runs every tick.
     pub upto: usize,
-    pub message: Message,
+}
+
+/// A settled status owed its delegator ([`TaskStore::owed_reports`]): ids
+/// only, as the scan runs every tick; the report is built from
+/// [`TaskStore::info`] for the one envelope sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwedReport {
+    pub task: TaskId,
+    pub delegator: Principal,
+    /// The `status_seq` owed.
+    pub seq: u64,
 }
 
 /// Why a store operation was refused. Each maps to one binding error code
@@ -1143,18 +1155,30 @@ impl TaskStore {
         open.sort_by_key(|t| t.common.creation_order());
         let mut out = Vec::new();
         for t in open {
-            for (i, message) in t.common.instructions().enumerate().skip(t.delivered) {
+            for i in (0..t.common.instructions().count()).skip(t.delivered) {
                 out.push(Undelivered {
                     task_id: t.common.id,
                     tenant: t.common.tenant,
                     delegator: t.common.delegator,
                     created_at: t.common.created_at,
                     upto: i + 1,
-                    message: message.clone(),
                 });
             }
         }
         out
+    }
+
+    /// Instruction number `upto` (from 1) of the open task `task`.
+    pub fn instruction(&self, task: TaskId, upto: usize) -> Option<Message> {
+        match self.tasks.get(&task)? {
+            Entry::Open(t) => t.common.instructions().nth(upto.checked_sub(1)?).cloned(),
+            Entry::Closed(_) => None,
+        }
+    }
+
+    /// One task by id, or `None`.
+    pub fn info(&self, task: TaskId) -> Option<TaskInfo> {
+        self.tasks.get(&task).map(Entry::info)
     }
 
     /// Record that the assignee has been sent `task`'s instructions up to
@@ -1212,7 +1236,7 @@ impl TaskStore {
     /// Tasks a panel delegated whose latest status is settled and not yet
     /// reported to that panel, oldest status first. The user's tasks are
     /// told by the event feed, so they are never owed.
-    pub fn owed_reports(&self) -> Vec<TaskInfo> {
+    pub fn owed_reports(&self) -> Vec<OwedReport> {
         let mut owed: Vec<&Entry> = self
             .tasks
             .values()
@@ -1224,7 +1248,13 @@ impl TaskStore {
             })
             .collect();
         owed.sort_by_key(|e| (e.common().status_at, e.common().creation_order()));
-        owed.into_iter().map(Entry::info).collect()
+        owed.into_iter()
+            .map(|e| OwedReport {
+                task: e.common().id,
+                delegator: e.common().delegator,
+                seq: e.common().status_seq,
+            })
+            .collect()
     }
 
     /// Open tasks `delegator` delegated that have not settled — still in
@@ -1950,6 +1980,11 @@ mod tests {
         let owed = f.store.undelivered();
         assert_eq!(owed.len(), 1);
         assert_eq!(owed[0].upto, 2);
+        let text = |n| f.store.instruction(tid, n).map(|m| m.render());
+        assert_eq!(text(2).as_deref(), Some("more"), "the owed one, by number");
+        assert!(text(1).is_some_and(|t| t != "more"), "the first");
+        assert_eq!(text(0), None);
+        assert_eq!(text(3), None);
         f.store.mark_delivered(tid, 2).unwrap();
         assert_eq!(f.store.owed_reminder(f.worker), vec![tid]);
         f.report(&id, Report::InputRequired).unwrap();
@@ -2111,7 +2146,7 @@ mod tests {
         f.store.cancel(&users, Principal::User, Utc::now()).unwrap();
         let owed = f.store.owed_reports();
         assert_eq!(owed.len(), 1, "the user's cancel");
-        assert_eq!(owed[0].id.to_string(), users);
+        assert_eq!(owed[0].task.to_string(), users);
     }
 
     /// A panel cannot be its own task's assignee, and the refusal writes
@@ -2151,23 +2186,23 @@ mod tests {
         let owed = f.store.owed_reports();
         assert_eq!(owed.len(), 1);
         assert!(f.store.running_delegated_by(main).is_empty());
-        f.store.mark_reported(tid, owed[0].status_seq).unwrap();
+        f.store.mark_reported(tid, owed[0].seq).unwrap();
         assert!(f.store.owed_reports().is_empty());
         // Statuses set within one millisecond carry one timestamp; the mark
         // still tells them apart.
-        let at = owed[0].status_at;
+        let at = f.store.get(&id).unwrap().status_at;
         f.store.message(&id, main, msg("answer"), at).unwrap();
         f.store
             .report(&id, f.worker, Report::Completed, None, Vec::new(), at)
             .unwrap();
-        f.store.mark_reported(tid, owed[0].status_seq).unwrap();
+        f.store.mark_reported(tid, owed[0].seq).unwrap();
         let owed = f.store.owed_reports();
         assert_eq!(
             owed.len(),
             1,
             "a mark for an older status leaves the new one owed"
         );
-        let newest = owed[0].status_seq;
+        let newest = owed[0].seq;
         f.store.mark_reported(tid, newest).unwrap();
         f.store.mark_reported(tid, newest - 1).unwrap();
         assert!(

@@ -18,7 +18,9 @@ use crate::a2a::model::{
     AgentCapabilities, AgentCard, AgentInterface, AgentSkill, BINDING_URI, ListTasksResponse,
     PROTOCOL_VERSION, Part, SendMessageResponse, StreamResponse, Task,
 };
-use crate::a2a::store::{AssigneeReport, Delta, Principal, TaskError, TaskId, TaskInfo};
+use crate::a2a::store::{
+    AssigneeReport, Delta, OwedReport, Principal, TaskError, TaskId, TaskInfo,
+};
 use crate::agent::lane_event::LaneEventKind;
 use crate::mcp::protocol::{A2aCall, ControlResponse, ErrorCode, SendCondition};
 use crate::panel::lifecycle::PanelState;
@@ -281,11 +283,11 @@ impl Multiplexer {
 
     /// Whether a reply is carrying `info`'s owed report, whose write is not
     /// known yet: every reader of owed reports leaves it alone.
-    fn reply_carries(&self, info: &TaskInfo) -> bool {
+    fn reply_carries(&self, owed: &OwedReport) -> bool {
         self.outbox
             .carried
             .iter()
-            .any(|c| c.reports.contains(&(info.id, info.status_seq)))
+            .any(|c| c.reports.contains(&(owed.task, owed.seq)))
     }
 
     /// Settle each reply that carried reports: written, they are marked told;
@@ -395,10 +397,13 @@ impl Multiplexer {
                 {
                     continue;
                 }
+                let Some(message) = self.tasks.instruction(next.task_id, next.upto) else {
+                    continue;
+                };
                 let text = envelope(
                     next.task_id,
                     &self.sender_label(next.delegator),
-                    &next.message.render(),
+                    &message.render(),
                 );
                 self.send_envelope(
                     next.tenant,
@@ -415,15 +420,15 @@ impl Multiplexer {
         if self.outbox.reports_pending {
             let mut pending = false;
             let mut first: HashSet<PanelId> = HashSet::new();
-            for info in self.tasks.owed_reports() {
-                let Principal::Panel(delegator) = info.delegator else {
+            for owed in self.tasks.owed_reports() {
+                let Principal::Panel(delegator) = owed.delegator else {
                     continue;
                 };
                 if !self.takes_envelopes(delegator) {
                     continue;
                 }
                 pending = true;
-                if self.reply_carries(&info) {
+                if self.reply_carries(&owed) {
                     continue;
                 }
                 if !first.insert(delegator)
@@ -432,13 +437,16 @@ impl Multiplexer {
                 {
                     continue;
                 }
+                let Some(info) = self.tasks.info(owed.task) else {
+                    continue;
+                };
                 let text = self.settle_report(&info);
                 self.send_envelope(
                     delegator,
                     text,
                     Sent::Report {
-                        task: info.id,
-                        seq: info.status_seq,
+                        task: owed.task,
+                        seq: owed.seq,
                     },
                 );
             }
@@ -569,23 +577,26 @@ impl Multiplexer {
             }) => Some(*task),
             _ => None,
         };
-        let owed: Vec<TaskInfo> = self
+        let owed: Vec<OwedReport> = self
             .tasks
             .owed_reports()
             .into_iter()
             .filter(|t| {
                 t.delegator == Principal::Panel(main)
-                    && Some(t.id) != typing
+                    && Some(t.task) != typing
                     && !self.reply_carries(t)
             })
             .collect();
         if !owed.is_empty() {
             self.outbox.carried.push(CarriedReports {
-                reports: owed.iter().map(|t| (t.id, t.status_seq)).collect(),
+                reports: owed.iter().map(|t| (t.task, t.seq)).collect(),
                 written,
             });
         }
-        owed.iter().map(|info| self.settle_report(info)).collect()
+        owed.iter()
+            .filter_map(|t| self.tasks.info(t.task))
+            .map(|info| self.settle_report(&info))
+            .collect()
     }
 
     /// One line per task main delegated that is still in its assignee's
