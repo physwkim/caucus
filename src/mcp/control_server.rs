@@ -80,6 +80,10 @@ pub enum ControlServerError {
         #[source]
         source: std::io::Error,
     },
+    #[error("control socket {path} is in use by a running caucus")]
+    InUse { path: PathBuf },
+    #[error("control socket path {path} is a file that is not a socket")]
+    NotASocket { path: PathBuf },
 }
 
 /// Handle to the running control-socket server.
@@ -103,7 +107,7 @@ impl ControlServer {
         events: EventSubscriber,
         session: SessionId,
     ) -> Result<Self, ControlServerError> {
-        let _ = std::fs::remove_file(sock_path);
+        clear_stale(sock_path)?;
         let listener = UnixListener::bind(sock_path).map_err(|source| ControlServerError::Io {
             path: sock_path.to_path_buf(),
             source,
@@ -136,6 +140,24 @@ impl ControlServer {
         self.rx = rx;
         tx
     }
+}
+
+/// Clear what a caucus that exited uncleanly left at `path`, and nothing
+/// else: the path can be chosen (`caucus --sock`), so a socket another caucus
+/// still answers on, or a file that is not a socket, is refused, not removed.
+fn clear_stale(path: &Path) -> Result<(), ControlServerError> {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    let path = path.to_path_buf();
+    if !meta.file_type().is_socket() {
+        return Err(ControlServerError::NotASocket { path });
+    }
+    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+        return Err(ControlServerError::InUse { path });
+    }
+    std::fs::remove_file(&path).map_err(|source| ControlServerError::Io { path, source })
 }
 
 impl Drop for ControlServer {
@@ -498,6 +520,31 @@ mod tests {
             assert!(sock.exists(), "bind creates the socket");
         }
         assert!(!sock.exists(), "drop removes the socket");
+    }
+
+    /// Binding clears a socket left by a caucus gone uncleanly, but refuses
+    /// one a running caucus answers on, and a file that is not a socket.
+    #[tokio::test]
+    async fn bind_clears_only_a_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let bind = |path: &Path| {
+            ControlServer::bind(path, EventFeed::new().subscriber(), SessionId::new())
+        };
+        let sock = dir.path().join("control.sock");
+        let stale = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        drop(stale);
+        let live = bind(&sock).expect("a stale socket is cleared");
+        assert!(matches!(bind(&sock), Err(ControlServerError::InUse { .. })));
+        assert!(sock.exists(), "the live socket is kept");
+        drop(live);
+
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "keep").unwrap();
+        assert!(matches!(
+            bind(&file),
+            Err(ControlServerError::NotASocket { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
     }
 
     /// A call written to the socket reaches the job channel decoded, and a

@@ -327,6 +327,7 @@ pub fn run(
     repo: &std::path::Path,
     roles: &[String],
     roles_file: Option<&std::path::Path>,
+    sock: Option<&std::path::Path>,
     main_cli: Option<AgentCli>,
     prefix: Option<char>,
     topic: Option<String>,
@@ -339,7 +340,8 @@ pub fn run(
     // default. After `init_logging` so a dodge lands in caucus.log.
     let prefix = crate::input::effective_prefix(prefix, config.settings.prefix);
     let topic = topic.unwrap_or_else(|| default_topic(repo));
-    let session = Session::new(topic, repo.to_path_buf());
+    let mut session = Session::new(topic, repo.to_path_buf());
+    session.control_sock = sock.map(std::path::Path::to_path_buf);
     let roles = roles.to_vec();
 
     // A multi-thread runtime: the signal server and worktree cleanup queue
@@ -374,6 +376,7 @@ pub fn run_resumed(
     repo: &std::path::Path,
     session_id: crate::session::SessionId,
     roles_file: Option<&std::path::Path>,
+    sock: Option<&std::path::Path>,
     prefix: Option<char>,
 ) -> Result<()> {
     // Resolve the record first — a missing/corrupt `session.json` fails with a
@@ -390,7 +393,7 @@ pub fn run_resumed(
     let config = resumed_config(repo, &record, roles_file)?;
     // Same resolution chain as a fresh launch (`tui::run`).
     let prefix = crate::input::effective_prefix(prefix, config.settings.prefix);
-    let session = Session::from_record(&record);
+    let session = resumed_session(&record, sock);
 
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     runtime.block_on(async move {
@@ -400,6 +403,16 @@ pub fn run_resumed(
         restore_roster(&mut mux, &record)?;
         event_loop(terminal, mux, signal, control).await
     })
+}
+
+/// The session a resume runs: the record's, bound at `sock` when given,
+/// else at the control socket path the record kept.
+fn resumed_session(record: &SessionRecord, sock: Option<&std::path::Path>) -> Session {
+    let mut session = Session::from_record(record);
+    if let Some(sock) = sock {
+        session.control_sock = Some(sock.to_path_buf());
+    }
+    session
 }
 
 /// The configuration a resume runs on: its roles from `roles_file` when the
@@ -1110,6 +1123,7 @@ mod tests {
             panels: Vec::new(),
             role_counts: std::collections::HashMap::new(),
             roles_file: Some(file.clone()),
+            control_sock: None,
         };
         let config = resumed_config(tmp.path(), &record, None).unwrap();
         assert_eq!(config.roles_file.as_deref(), Some(file.as_path()));
@@ -1122,6 +1136,36 @@ mod tests {
         record.roles_file = None;
         let config = resumed_config(tmp.path(), &record, None).unwrap();
         assert_eq!(config.roles_file, None);
+    }
+
+    /// A resume binds the control socket its session was given, unless it
+    /// is given another; a session given none keeps the default path.
+    #[test]
+    fn a_resume_binds_the_sessions_control_socket_unless_given_one() {
+        let mut record = SessionRecord {
+            id: crate::session::SessionId::new(),
+            topic: "t".into(),
+            repo_path: "/repo".into(),
+            created_at: chrono::Utc::now(),
+            layout_mode: crate::render::LayoutMode::Tiled,
+            panels: Vec::new(),
+            role_counts: std::collections::HashMap::new(),
+            roles_file: None,
+            control_sock: Some("/gate/ctl.sock".into()),
+        };
+        use std::path::Path;
+        let path = |s: Session| s.control_sock_path();
+        assert_eq!(
+            path(resumed_session(&record, None)),
+            Path::new("/gate/ctl.sock")
+        );
+        let other = Path::new("/gate/other.sock");
+        assert_eq!(path(resumed_session(&record, Some(other))), other);
+        record.control_sock = None;
+        assert_eq!(
+            path(resumed_session(&record, None)),
+            crate::session::runtime::control_socket_path(record.id)
+        );
     }
 
     fn panel_record(order_index: usize, is_main: bool) -> PanelRecord {

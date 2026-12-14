@@ -424,7 +424,7 @@ impl Multiplexer {
             .with_context(|| format!("bind turn-signal socket {}", sock_path.display()))?;
 
         let events = EventFeed::new();
-        let control_sock_path = control_socket_path(session.id);
+        let control_sock_path = session.control_sock_path();
         let control_server =
             ControlServer::bind(&control_sock_path, events.subscriber(), session.id)
                 .with_context(|| format!("bind control socket {}", control_sock_path.display()))?;
@@ -609,9 +609,9 @@ fn socket_path(session: &Session) -> PathBuf {
     std::env::temp_dir().join(format!("caucus-{}.sock", session_suffix(session.id)))
 }
 
-/// The control socket path of session `id` — distinct from the turn-signal
-/// socket, same SUN_LEN-safe temp-dir scheme. `caucus ctl --session` derives
-/// it the same way.
+/// The default control socket path of session `id` — distinct from the
+/// turn-signal socket, same SUN_LEN-safe temp-dir scheme. `caucus ctl
+/// --session` derives it the same way, so it cannot find a `caucus --sock`.
 pub fn control_socket_path(id: SessionId) -> PathBuf {
     std::env::temp_dir().join(format!("caucus-{}-ctl.sock", session_suffix(id)))
 }
@@ -672,6 +672,23 @@ mod tests {
         assert!(control.sock_path().exists());
         assert_ne!(control.sock_path(), mux.sock_path());
         assert_eq!(mux.control_sock_path(), control.sock_path());
+    }
+
+    /// A session given a control socket path (`caucus --sock`) binds there,
+    /// and that is the path main's MCP config and the agent card name.
+    #[tokio::test]
+    async fn new_binds_the_control_socket_the_session_names() {
+        let tmp = TempDir::new().unwrap();
+        let mut session = Session::new("test", tmp.path().to_path_buf());
+        let sock = tmp.path().join("gate-ctl.sock");
+        session.control_sock = Some(sock.clone());
+        let config = Config::load(tmp.path()).unwrap();
+        let (mux, _signal, control) =
+            Multiplexer::new(session, config, area(), 'a', LaunchMode::Fresh).unwrap();
+        assert_eq!(control.sock_path(), sock);
+        assert_eq!(mux.control_sock_path(), sock);
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        assert_eq!(mux.build_record().control_sock, Some(sock));
     }
 
     /// `Resume` must never recreate a session root: a missing directory means

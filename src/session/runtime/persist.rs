@@ -45,6 +45,7 @@ impl Multiplexer {
             panels,
             role_counts: self.role_counts.clone(),
             roles_file: self.config.roles_file.clone(),
+            control_sock: self.session.control_sock.clone(),
         }
     }
 

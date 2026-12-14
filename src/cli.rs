@@ -44,6 +44,14 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub roles_file: Option<PathBuf>,
 
+    /// Bind the session's control socket at this path instead of
+    /// `$TMPDIR/caucus-<id>-ctl.sock`, so a client can name it before caucus
+    /// starts; call it with `caucus ctl --sock <path>`. The session keeps the
+    /// path, so `caucus resume` binds it again unless given another. Only
+    /// meaningful when launching the TUI (fresh or `resume`).
+    #[arg(long, value_name = "PATH")]
+    pub sock: Option<PathBuf>,
+
     /// Backend CLI for the main worker panel: `claude` (default) or `codex`.
     /// Sub-agent backends are chosen per `spawn_role`, not by this flag. Only
     /// meaningful when launching the TUI.
@@ -464,7 +472,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
     // `[settings] prefix` and the tmux-aware default (`input::effective_prefix`).
     let prefix = cli.prefix.map(|p| p.0);
     match cli.command {
-        None => run_tui(&cli.roles, cli.roles_file, cli.agent_cli, prefix, cli.topic),
+        None => run_tui(
+            &cli.roles,
+            cli.roles_file,
+            cli.sock,
+            cli.agent_cli,
+            prefix,
+            cli.topic,
+        ),
         Some(Command::Init { install_hook }) => run_init(install_hook),
         Some(Command::Doctor) => run_doctor(),
         Some(Command::Signal(cmd)) => run_signal(cmd),
@@ -524,7 +539,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             params,
         }) => run_ctl(sock, session, id, caller, method, params),
         Some(Command::Sessions { format }) => run_sessions(format),
-        Some(Command::Resume { session_id }) => run_resume(&session_id, cli.roles_file, prefix),
+        Some(Command::Resume { session_id }) => {
+            run_resume(&session_id, cli.roles_file, cli.sock, prefix)
+        }
         Some(Command::Gc { older_than, prune }) => run_gc(older_than, prune),
     }
 }
@@ -648,13 +665,22 @@ fn repo_root() -> Result<PathBuf> {
 fn run_tui(
     roles: &[String],
     roles_file: Option<PathBuf>,
+    sock: Option<PathBuf>,
     main_cli: Option<AgentCli>,
     prefix: Option<char>,
     topic: Option<String>,
 ) -> Result<ExitCode> {
     let repo = repo_root()?;
-    crate::tui::run(&repo, roles, roles_file.as_deref(), main_cli, prefix, topic)?;
+    let sock = absolute_sock(sock)?;
+    let (roles_file, sock) = (roles_file.as_deref(), sock.as_deref());
+    crate::tui::run(&repo, roles, roles_file, sock, main_cli, prefix, topic)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `--sock` as an absolute path: the session record keeps it for resume.
+fn absolute_sock(sock: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    sock.map(|p| std::path::absolute(&p).with_context(|| format!("--sock {}", p.display())))
+        .transpose()
 }
 
 /// `caucus init [--install-hook]` — create `.caucus/`, optionally write the
@@ -930,12 +956,14 @@ fn humanize_age(d: chrono::Duration) -> String {
 fn run_resume(
     session_id: &str,
     roles_file: Option<PathBuf>,
+    sock: Option<PathBuf>,
     prefix: Option<char>,
 ) -> Result<ExitCode> {
     let repo = repo_root()?;
     let id = SessionId::from_str(session_id)
         .with_context(|| format!("invalid session id '{session_id}'"))?;
-    crate::tui::run_resumed(&repo, id, roles_file.as_deref(), prefix)?;
+    let sock = absolute_sock(sock)?;
+    crate::tui::run_resumed(&repo, id, roles_file.as_deref(), sock.as_deref(), prefix)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1303,6 +1331,19 @@ mod tests {
         assert_eq!(cli.roles, vec!["architect", "backend"]);
     }
 
+    /// `--sock` names the control socket path for a launch and a resume, as
+    /// `caucus ctl --sock` names it for a call.
+    #[test]
+    fn sock_flag_takes_a_path_for_launch_and_resume() {
+        let cli = Cli::try_parse_from(["caucus", "--sock", "/run/gate/ctl.sock"]).unwrap();
+        assert_eq!(cli.sock, Some(PathBuf::from("/run/gate/ctl.sock")));
+        let cli = Cli::try_parse_from(["caucus", "--sock", "ctl.sock", "resume", "01ABC"]).unwrap();
+        assert_eq!(cli.sock, Some(PathBuf::from("ctl.sock")));
+        assert!(matches!(cli.command, Some(Command::Resume { .. })));
+        let sock = absolute_sock(cli.sock).unwrap().unwrap();
+        assert_eq!(sock, std::env::current_dir().unwrap().join("ctl.sock"));
+    }
+
     /// `--roles-file` is a path, separate from the `--roles` roster, and is
     /// given before `resume` like `--prefix`.
     #[test]
@@ -1431,6 +1472,7 @@ mod tests {
             }],
             role_counts: std::collections::HashMap::new(),
             roles_file: None,
+            control_sock: None,
         };
         let root = repo
             .join(".caucus")

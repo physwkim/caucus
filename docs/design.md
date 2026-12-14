@@ -140,7 +140,8 @@ agent별 manifest는 `agents/`에 남지만, *roster*(어떤 role이 어떤 순�
 
 [`crate::session::Multiplexer`]는 패널 roster가 바뀔 때마다
 `.caucus/sessions/<session_id>/session.json`을 원자적으로 쓴다. 레코드에는
-세션 id·topic·repo 경로·생성 시각·레이아웃 모드·`--roles-file` 경로(§6, 있으면), 그리고 패널별로
+세션 id·topic·repo 경로·생성 시각·레이아웃 모드·`--roles-file` 경로(§6, 있으면)·`--sock` 경로(§10.3,
+있으면), 그리고 패널별로
 role·`agent_cli`·`model`·정렬 인덱스·worktree 브랜치·Claude 대화 id가 담긴다.
 
 `caucus resume <session_id>`는 그 레코드를 읽어 패널을 재생성한다 — worktree
@@ -1537,6 +1538,8 @@ caucus --topic "auth refactor"      # 세션 라벨 (caucus sessions 목록에 �
 caucus --roles-file <file> [resume <id>]
                                     # role을 두 roles.toml 레이어 대신 이 파일에서 (§6).
                                     # 세션에 저장돼 resume이 같은 파일을 쓴다
+caucus --sock <path> [resume <id>]  # 제어 소켓을 기본 temp 경로 대신 이 경로에 (§10.3).
+                                    # 세션에 저장돼 resume이 같은 경로에 묶는다
 
 caucus init [--install-hook]        # .caucus/ 생성. --install-hook 시
                                     # ~/.claude/hooks/caucus-turn-signal을 쓰고
@@ -1593,9 +1596,14 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
 
 ### 10.3 제어 소켓 프로토콜
 
-제어 소켓(`$TMPDIR/caucus-<session 끝 10자>-ctl.sock`)은 연결당 콜 하나, reply 한
-줄의 줄 단위 JSON이다(`subscribe_events`만 reply 뒤에 이벤트 줄이 이어진다).
+제어 소켓(`$TMPDIR/caucus-<session 끝 10자>-ctl.sock`, 또는 `caucus --sock <path>`로 준 경로)은 연결당
+콜 하나, reply 한 줄의 줄 단위 JSON이다(`subscribe_events`만 reply 뒤에 이벤트 줄이 이어진다).
 `mcp-serve`·`caucus ctl`·임의 스크립트가 같은 형식을 쓴다.
+`--sock`은 클라이언트(빔라인 게이트)가 caucus를 띄우기 전에 설정에 경로를 적어 둘 수 있게 한다. 경로는
+절대 경로로 session record에 남아 `caucus resume`이 `--sock`을 다시 주지 않으면 같은 경로에, 주면 새
+경로에 묶는다. 경로를 고를 수 있으므로 묶을 때 그 자리에 있는 것은 caucus가 비정상 종료하며 남긴 소켓만
+지운다: 다른 caucus가 응답하는 소켓이나 소켓이 아닌 파일이면 거부한다(`clear_stale`). `caucus ctl
+--session`은 기본 경로를 계산하므로 `--sock`으로 띄운 세션에는 `caucus ctl --sock <path>`로 콜한다.
 
 ```
 → {"id":"a1","method":"read_panel","params":{"panel":"<id>","mode":"screen"}}
