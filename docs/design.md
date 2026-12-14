@@ -2213,8 +2213,8 @@ status가 다시 빚이 된다. 맡긴 쪽이 스스로 취소한 CANCELED는 �
 `collect_workers` pull, main의 hook-reply(§7.6). 뒤의 둘은 main에게 빚진 보고를 전부 가져가며, 지금
 타이핑 중인 하나는 건너뛴다. 맡긴 패널 자신의 blocking `SendMessage`가 그 status로 답을 받았으면 그것이
 보고다 — 단, 제어 서버가 그 답 줄을 호출자에게 실제로 썼을 때만(`ControlJob::written`). 쓰였는지 모르는
-동안에는 표시도 envelope도 없고, 쓰이지 않았으면(호출자가 이미 끊김) 보고는 빚으로 남아 envelope으로
-간다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
+동안에는 표시도 envelope도 없고 main의 pull·hook-reply도 그 보고를 가져가지 않는다. 쓰이지
+않았으면(호출자가 이미 끊김) 보고는 빚으로 남아 envelope으로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
 Task를 `task(s) still running`으로 함께 보여 준다. 열린 Task를 맡은 패널이 `Working`이면 main은
 stranded가 아니다(§7.6의 nudge 대상에서 빠진다) — 그 보고가 깨우는 경로다.
 

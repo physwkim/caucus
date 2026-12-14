@@ -257,6 +257,15 @@ impl Multiplexer {
         }
     }
 
+    /// Whether a blocking reply is carrying `info`'s owed report, whose write
+    /// is not known yet: every reader of owed reports leaves it alone.
+    fn reply_carries(&self, info: &TaskInfo) -> bool {
+        self.outbox
+            .replies
+            .iter()
+            .any(|r| r.task == info.id && r.seq == info.status_seq)
+    }
+
     /// Settle each blocking reply that carried a report: written, the report
     /// is marked told; not written (the caller was gone), it stays owed and
     /// goes out as an envelope.
@@ -379,13 +388,7 @@ impl Multiplexer {
                     continue;
                 }
                 pending = true;
-                // A blocking reply is carrying this report; wait for its write.
-                if self
-                    .outbox
-                    .replies
-                    .iter()
-                    .any(|r| r.task == info.id && r.seq == info.status_seq)
-                {
+                if self.reply_carries(&info) {
                     continue;
                 }
                 if !first.insert(delegator)
@@ -490,7 +493,11 @@ impl Multiplexer {
             .tasks
             .owed_reports()
             .into_iter()
-            .filter(|t| t.delegator == Principal::Panel(main) && Some(t.id) != typing)
+            .filter(|t| {
+                t.delegator == Principal::Panel(main)
+                    && Some(t.id) != typing
+                    && !self.reply_carries(t)
+            })
             .collect();
         owed.iter()
             .map(|info| {
@@ -1344,6 +1351,28 @@ mod tests {
                 }
                 p.mux.shutdown();
             }
+        }
+
+        /// A report a blocking reply is carrying is not also handed to main's
+        /// Stop hook or `collect_workers`; once the reply is known unwritten,
+        /// it is.
+        #[tokio::test]
+        async fn main_is_not_handed_a_report_a_reply_is_carrying() {
+            let mut p = panels();
+            let (main, worker) = (p.main, p.worker);
+            p.mux.main_panel_id = Some(main);
+            let (tx, _rx) = oneshot::channel();
+            let (wrote, written) = oneshot::channel();
+            let call = send(Some(worker), message("do it", None), false);
+            p.mux.begin_a2a(Some(main), call, tx, written);
+            let id = p.mux.tasks.all().next().unwrap().task.id;
+            p.now(Some(worker), update(&id, Report::Completed));
+            assert!(p.mux.take_main_reports().is_empty(), "the reply carries it");
+            wrote.send(false).unwrap();
+            p.mux.settle_reply_reports();
+            let reports = p.mux.take_main_reports();
+            assert_eq!(reports.len(), 1, "unwritten: main is owed it");
+            p.mux.shutdown();
         }
 
         /// Only the assignee reports, only the delegator or the user
