@@ -89,6 +89,15 @@ impl Orphan {
     }
 }
 
+/// What [`Multiplexer::relaunch_plan`] brings a recorded panel back on.
+pub(crate) struct Relaunch {
+    pub(crate) agent_cli: Option<AgentCli>,
+    pub(crate) model: Option<String>,
+    /// The conversation it continues. Only claude resumes one: on any other
+    /// backend the panel starts fresh, and is owed what it was sent.
+    pub(crate) resume: Option<String>,
+}
+
 impl Multiplexer {
     /// Spawn a panel for `role`, optionally with a CLI/model override and a
     /// pre-created worktree.
@@ -559,9 +568,13 @@ impl Multiplexer {
             .get(&panel_id)
             .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
         let role = manifest.role.clone();
-        let (agent_cli, model) = self.relaunch_choice(manifest.agent_cli, manifest.model.clone());
-        let resume_session_id = manifest.resumable_session_id().map(str::to_string);
-        let resumed = resume_session_id.is_some();
+        let relaunch = self.relaunch_plan(
+            &role,
+            manifest.agent_cli,
+            manifest.model.clone(),
+            manifest.resumable_session_id().map(str::to_string),
+        );
+        let resumed = relaunch.resume.is_some();
         // A restarted panel stays on its host. A host that cannot take the
         // replacement now refuses the restart before the old panel is torn
         // down.
@@ -584,11 +597,11 @@ impl Multiplexer {
 
         let new_id = match self.spawn_panel_resume(
             &role,
-            agent_cli,
-            model,
+            relaunch.agent_cli,
+            relaunch.model,
             detached.worktree_path,
             detached.worktree_branch,
-            resume_session_id,
+            relaunch.resume,
             // A restarted panel keeps its preset role's prompt; the inline
             // prompt is a live-`spawn_role` concern only.
             None,
@@ -715,20 +728,28 @@ impl Multiplexer {
         self.focus.set_confirm_open(false);
     }
 
-    /// The backend and model a recorded panel relaunches with (`caucus
-    /// resume`, a restart, a sub-host's return): what it last ran with. A
-    /// closed role set takes no override, so there the record is only the
-    /// role's spec when the panel spawned, and the role's current spec
-    /// replaces it.
-    pub(crate) fn relaunch_choice(
+    /// How a panel of `role`, recorded running `agent_cli` / `model` in
+    /// `conversation`, comes back (`caucus resume`, a restart, a sub-host's
+    /// return): on what it last ran with. A closed role set takes no
+    /// override, so there the record is only the role's spec when the panel
+    /// spawned, and the role's current spec replaces it.
+    pub(crate) fn relaunch_plan(
         &self,
+        role: &str,
         agent_cli: AgentCli,
         model: Option<String>,
-    ) -> (Option<AgentCli>, Option<String>) {
-        if self.config.roles.is_closed() {
+        conversation: Option<String>,
+    ) -> Relaunch {
+        let (agent_cli, model) = if self.config.roles.is_closed() {
             (None, None)
         } else {
             (Some(agent_cli), model)
+        };
+        let backend = agent_cli.or_else(|| self.config.roles.get(role).ok().map(|s| s.agent_cli));
+        Relaunch {
+            agent_cli,
+            model,
+            resume: conversation.filter(|_| backend == Some(AgentCli::Claude)),
         }
     }
 

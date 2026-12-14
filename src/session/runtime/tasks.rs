@@ -2313,6 +2313,50 @@ mod tests {
             mux.shutdown();
         }
 
+        /// A closed role moved from claude to codex since its panel spawned
+        /// comes back on codex, which resumes no conversation: the restart
+        /// starts fresh and is owed its open task's instruction again.
+        #[tokio::test]
+        async fn a_restart_that_cannot_resume_is_owed_its_task() {
+            let tmp = TempDir::new().unwrap();
+            std::fs::create_dir_all(tmp.path().join(".caucus")).unwrap();
+            std::fs::write(
+                tmp.path().join(".caucus").join("roles.toml"),
+                "closed = [\"main\", \"bl-daq\"]\n\
+                 [roles.bl-daq]\n\
+                 system_prompt_template = \"roles/worker.md\"\n\
+                 agent_cli = \"codex\"\n",
+            )
+            .unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "bl-daq");
+            let manifest = mux.manifests.get_mut(&worker).unwrap();
+            manifest.claude_session_id = Some("conv-1".into());
+            manifest.conversation_started = true;
+            delegate_as(&mut mux, Principal::User, worker, "do it");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(mux.tasks.undelivered().is_empty(), "delivered");
+
+            let restarted = match mux.restart_panel(worker) {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("skipping: codex did not start: {err:#}");
+                    return;
+                }
+            };
+            assert_eq!(
+                mux.manifests[&restarted].agent_cli,
+                crate::role::spec::AgentCli::Codex
+            );
+            let owed = mux.tasks.undelivered();
+            assert!(
+                owed.iter().any(|u| u.tenant == restarted),
+                "the fresh panel is owed its task"
+            );
+            mux.shutdown();
+        }
+
         /// An instruction being typed into a panel when its tasks move to a
         /// fresh restart is typed again into the new panel: the old send's
         /// answer does not mark it delivered.

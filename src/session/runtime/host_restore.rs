@@ -194,21 +194,27 @@ impl Multiplexer {
             .is_some()
             .then(|| record.worktree_branch.clone())
             .flatten();
-        let (agent_cli, model) = self.relaunch_choice(record.agent_cli, record.model.clone());
+        let relaunch = self.relaunch_plan(
+            &record.role,
+            record.agent_cli,
+            record.model.clone(),
+            record.claude_session_id.clone(),
+        );
+        let resumed = relaunch.resume.is_some();
         let spawned = self.spawn_panel_resume(
             &record.role,
-            agent_cli,
-            model,
+            relaunch.agent_cli,
+            relaunch.model,
             path.clone(),
             branch.clone(),
-            record.claude_session_id.clone(),
+            relaunch.resume,
             None,
             Some(host.clone()),
         );
         match spawned {
             Ok(panel) => {
                 info!(%panel, %host, role = %record.role, "restarted a sub-host panel");
-                self.rebind_tasks(record.panel_id, panel, record.claude_session_id.is_some());
+                self.rebind_tasks(record.panel_id, panel, resumed);
             }
             Err(err) => {
                 warn!(%host, role = %record.role, error = %format!("{err:#}"), "sub-host panel not restored");

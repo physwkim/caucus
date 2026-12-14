@@ -566,23 +566,24 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
             None => None,
         };
 
-        let (agent_cli, model) = mux.relaunch_choice(panel.agent_cli, panel.model.clone());
+        let relaunch = mux.relaunch_plan(
+            &panel.role,
+            panel.agent_cli,
+            panel.model.clone(),
+            panel.claude_session_id.clone(),
+        );
+        let resumed = relaunch.resume.is_some();
         let result = if is_main {
             // Restore the main worker on its persisted backend (codex or claude).
-            mux.spawn_main_panel_resume(
-                &panel.role,
-                &bin,
-                panel.claude_session_id.clone(),
-                agent_cli,
-            )
+            mux.spawn_main_panel_resume(&panel.role, &bin, relaunch.resume, relaunch.agent_cli)
         } else {
             mux.spawn_panel_resume(
                 &panel.role,
-                agent_cli,
-                model,
+                relaunch.agent_cli,
+                relaunch.model,
                 worktree_path.as_ref().map(|(p, _)| p.clone()),
                 worktree_path.as_ref().map(|(_, b)| b.clone()),
-                panel.claude_session_id.clone(),
+                relaunch.resume,
                 // A restored panel keeps its preset role's prompt template; the
                 // inline-prompt path is live `spawn_role` only.
                 None,
@@ -591,7 +592,7 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
         };
         match result {
             // The panel's id is new: its tasks follow it.
-            Ok(new) => mux.rebind_tasks(panel.panel_id, new, panel.claude_session_id.is_some()),
+            Ok(new) => mux.rebind_tasks(panel.panel_id, new, resumed),
             Err(err) => {
                 warn!(
                     role = %panel.role, error = %format!("{err:#}"),
