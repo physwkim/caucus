@@ -724,6 +724,7 @@ mod tests {
             .expect("unbound signals always carry a reply slot")
             .send(crate::signal::StopDirective::Deliver {
                 reason: "round 3 complete".into(),
+                written: tokio::sync::oneshot::channel().0,
             })
             .expect("server holds the receiver");
 

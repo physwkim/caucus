@@ -463,22 +463,25 @@ impl Multiplexer {
         // path that cannot deliver; with nothing pending the sender drops —
         // allow.
         let mut delivered_by_hook = false;
-        let mut keystroke_fallback: Option<String> = None;
+        let mut keystroke_fallback: Option<(String, tokio::sync::oneshot::Sender<bool>)> = None;
         if let Some(sender) = reply
             && Some(signal.panel_id) == self.main_panel_id
             && !sender.is_closed()
             && self.main_compose_quiet()
             && !self.main_last_boundary_hook_continued
         {
+            let (written, written_rx) = tokio::sync::oneshot::channel();
             let mut parts: Vec<String> = Vec::new();
             parts.extend(self.take_ready_round_deliveries());
-            parts.extend(self.take_main_reports());
+            parts.extend(self.take_main_reports(written_rx));
             parts.extend(self.take_question_notice_texts());
             if !parts.is_empty() {
                 let reason = parts.join("\n\n");
-                match sender.send(StopDirective::Deliver { reason }) {
+                match sender.send(StopDirective::Deliver { reason, written }) {
                     Ok(()) => delivered_by_hook = true,
-                    Err(StopDirective::Deliver { reason }) => keystroke_fallback = Some(reason),
+                    Err(StopDirective::Deliver { reason, written }) => {
+                        keystroke_fallback = Some((reason, written));
+                    }
                 }
             }
         }
@@ -531,7 +534,7 @@ impl Multiplexer {
         if delivered_by_hook {
             self.reopen_turn_after_hook_delivery(signal.panel_id);
         }
-        if let Some(summary) = keystroke_fallback {
+        if let Some((summary, written)) = keystroke_fallback {
             // The receiver vanished after the liveness check: the round (if
             // one was taken) is already completed and the notices are out of
             // their queue, so this text is their only copy in flight. The
@@ -541,9 +544,10 @@ impl Multiplexer {
                 panel = %signal.panel_id,
                 "hook reply receiver gone after payload was taken; delivering by keystroke"
             );
-            if let Err(err) =
-                crate::mcp::McpToolSurface::send_keys(self, signal.panel_id, &summary, true)
-            {
+            let typed =
+                crate::mcp::McpToolSurface::send_keys(self, signal.panel_id, &summary, true);
+            let _ = written.send(typed.is_ok());
+            if let Err(err) = typed {
                 warn!(error = %err, "keystroke fallback failed; spilling to dropped-rounds.log");
                 self.append_dropped_round(
                     "----- dropped turn-boundary delivery (hook reply lost and keystroke \

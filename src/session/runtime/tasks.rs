@@ -41,12 +41,12 @@ pub(super) struct ParkedSend {
     written: oneshot::Receiver<bool>,
 }
 
-/// A delegator's blocking `SendMessage`, answered with status `seq` of
-/// `task`: the report, once its line is written to the caller. Until the
-/// control server says, the report is neither marked nor typed in.
-struct ReplyReport {
-    task: TaskId,
-    seq: u64,
+/// Settle reports a reply carries, each `(task, status seq)`: a delegator's
+/// blocking `SendMessage` answer, or main's pull (`collect_workers`) or Stop
+/// hook reply. They are marked told only once the reply's line is known
+/// written; until then they are neither marked nor typed in.
+struct CarriedReports {
+    reports: Vec<(TaskId, u64)>,
     written: oneshot::Receiver<bool>,
 }
 
@@ -66,8 +66,8 @@ pub(super) struct TaskOutbox {
     /// Whether the store may owe a live panel a settle report. Starts set
     /// for the same reason.
     reports_pending: bool,
-    /// Reports carried by a blocking reply whose write is not yet known.
-    replies: Vec<ReplyReport>,
+    /// Reports carried by a reply whose write is not yet known.
+    carried: Vec<CarriedReports>,
     // Both flags are set by every event that can make an envelope sendable:
     // a store change (`apply_task_delta`), a refused send, a panel joining
     // (`install_panel`) and tasks moving to a new panel id (`rebind_tasks`).
@@ -80,7 +80,7 @@ impl TaskOutbox {
             in_flight: HashMap::new(),
             instructions_pending: true,
             reports_pending: true,
-            replies: Vec::new(),
+            carried: Vec::new(),
         }
     }
 
@@ -247,9 +247,8 @@ impl Multiplexer {
                     && parked.by == delta.delegator
                     && let Some(seq) = seq
                 {
-                    self.outbox.replies.push(ReplyReport {
-                        task: parked.task,
-                        seq,
+                    self.outbox.carried.push(CarriedReports {
+                        reports: vec![(parked.task, seq)],
                         written: parked.written,
                     });
                 }
@@ -257,32 +256,34 @@ impl Multiplexer {
         }
     }
 
-    /// Whether a blocking reply is carrying `info`'s owed report, whose write
-    /// is not known yet: every reader of owed reports leaves it alone.
+    /// Whether a reply is carrying `info`'s owed report, whose write is not
+    /// known yet: every reader of owed reports leaves it alone.
     fn reply_carries(&self, info: &TaskInfo) -> bool {
         self.outbox
-            .replies
+            .carried
             .iter()
-            .any(|r| r.task == info.id && r.seq == info.status_seq)
+            .any(|c| c.reports.contains(&(info.id, info.status_seq)))
     }
 
-    /// Settle each blocking reply that carried a report: written, the report
-    /// is marked told; not written (the caller was gone), it stays owed and
-    /// goes out as an envelope.
+    /// Settle each reply that carried reports: written, they are marked told;
+    /// not written (the reader was gone), they stay owed and go out as
+    /// envelopes.
     fn settle_reply_reports(&mut self) {
         let mut waiting = Vec::new();
-        for mut r in std::mem::take(&mut self.outbox.replies) {
-            match r.written.try_recv() {
-                Err(TryRecvError::Empty) => waiting.push(r),
+        for mut c in std::mem::take(&mut self.outbox.carried) {
+            match c.written.try_recv() {
+                Err(TryRecvError::Empty) => waiting.push(c),
                 Ok(true) => {
-                    if let Err(err) = self.tasks.mark_reported(r.task, r.seq) {
-                        warn!(task = %r.task, %err, "task report not recorded; it will be sent too");
+                    for (task, seq) in c.reports {
+                        if let Err(err) = self.tasks.mark_reported(task, seq) {
+                            warn!(%task, %err, "task report not recorded; it will be sent too");
+                        }
                     }
                 }
                 Ok(false) | Err(TryRecvError::Closed) => self.outbox.reports_pending = true,
             }
         }
-        self.outbox.replies = waiting;
+        self.outbox.carried = waiting;
     }
 
     /// Type the next owed envelope into each panel that has none in flight,
@@ -474,11 +475,10 @@ impl Multiplexer {
         report_envelope(info.id, &from, &task_report(&info.task))
     }
 
-    /// Take every settle report main is owed and has not been sent, marking
-    /// each told: the reports a pull (`collect_workers`) or main's own Stop
-    /// hook carries. A failed mark is warned and the report still goes, so
-    /// main may hear it twice but never not at all.
-    pub(super) fn take_main_reports(&mut self) -> Vec<String> {
+    /// Take every settle report main is owed and no envelope or reply is
+    /// carrying: the reports a pull (`collect_workers`) or main's own Stop
+    /// hook carries, told once `written` says that reply reached main.
+    pub(super) fn take_main_reports(&mut self, written: oneshot::Receiver<bool>) -> Vec<String> {
         let Some(main) = self.main_panel_id else {
             return Vec::new();
         };
@@ -499,14 +499,13 @@ impl Multiplexer {
                     && !self.reply_carries(t)
             })
             .collect();
-        owed.iter()
-            .map(|info| {
-                if let Err(err) = self.tasks.mark_reported(info.id, info.status_seq) {
-                    warn!(task = %info.id, %err, "task report not recorded; it may be sent again");
-                }
-                self.settle_report(info)
-            })
-            .collect()
+        if !owed.is_empty() {
+            self.outbox.carried.push(CarriedReports {
+                reports: owed.iter().map(|t| (t.id, t.status_seq)).collect(),
+                written,
+            });
+        }
+        owed.iter().map(|info| self.settle_report(info)).collect()
     }
 
     /// One line per task main delegated that is still in its assignee's
@@ -1158,13 +1157,6 @@ mod tests {
             }
         }
 
-        /// A control server's word on whether the answer was written.
-        fn written(ok: bool) -> oneshot::Receiver<bool> {
-            let (tx, rx) = oneshot::channel();
-            tx.send(ok).unwrap();
-            rx
-        }
-
         fn update(task: &str, report: Report) -> A2aCall {
             A2aCall::TaskUpdate(AssigneeReport {
                 task: task.into(),
@@ -1362,15 +1354,18 @@ mod tests {
             let (main, worker) = (p.main, p.worker);
             p.mux.main_panel_id = Some(main);
             let (tx, _rx) = oneshot::channel();
-            let (wrote, written) = oneshot::channel();
+            let (wrote, reply_written) = oneshot::channel();
             let call = send(Some(worker), message("do it", None), false);
-            p.mux.begin_a2a(Some(main), call, tx, written);
+            p.mux.begin_a2a(Some(main), call, tx, reply_written);
             let id = p.mux.tasks.all().next().unwrap().task.id;
             p.now(Some(worker), update(&id, Report::Completed));
-            assert!(p.mux.take_main_reports().is_empty(), "the reply carries it");
+            assert!(
+                p.mux.take_main_reports(written(true)).is_empty(),
+                "the reply carries it"
+            );
             wrote.send(false).unwrap();
             p.mux.settle_reply_reports();
-            let reports = p.mux.take_main_reports();
+            let reports = p.mux.take_main_reports(written(true));
             assert_eq!(reports.len(), 1, "unwritten: main is owed it");
             p.mux.shutdown();
         }
@@ -1736,7 +1731,7 @@ mod tests {
                 Some("ok\u{200b}"),
                 vec![artifact],
             );
-            let reports = mux.take_main_reports();
+            let reports = mux.take_main_reports(written(true));
             assert_eq!(reports.len(), 1);
             let text = &reports[0];
             assert!(text.contains("completed: ok\\u{200b}"), "{text}");
@@ -1959,6 +1954,54 @@ mod tests {
             mux.shutdown();
         }
 
+        /// A report main pulls or its Stop hook carries is told only once that
+        /// reply is written: one that was not stays owed and is carried again.
+        #[tokio::test]
+        async fn a_report_main_takes_is_told_only_once_its_reply_is_written() {
+            use crate::signal::StopDirective;
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let main = agent(&mut mux, "main");
+            mux.main_panel_id = Some(main);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::Panel(main), worker, "do it");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            report(
+                &mut mux,
+                task,
+                worker,
+                Report::Completed,
+                Some("done"),
+                Vec::new(),
+            );
+            let header = format!("[task {task} report from worker] completed: done");
+
+            let pulled = panel_text(mux.collect_workers(written(false)));
+            assert!(pulled.contains(&header), "{pulled}");
+            mux.settle_reply_reports();
+
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let signal = TurnSignal::now(
+                mux.session.id,
+                main,
+                TurnKind::Stop,
+                None,
+                serde_json::Value::Null,
+            );
+            mux.handle_signal_with_reply(signal, Some(tx));
+            let StopDirective::Deliver { reason, written } = rx
+                .try_recv()
+                .expect("the unwritten pull's report rides the hook");
+            assert!(reason.contains(&header), "{reason}");
+            mux.settle_reply_reports();
+            assert_eq!(mux.tasks.owed_reports().len(), 1, "not told until written");
+            written.send(true).unwrap();
+            mux.settle_reply_reports();
+            assert!(mux.tasks.owed_reports().is_empty(), "told once written");
+            mux.shutdown();
+        }
+
         /// Main's tools run as main; each settled report reaches main exactly
         /// once whichever path takes it — a pull, its Stop hook, or the push
         /// when it is idle — and running tasks are listed by the pull.
@@ -1984,7 +2027,7 @@ mod tests {
             );
             mux.poll_task_delivery();
             mux.poll_task_delivery();
-            let pulled = panel_text(mux.collect_workers());
+            let pulled = panel_text(mux.collect_workers(written(true)));
             assert!(pulled.contains("1 task(s) still running"), "{pulled}");
             assert!(
                 pulled.contains(&format!("task {task} → worker")),
@@ -2000,14 +2043,14 @@ mod tests {
                 Some("which branch?"),
                 Vec::new(),
             );
-            let pulled = panel_text(mux.collect_workers());
+            let pulled = panel_text(mux.collect_workers(written(true)));
             assert!(
                 pulled.contains(&format!(
                     "[task {task} report from worker] input required: which branch?"
                 )),
                 "{pulled}"
             );
-            let again = panel_text(mux.collect_workers());
+            let again = panel_text(mux.collect_workers(written(true)));
             assert!(!again.contains(&format!("[task {task}")), "{again}");
 
             // Hook reply.
@@ -2025,7 +2068,7 @@ mod tests {
                 Some("merged"),
                 Vec::new(),
             );
-            let hooked = mux.take_main_reports();
+            let hooked = mux.take_main_reports(written(true));
             assert_eq!(hooked.len(), 1);
             assert!(hooked[0].contains("completed: merged"), "{}", hooked[0]);
             mux.poll_task_delivery();
@@ -2058,7 +2101,10 @@ mod tests {
                 screen(&mut mux, main)
                     .contains(&format!("[task {next} report from worker] failed: no disk"))
             );
-            assert!(mux.take_main_reports().is_empty(), "taken by the push");
+            assert!(
+                mux.take_main_reports(written(true)).is_empty(),
+                "taken by the push"
+            );
 
             let listed = main_tool(&mut mux, "task_list", json!({"state": "completed"}));
             assert_eq!(listed["tasks"].as_array().unwrap().len(), 1, "{listed}");

@@ -691,7 +691,10 @@ impl Multiplexer {
     /// the readiness and the status see the *current* settle latch. Without it
     /// they would lag the panels by a tick — the event loop drains control
     /// requests before it polls watches.
-    pub(crate) fn collect_workers(&mut self) -> ControlResponse {
+    pub(crate) fn collect_workers(
+        &mut self,
+        written: tokio::sync::oneshot::Receiver<bool>,
+    ) -> ControlResponse {
         // Take the watches out so the owner poll can borrow `self`; the ones not
         // delivered here go back. Their panels stay `worker_watched` while out
         // (see `watched_in_flight`) — the backlog feed below re-prompts them from
@@ -720,7 +723,7 @@ impl Multiplexer {
         self.persist_watches();
         // The tasks main delegated: settle reports it is owed, then the ones
         // still running.
-        parts.extend(self.take_main_reports());
+        parts.extend(self.take_main_reports(written));
         let tasks = self.main_task_status();
 
         let mut sections = parts;
@@ -2470,7 +2473,7 @@ mod tests {
         arm(&mut mux, working, 600);
         arm(&mut mux, idle, 600);
 
-        match mux.collect_workers() {
+        match mux.collect_workers(written(true)) {
             ControlResponse::Panel { text } => {
                 // The idle worker is ready, so the pull delivers it inline...
                 assert!(
@@ -2497,7 +2500,7 @@ mod tests {
     async fn collect_workers_with_nothing_watched_is_not_an_error() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        match mux.collect_workers() {
+        match mux.collect_workers(written(true)) {
             ControlResponse::Panel { text } => {
                 assert!(text.contains("No workers"), "got: {text}");
             }
@@ -4172,7 +4175,7 @@ mod tests {
         );
 
         // The pull streams the settled worker to the poller instead.
-        let ControlResponse::Panel { text } = mux.collect_workers() else {
+        let ControlResponse::Panel { text } = mux.collect_workers(written(true)) else {
             panic!("a settled worker must answer with its report");
         };
         assert!(
@@ -4190,7 +4193,7 @@ mod tests {
             "a pulled worker's watch must be spent, not re-queued for the push",
         );
         mux.poll_worker_watches();
-        let ControlResponse::Panel { text } = mux.collect_workers() else {
+        let ControlResponse::Panel { text } = mux.collect_workers(written(true)) else {
             panic!("collect_workers always answers with text");
         };
         assert!(
@@ -4223,7 +4226,7 @@ mod tests {
         // Mid-turn: nothing to latch.
         mux.note_prompt_delivered(sub);
 
-        let ControlResponse::Panel { text } = mux.collect_workers() else {
+        let ControlResponse::Panel { text } = mux.collect_workers(written(true)) else {
             panic!("a live worker must answer with its status");
         };
         assert!(
@@ -4889,7 +4892,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         mux.handle_signal_with_reply(stop_signal(&mux, main), Some(tx));
 
-        let StopDirective::Deliver { reason } = rx.try_recv().expect("directive must be sent");
+        let StopDirective::Deliver { reason, .. } = rx.try_recv().expect("directive must be sent");
         assert!(
             reason.contains(&format!("panel {sub}")),
             "the directive carries the panel's streamed delivery: {reason}"
@@ -5110,7 +5113,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         mux.handle_signal_with_reply(stop_signal(&mux, main), Some(tx));
 
-        let StopDirective::Deliver { reason } = rx.try_recv().expect("directive must be sent");
+        let StopDirective::Deliver { reason, .. } = rx.try_recv().expect("directive must be sent");
         assert!(reason.contains("which schema?"), "first notice: {reason}");
         assert!(
             reason.contains("and which port?"),
@@ -5143,7 +5146,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         mux.handle_signal_with_reply(stop_signal(&mux, main), Some(tx));
 
-        let StopDirective::Deliver { reason } = rx.try_recv().expect("directive must be sent");
+        let StopDirective::Deliver { reason, .. } = rx.try_recv().expect("directive must be sent");
         let round_at = reason
             .find(&format!("panel {sub}"))
             .expect("round in reason");

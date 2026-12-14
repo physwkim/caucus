@@ -166,18 +166,23 @@ async fn handle_connection(stream: UnixStream, tx: mpsc::UnboundedSender<SignalE
                             // resolves its wait (fail-open to allow).
                             return;
                         }
-                        let reply = match tokio::time::timeout(HOOK_REPLY_WAIT, reply_rx).await {
-                            Ok(Ok(StopDirective::Deliver { reason })) => {
-                                SignalReply::Deliver { reason }
-                            }
-                            // Sender dropped (every non-deliver path in the
-                            // runtime) or the wait expired: allow.
-                            Ok(Err(_)) | Err(_) => SignalReply::Allow,
-                        };
+                        let (reply, written) =
+                            match tokio::time::timeout(HOOK_REPLY_WAIT, reply_rx).await {
+                                Ok(Ok(StopDirective::Deliver { reason, written })) => {
+                                    (SignalReply::Deliver { reason }, Some(written))
+                                }
+                                // Sender dropped (every non-deliver path in the
+                                // runtime) or the wait expired: allow.
+                                Ok(Err(_)) | Err(_) => (SignalReply::Allow, None),
+                            };
                         let mut out =
                             serde_json::to_string(&reply).expect("SignalReply serialises");
                         out.push('\n');
-                        if reader.get_mut().write_all(out.as_bytes()).await.is_err() {
+                        let sent = reader.get_mut().write_all(out.as_bytes()).await.is_ok();
+                        if let Some(written) = written {
+                            let _ = written.send(sent);
+                        }
+                        if !sent {
                             // Client gone (it timed out and exited): its half
                             // of the fail-open ladder already resolved.
                             return;
@@ -522,9 +527,11 @@ mod tests {
         let (event, reply) = server.signals().recv().await.expect("signal received");
         assert!(matches!(event, SignalEvent::Turn(sig) if sig.wants_reply));
         let sender = reply.expect("a wants_reply signal carries a reply slot");
+        let (written, was_written) = tokio::sync::oneshot::channel();
         sender
             .send(StopDirective::Deliver {
                 reason: "round 7 complete".into(),
+                written,
             })
             .expect("server holds the receiver");
 
@@ -534,6 +541,34 @@ mod tests {
             panic!("expected a deliver reply, got: {got}");
         };
         assert_eq!(reason, "round 7 complete");
+        assert_eq!(was_written.await, Ok(true));
+    }
+
+    /// A deliver directive learns that its line was not written when the
+    /// hook is gone before the server answers.
+    #[tokio::test]
+    async fn a_deliver_directive_learns_its_hook_was_gone() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("caucus.sock");
+        let mut server = SignalServer::bind(&sock).unwrap();
+
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        let line = wants_reply_line(SessionId::new(), PanelId::new());
+        stream.write_all(line.as_bytes()).await.unwrap();
+        stream.write_all(b"\n").await.unwrap();
+        let (_, reply) = server.signals().recv().await.expect("signal received");
+        drop(stream);
+        let (written, was_written) = tokio::sync::oneshot::channel();
+        reply
+            .expect("a wants_reply signal carries a reply slot")
+            .send(StopDirective::Deliver {
+                reason: "round 7 complete".into(),
+                written,
+            })
+            .expect("server holds the receiver");
+        assert_eq!(was_written.await, Ok(false));
     }
 
     /// Dropping the reply sender — the runtime's every non-deliver path — is

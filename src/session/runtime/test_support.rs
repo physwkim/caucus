@@ -71,3 +71,10 @@ pub(crate) fn menu_of(question: &str, labels: [&str; 2], cursor: usize) -> crate
         cursor,
     }
 }
+
+/// A server's word on whether a reply's line was written.
+pub(crate) fn written(ok: bool) -> tokio::sync::oneshot::Receiver<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(ok).unwrap();
+    rx
+}

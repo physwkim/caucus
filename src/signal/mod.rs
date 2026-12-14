@@ -386,6 +386,8 @@ pub enum StopDirective {
         /// The per-panel round deliveries and/or notices to inject
         /// (`Multiplexer::take_ready_round_deliveries`).
         reason: String,
+        /// Told whether the reply line reached the hook.
+        written: tokio::sync::oneshot::Sender<bool>,
     },
 }
 

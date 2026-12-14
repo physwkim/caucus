@@ -724,7 +724,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         mux.handle_unbound_signal(unbound_stop("conv-main", None, &cwd), Some(tx), None);
 
-        let StopDirective::Deliver { reason } = rx.try_recv().expect("directive must be sent");
+        let StopDirective::Deliver { reason, .. } = rx.try_recv().expect("directive must be sent");
         assert!(
             reason.contains("which API?"),
             "the queued notice rides the unbound reply: {reason}"

@@ -97,7 +97,10 @@ impl Multiplexer {
                 fallback_secs,
                 selection_hints,
             } => self.queue_tasks(panel, tasks, read_mode, fallback_secs, selection_hints),
-            ControlRequest::CollectWorkers => self.collect_workers(),
+            // Its settle reports are told only once its line is written.
+            ControlRequest::CollectWorkers => ControlResponse::error(
+                "collect_workers is answered only through the control socket",
+            ),
             ControlRequest::StopWatching { panel } => self.stop_watching(panel),
             ControlRequest::ReadMenu { panel } => match self.read_menu(panel) {
                 Ok(text) => ControlResponse::Panel { text },
@@ -206,6 +209,9 @@ impl Multiplexer {
                 } => self.begin_send_keys_if(panel, &text, enter, condition, reply),
                 ControlRequest::A2a { caller, call } => {
                     self.begin_a2a(caller, call, reply, written)
+                }
+                ControlRequest::CollectWorkers => {
+                    let _ = reply.send(self.collect_workers(written));
                 }
                 other => {
                     let response = self.execute_control(other);
