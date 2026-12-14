@@ -1453,11 +1453,11 @@ mod tests {
 
     /// On resume, a sub-host claude panel whose host connects without
     /// caucus's hooks is not started: it waits as for its host, its tasks
-    /// kept, and past [`HOOKS_WAIT`] its tasks are closed while it stays in
+    /// kept, and past `HOOKS_WAIT` its tasks are closed while it stays in
     /// the session record for a resume once they are installed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sub_host_claude_waits_a_bound_for_its_hosts_hooks_on_resume() {
-        use super::super::host_restore::{HOOKS_WAIT, HooksWait};
+        use super::super::host_restore::HooksWait;
         use crate::a2a::model::{Message, Part, Role, TaskState};
         use crate::a2a::store::Principal;
         let tmp = TempDir::new().unwrap();
@@ -1514,10 +1514,12 @@ mod tests {
         assert!(back.panels.is_empty());
         assert_eq!(back.tasks.get(&task).unwrap().state, TaskState::Submitted);
 
-        let HooksWait::Since(since) = back.hosts.restores[0].hooks else {
-            panic!("not waiting: {:?}", back.hosts.restores[0].hooks);
-        };
-        back.hosts.restores[0].hooks = HooksWait::Since(since - HOOKS_WAIT);
+        assert!(
+            matches!(back.hosts.restores[0].hooks, HooksWait::Until(_)),
+            "not waiting: {:?}",
+            back.hosts.restores[0].hooks
+        );
+        back.hosts.restores[0].hooks = HooksWait::Until(Instant::now());
         back.poll_host_restores();
         assert_eq!(back.hosts.restores[0].hooks, HooksWait::Over);
         assert!(back.panels.is_empty());

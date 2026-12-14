@@ -39,7 +39,7 @@ pub(super) struct HostRestore {
 
 /// How long a sub-host claude panel waits for its host's caucus hooks before
 /// its tasks are closed: the host reports them only as its link connects.
-pub(super) const HOOKS_WAIT: Duration = Duration::from_secs(60);
+const HOOKS_WAIT: Duration = Duration::from_secs(60);
 
 /// A sub-host claude panel's wait for its host's caucus hooks; each step is
 /// told once.
@@ -47,8 +47,8 @@ pub(super) const HOOKS_WAIT: Duration = Duration::from_secs(60);
 pub(super) enum HooksWait {
     /// They were never found missing.
     None,
-    /// They were found missing then.
-    Since(Instant),
+    /// They were found missing; it waits until then.
+    Until(Instant),
     /// Waited [`HOOKS_WAIT`]: its tasks are closed, and it stays in the
     /// session record for a resume once they are installed.
     Over,
@@ -171,9 +171,9 @@ impl Multiplexer {
             match restore.hooks {
                 HooksWait::None => {
                     warn!(host = %restore.host, role = %record.role, %why, "sub-host claude panel waits for caucus's hooks on its host");
-                    restore.hooks = HooksWait::Since(Instant::now());
+                    restore.hooks = HooksWait::Until(Instant::now() + HOOKS_WAIT);
                 }
-                HooksWait::Since(since) if since.elapsed() >= HOOKS_WAIT => {
+                HooksWait::Until(until) if Instant::now() >= until => {
                     let fate = format!(
                         "could not be restored on resume: on host {}: {why}, then resume again",
                         restore.host
@@ -184,7 +184,7 @@ impl Multiplexer {
                     }
                     restore.hooks = HooksWait::Over;
                 }
-                HooksWait::Since(_) | HooksWait::Over => {}
+                HooksWait::Until(_) | HooksWait::Over => {}
             }
             return Some(restore);
         }
