@@ -149,7 +149,7 @@ fn envelope(task: TaskId, sender: &str, body: &str) -> String {
     framed(format_args!("[task {task} from {}]", visible(sender)), body)
 }
 
-/// Why caucus fails a task whose envelope's line the user took.
+/// Why an envelope whose line the user took is not delivered.
 const TAKEN_LINE: &str = "the user took its line; not delivered";
 
 /// An envelope answered so is typed again without a warning: the panel was
@@ -338,8 +338,9 @@ impl Multiplexer {
     /// event-loop tick. An instruction counts as delivered only once its
     /// send is submitted; one refused (the panel was on a chooser, or main
     /// was not deliverable) is typed again on a later tick. One not
-    /// submitted (the user took its line) is never typed again: the user
-    /// may submit it themselves, so its task fails as not delivered.
+    /// submitted (the user took its line) is never typed again, as the user
+    /// may submit it themselves: a task's first instruction fails its task
+    /// as not delivered, and a later one is told its delegator.
     pub fn poll_task_delivery(&mut self) {
         self.settle_reply_reports();
         let answered: Vec<PanelId> = self.outbox.in_flight.keys().copied().collect();
@@ -359,6 +360,21 @@ impl Multiplexer {
                 (Some(ControlResponse::Ok), Sent::Instruction { task, upto }) => {
                     if let Err(err) = self.tasks.mark_delivered(task, upto) {
                         warn!(%task, %err, "task delivery not recorded; it will be sent again");
+                    }
+                }
+                (Some(ControlResponse::Unsubmitted { .. }), Sent::Instruction { task, upto })
+                    if upto > 1 =>
+                {
+                    warn!(%panel, %task, "the user took a follow-up envelope's line; not delivered");
+                    if let Err(err) = self.tasks.mark_delivered(task, upto) {
+                        warn!(%task, %err, "taken follow-up not recorded; it will be sent again");
+                    }
+                    if let Some(Principal::Panel(delegator)) =
+                        self.tasks.info(task).map(|info| info.delegator)
+                    {
+                        let body = format!("your message was not delivered: {TAKEN_LINE}.");
+                        self.outbox
+                            .notice(delegator, Notice::Told(envelope(task, "caucus", &body)));
                     }
                 }
                 (Some(ControlResponse::Unsubmitted { .. }), Sent::Instruction { task, .. }) => {
@@ -2116,6 +2132,52 @@ mod tests {
                 format!(
                     "\u{1b}[200~[task {task} from user] do it\n[caucus send {send}]\u{1b}[201~\r"
                 )
+            );
+            mux.shutdown();
+        }
+
+        /// A follow-up whose line the user takes is not typed again and does
+        /// not fail its task, which stands on what was delivered: its
+        /// delegating panel is told it was not delivered.
+        #[tokio::test]
+        async fn a_taken_follow_up_leaves_its_task_and_tells_its_delegator() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let log = tmp.path().join("input.bin");
+            let worker = logged_panel(&mut mux, &log);
+            let manifest = crate::agent::manifest::AgentManifest::new(
+                mux.session.id,
+                worker,
+                "worker",
+                "worker-1",
+                crate::role::spec::AgentCli::Claude,
+                None,
+            );
+            mux.manifests.insert(worker, manifest);
+            let delegator = PanelId::new();
+            let by = Principal::Panel(delegator);
+            let task = delegate_as(&mut mux, by, worker, "do it");
+            let first = mux.pump_until(|mux| {
+                deliver(mux);
+                mux.tasks.undelivered().is_empty()
+            });
+            assert!(first, "the first instruction was not delivered");
+
+            let raw = task.to_string();
+            let delta = mux.tasks.message(&raw, by, message("and this"), Utc::now());
+            mux.apply_task_delta(delta.unwrap());
+            mux.poll_task_delivery();
+            assert!(mux.submit_pending(worker));
+            user_types(&mut mux, worker);
+            deliver(&mut mux);
+
+            let info = mux.tasks.info(task).unwrap();
+            assert!(!info.state.is_terminal(), "{:?}", info.state);
+            assert!(mux.tasks.undelivered().is_empty(), "never typed again");
+            let told: Vec<_> = mux.outbox.notices[&delegator].iter().collect();
+            assert!(
+                matches!(told[..], [Notice::Told(text)] if text.contains(TAKEN_LINE)),
+                "{told:?}"
             );
             mux.shutdown();
         }
