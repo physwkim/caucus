@@ -391,6 +391,18 @@ pub enum StopDirective {
     },
 }
 
+/// Longest reply line, newline included, the hook client takes; past it the
+/// client gives up and allows (fail-open), so a longer deliver reaches no one.
+pub(crate) const MAX_REPLY_LINE_BYTES: usize = 256 * 1024;
+
+/// Whether a deliver reply with `reason` fits the hook client's line cap.
+pub(crate) fn deliver_fits(reason: &str) -> bool {
+    let reply = SignalReply::Deliver {
+        reason: reason.to_string(),
+    };
+    serde_json::to_string(&reply).is_ok_and(|line| line.len() < MAX_REPLY_LINE_BYTES)
+}
+
 /// One reply line on the signal socket, server → `caucus signal post`
 /// (`docs/design.md` §7.6). Internally tagged by `action` so a future action
 /// this binary does not know fails the parse — and the client treats a failed
@@ -426,6 +438,20 @@ fn extract_transcript_path(payload: &serde_json::Value) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A deliver fits while its line and newline are within the client's cap,
+    /// JSON escaping counted.
+    #[test]
+    fn a_deliver_fits_the_hook_line_cap() {
+        let frame = r#"{"action":"deliver","reason":""}"#.len();
+        let room = super::MAX_REPLY_LINE_BYTES - 1 - frame;
+        assert!(super::deliver_fits(&"a".repeat(room)));
+        assert!(!super::deliver_fits(&"a".repeat(room + 1)));
+        assert!(
+            !super::deliver_fits(&"\"".repeat(room / 2 + 1)),
+            "escaped quotes"
+        );
+    }
+
     use super::*;
 
     #[test]

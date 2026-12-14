@@ -478,10 +478,16 @@ impl Multiplexer {
             parts.extend(self.take_question_notice_texts());
             if !parts.is_empty() {
                 let reason = parts.join("\n\n");
-                match sender.send(StopDirective::Deliver { reason, written }) {
-                    Ok(()) => delivered_by_hook = true,
-                    Err(StopDirective::Deliver { reason, written }) => {
-                        keystroke_fallback = Some((reason, written));
+                // A reply past the hook's line cap would be dropped by the
+                // hook, so the payload goes by keystroke instead.
+                if !crate::signal::deliver_fits(&reason) {
+                    keystroke_fallback = Some((reason, written));
+                } else {
+                    match sender.send(StopDirective::Deliver { reason, written }) {
+                        Ok(()) => delivered_by_hook = true,
+                        Err(StopDirective::Deliver { reason, written }) => {
+                            keystroke_fallback = Some((reason, written));
+                        }
                     }
                 }
             }
@@ -536,14 +542,15 @@ impl Multiplexer {
             self.reopen_turn_after_hook_delivery(signal.panel_id);
         }
         if let Some((summary, written)) = keystroke_fallback {
-            // The receiver vanished after the liveness check: the round (if
-            // one was taken) is already completed and the notices are out of
-            // their queue, so this text is their only copy in flight. The
-            // panel just flipped Idle above, which is exactly the state the
-            // keystroke push delivers into.
+            // The hook could not carry the payload (its receiver vanished
+            // after the liveness check, or the reply is past its line cap):
+            // the round (if one was taken) is already completed and the
+            // notices are out of their queue, so this text is their only copy
+            // in flight. The panel just flipped Idle above, which is exactly
+            // the state the keystroke push delivers into.
             warn!(
                 panel = %signal.panel_id,
-                "hook reply receiver gone after payload was taken; delivering by keystroke"
+                "hook reply could not carry the payload taken; delivering by keystroke"
             );
             let typed =
                 crate::mcp::McpToolSurface::send_keys(self, signal.panel_id, &summary, true);

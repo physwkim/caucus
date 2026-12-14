@@ -2227,7 +2227,9 @@ status가 다시 빚이 된다. 맡긴 쪽이 스스로 취소한 CANCELED는 �
 타이핑 중인 하나는 건너뛴다. 맡긴 패널 자신의 blocking `SendMessage`가 그 status로 답을 받았으면 그것이
 보고다. 답(blocking 답, pull 답, hook 답)에 실린 보고는 그 답 줄이 실제로 쓰였을 때만 표시된다 — 제어
 서버는 `ControlJob::written`으로, signal 서버는 `StopDirective::Deliver`의 `written`으로 알린다(hook
-답이 keystroke fallback으로 가면 그 send의 결과). 쓰였는지 모르는 동안에는 표시도 envelope도 없고 다른
+답이 keystroke fallback으로 가면 그 send의 결과). hook 답 줄이 hook 클라이언트의 한도
+(`MAX_REPLY_LINE_BYTES`, 256 KiB)를 넘으면 hook은 그 줄을 버리므로, 그런 답은 보내지 않고 처음부터
+keystroke fallback으로 간다(`signal::deliver_fits`). 쓰였는지 모르는 동안에는 표시도 envelope도 없고 다른
 답도 그 보고를 가져가지 않는다. 쓰이지 않았으면(읽는 쪽이 이미 끊김) 보고는 빚으로 남아 다음 경로로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
 Task를 `task(s) still running`으로 함께 보여 준다. 정착하지 않은 Task를 맡은 패널이 `Working`이면 main은
 stranded가 아니다(§7.6의 nudge 대상에서 빠진다) — 그 보고가 깨우는 경로다.

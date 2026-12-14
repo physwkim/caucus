@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 
 use crate::session::id::{PanelId, SessionId};
 
+use super::MAX_REPLY_LINE_BYTES;
 use super::{
     AgentNote, CompactTrigger, LifecycleKind, LifecycleSignal, NoteKind, SignalReply, TurnKind,
     TurnSignal, UnboundSignal,
@@ -34,11 +35,6 @@ use super::{
 /// only fires when caucus is truly gone; far below Claude's hook timeout
 /// (600s default).
 const HOOK_REPLY_READ_TIMEOUT: Duration = Duration::from_millis(2500);
-
-/// Longest reply line the client will buffer before giving up (fail-open to
-/// allow). Reply lines are one small JSON object — a round summary teaser is
-/// ~1 KiB per panel — so the cap only guards a corrupted or hostile server.
-const MAX_REPLY_LINE_BYTES: usize = 256 * 1024;
 
 /// Run `caucus signal post`.
 ///

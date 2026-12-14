@@ -2243,6 +2243,43 @@ mod tests {
             mux.shutdown();
         }
 
+        /// Reports past the hook's line cap ride no hook reply, which the hook
+        /// would drop: they are typed into main, and told once typed.
+        #[tokio::test]
+        async fn reports_too_long_for_the_hook_are_typed_into_main() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let main = agent(&mut mux, "main");
+            mux.main_panel_id = Some(main);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::Panel(main), worker, "do it");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let long = "x".repeat(crate::signal::MAX_REPLY_LINE_BYTES);
+            report(
+                &mut mux,
+                task,
+                worker,
+                Report::Completed,
+                Some(&long),
+                Vec::new(),
+            );
+
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let signal = TurnSignal::now(
+                mux.session.id,
+                main,
+                TurnKind::Stop,
+                None,
+                serde_json::Value::Null,
+            );
+            mux.handle_signal_with_reply(signal, Some(tx));
+            assert!(rx.try_recv().is_err(), "no deliver directive");
+            mux.settle_reply_reports();
+            assert!(mux.tasks.owed_reports().is_empty(), "told once typed");
+            mux.shutdown();
+        }
+
         /// Main's tools run as main; each settled report reaches main exactly
         /// once whichever path takes it — a pull, its Stop hook, or the push
         /// when it is idle — and running tasks are listed by the pull.
