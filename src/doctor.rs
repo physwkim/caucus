@@ -741,8 +741,29 @@ pub fn signal_selftest(hook_command: &str) -> Check {
 
 /// The fallible body of [`signal_selftest`], separated so the socket file is
 /// cleaned up on every exit path of the caller.
+/// Whether the hook wrote anything on `conn`, accepted from the selftest's
+/// listener, within [`SELFTEST_DEADLINE`]. On macOS and the BSDs an accepted
+/// socket inherits the listener's `O_NONBLOCK` (Linux's does not), so it is
+/// made blocking first: else a read before the hook has written fails at once.
+fn hook_posted(mut conn: std::os::unix::net::UnixStream) -> bool {
+    use std::io::Read;
+    let _ = conn.set_nonblocking(false);
+    let _ = conn.set_read_timeout(Some(SELFTEST_DEADLINE));
+    let mut buf = [0u8; 1];
+    // Retry on EINTR rather than reporting a false "hook did not post": a
+    // signal interrupting this probe read is not evidence the hook stayed
+    // silent. Same handling as the production reply read in `signal::post`.
+    loop {
+        match conn.read(&mut buf) {
+            Ok(n) => break n > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+    }
+}
+
 fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     let listener = std::os::unix::net::UnixListener::bind(sock)
         .map_err(|e| format!("cannot bind a test socket at {}: {e}", sock.display()))?;
@@ -781,22 +802,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     let mut exited_at: Option<std::time::Instant> = None;
     let received = loop {
         match listener.accept() {
-            Ok((mut conn, _)) => {
-                let _ = conn.set_read_timeout(Some(SELFTEST_DEADLINE));
-                let mut buf = [0u8; 1];
-                // Retry on EINTR rather than reporting a false "hook did not
-                // post": a signal interrupting this probe read is not evidence
-                // the hook stayed silent. Same handling as the production reply
-                // read in `signal::post`.
-                let got = loop {
-                    match conn.read(&mut buf) {
-                        Ok(n) => break n > 0,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break false,
-                    }
-                };
-                break got;
-            }
+            Ok((conn, _)) => break hook_posted(conn),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
@@ -879,6 +885,22 @@ mod tests {
     #[test]
     fn hook_program_resolves_accepts_an_executable_path() {
         assert!(hook_program_resolves("/bin/sh").is_some());
+    }
+
+    /// An accepted connection that is non-blocking (as macOS hands one out
+    /// from a non-blocking listener) still waits for a hook that writes
+    /// after the accept.
+    #[test]
+    fn a_non_blocking_connection_waits_for_the_hooks_post() {
+        use std::io::Write;
+        let (conn, mut hook) = std::os::unix::net::UnixStream::pair().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            hook.write_all(b"{}").unwrap();
+        });
+        assert!(hook_posted(conn));
+        writer.join().unwrap();
     }
 
     #[test]
