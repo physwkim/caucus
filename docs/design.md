@@ -1173,8 +1173,10 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   Stop이 없다.
 - transcript의 `queue-operation` 기록(`enqueue` / `remove` / `dequeue` /
   `popAll`)에서, Stop hook 시점의 enqueue − remove − dequeue(popAll은 0으로)는
-  다음 턴이 따를 때 정확히 0보다 크다. claude는 턴 종료 후의 drain을 Stop hook이
-  끝난 뒤 쓰기 때문이다. 9/9 Stop에서 맞았다(Stop 70ms 전에 넣은 경우 포함).
+  다음 턴이 따를 때 0보다 크다. claude는 턴 종료 후의 drain을 Stop hook이 끝난
+  뒤 쓰기 때문이다. 9/9 Stop에서 맞았다(Stop 70ms 전에 넣은 경우 포함). 단 claude는
+  기록을 만든 뒤 100–117ms 지나서야 디스크에 쓴다(실측 세 번) — 그보다 Stop에 가깝게
+  들어간 프롬프트는 Stop hook이 보지 못한다(실측: 3ms 전).
 
 **규칙**: 패널 자신의 claude(§7.10의 `Nested`가 아닌)의 제출 신호가 처음 오면
 그 패널은 hook으로 옮긴다(`submit_hooked`). 그때부터:
@@ -1209,6 +1211,13 @@ I-9의 `\r` 카운터 그대로다. env 없는 Stop(§7.8)이 hook 패널로 해
   않는다. caucus send의 `!` 줄은 paste가 턴을 연다.
 - 프롬프트가 신호 한 줄에 담기지 않을 만큼 길면(JSON으로 768 KiB 초과) 텍스트
   없이 오고, 그 패널의 모든 미결 send에 묶인다.
+- Stop 전 ~100ms 안에 큐에 들어간 프롬프트는 transcript에 아직 없어 Stop이 0을
+  싣는다. 그 제출 신호가 Stop보다 늦게 caucus에 닿으면 제출이 턴을 다시 열어 맞게
+  끝나지만, 먼저 닿았으면 패널은 `Idle`이 되고 그 프롬프트의 턴은 잡히지 않는다
+  (watch가 앞 턴 출력으로 정착한다).
+- `list_panels`의 상태는 manifest의 lane event에서 나오고 Stop마다
+  `TurnCompleted`가 기록되므로, 큐에 있던 프롬프트의 턴 동안에도 `idle`로 보인다.
+  watch가 보는 패널 상태는 `Working`이다. 카운터 경로도 같다.
 
 ---
 
