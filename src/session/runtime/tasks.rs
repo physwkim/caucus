@@ -21,6 +21,7 @@ use crate::a2a::model::{
 use crate::a2a::store::{AssigneeReport, Delta, Principal, TaskError, TaskId, TaskInfo};
 use crate::agent::lane_event::LaneEventKind;
 use crate::mcp::protocol::{A2aCall, ControlResponse, ErrorCode, SendCondition};
+use crate::panel::lifecycle::PanelState;
 use crate::role::spec::ReportsVia;
 use crate::session::id::PanelId;
 use crate::signal::TaskReportSignal;
@@ -344,13 +345,13 @@ impl Multiplexer {
         }
 
         if self.outbox.instructions_pending {
-            // An assignee not on screen (a sub-host panel whose host has
-            // not linked) is skipped, as a delegator is for reports; it is
-            // looked up again when it joins.
+            // An assignee that cannot take an envelope is skipped, as a
+            // delegator is for reports; it is looked up again when a panel
+            // joins or tasks move to a new id.
             let mut pending = false;
             let mut first: HashSet<PanelId> = HashSet::new();
             for next in self.tasks.undelivered() {
-                if !self.panels.iter().any(|p| p.id == next.tenant) {
+                if !self.takes_envelopes(next.tenant) {
                     continue;
                 }
                 pending = true;
@@ -385,7 +386,7 @@ impl Multiplexer {
                 let Principal::Panel(delegator) = info.delegator else {
                     continue;
                 };
-                if !self.panels.iter().any(|p| p.id == delegator) {
+                if !self.takes_envelopes(delegator) {
                     continue;
                 }
                 pending = true;
@@ -413,7 +414,7 @@ impl Multiplexer {
 
         let waiting: Vec<PanelId> = self.outbox.notices.keys().copied().collect();
         for panel in waiting {
-            if !self.panels.iter().any(|p| p.id == panel) {
+            if !self.takes_envelopes(panel) {
                 self.outbox.notices.remove(&panel);
                 continue;
             }
@@ -431,6 +432,16 @@ impl Multiplexer {
             self.send_envelope(panel, text.clone(), Sent::Notice(text));
         }
         self.outbox.notices.retain(|_, queue| !queue.is_empty());
+    }
+
+    /// Whether `panel` is on screen with its agent running. A panel not on
+    /// screen (a sub-host panel whose host has not linked) may join later;
+    /// an exited one never runs again under its id, since a restart is a new
+    /// panel its tasks move to. Neither is sent envelopes or new tasks.
+    fn takes_envelopes(&self, panel: PanelId) -> bool {
+        self.panels
+            .iter()
+            .any(|p| p.id == panel && p.state() != PanelState::Exited)
     }
 
     /// Whether an envelope may be typed into `panel` now, beyond the send's
@@ -823,8 +834,13 @@ impl Multiplexer {
                 "`tenant` is required: the id of the panel to address",
             )
         })?;
-        if self.panels.iter().any(|p| p.id == panel) {
+        if self.takes_envelopes(panel) {
             Ok(panel)
+        } else if self.panels.iter().any(|p| p.id == panel) {
+            Err(Refusal::new(
+                ErrorCode::InvalidRequest,
+                format!("tenant {panel} has exited; restart it to hand it work"),
+            ))
         } else {
             Err(Refusal::new(
                 ErrorCode::InvalidRequest,
@@ -1513,7 +1529,6 @@ mod tests {
         use super::*;
         use crate::a2a::store::{NewArtifact, Report};
         use crate::agent::lane_event::LaneEventKind;
-        use crate::panel::lifecycle::PanelState;
         use crate::signal::{TurnKind, TurnSignal};
         use serde_json::json;
         use std::time::Duration;
@@ -1846,6 +1861,38 @@ mod tests {
             mux.install_panel(away, manifest, None);
             mux.poll_task_delivery();
             assert!(screen(&mut mux, away_id).contains(&format!("[task {task} from user] do it")));
+            mux.shutdown();
+        }
+
+        /// An exited assignee takes no new task, and the instruction of one it
+        /// held is neither retried nor warned about each tick; once its
+        /// tasks move to the restarted panel, it is typed in there.
+        #[tokio::test]
+        async fn an_exited_assignee_waits_for_its_restart() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            let panel = mux.panels.iter_mut().find(|p| p.id == worker).unwrap();
+            crate::panel::lifecycle::transition(panel, PanelState::Exited).unwrap();
+            for _ in 0..3 {
+                mux.poll_task_delivery();
+            }
+            assert!(!mux.outbox.in_flight.contains_key(&worker), "nothing sent");
+            assert!(!mux.outbox.instructions_pending, "nothing to look for");
+            let refused = mux.live_tenant(Some(&worker.to_string())).unwrap_err();
+            assert!(
+                refused.message.contains("has exited"),
+                "{}",
+                refused.message
+            );
+
+            let restarted = agent(&mut mux, "worker");
+            mux.rebind_tasks(Some(worker), restarted);
+            mux.poll_task_delivery();
+            assert!(
+                screen(&mut mux, restarted).contains(&format!("[task {task} from user] do it"))
+            );
             mux.shutdown();
         }
 
