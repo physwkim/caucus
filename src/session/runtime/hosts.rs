@@ -554,7 +554,8 @@ impl Multiplexer {
         if source.is_none()
             && let Some(panel) = panel
         {
-            event.set_entered(self.entered_here(panel, event.fired_ns()));
+            let edge = event.enter_edge();
+            event.set_entered(self.entered_here(panel, event.fired_ns(), edge));
         }
         match event {
             SignalEvent::Turn(signal) => self.handle_bound_signal(signal, reply),

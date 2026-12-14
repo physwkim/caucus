@@ -147,7 +147,7 @@ impl Multiplexer {
             return;
         };
         let entered = match source {
-            None => self.entered_here(panel_id, sig.fired_ns),
+            None => self.entered_here(panel_id, sig.fired_ns, crate::pty::EnterEdge::Written),
             Some(_) => sig.entered,
         };
         let kind = match sig.kind {

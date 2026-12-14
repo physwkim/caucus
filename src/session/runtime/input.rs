@@ -6,9 +6,7 @@ use crate::agent::provenance::{self, LaneCommitProvenance};
 use crate::input::CaucusCommand;
 use crate::panel::lifecycle::{self, PanelState};
 use crate::session::id::SendId;
-use crate::signal::{
-    AgentNote, CompactTrigger, LifecycleKind, LifecycleSignal, NoteKind, TurnSignal,
-};
+use crate::signal::{AgentNote, LifecycleSignal, NoteKind, TurnSignal};
 use crate::term::ScreenActivity;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -640,20 +638,10 @@ impl Multiplexer {
     /// (re)launch, not a local-command completion — ignored.
     pub fn handle_lifecycle(&mut self, sig: LifecycleSignal) {
         self.hook_came(sig.panel_id, &[], sig.entered);
-        match sig.kind {
-            LifecycleKind::PostCompact {
-                trigger: CompactTrigger::Manual,
-            } => self.close_local_command(sig.panel_id, "/compact"),
-            LifecycleKind::PostCompact {
-                trigger: CompactTrigger::Auto,
-            } => {}
-            LifecycleKind::SessionStart { ref source } => {
-                if source == "clear" {
-                    self.close_local_command(sig.panel_id, "/clear");
-                }
-            }
-            // Taken by `handle_bound_lifecycle`, which proves it the panel's own.
-            LifecycleKind::PromptSubmit { .. } => {}
+        // A submit is taken by `handle_bound_lifecycle`, which proves it the
+        // panel's own.
+        if let Some(command) = sig.kind.ends_command() {
+            self.close_local_command(sig.panel_id, command);
         }
     }
 
@@ -1240,6 +1228,7 @@ mod tests {
     use super::*;
     use crate::session::id::PanelId;
     use crate::session::runtime::test_support::*;
+    use crate::signal::{CompactTrigger, LifecycleKind};
     use tempfile::TempDir;
 
     /// A submitted prompt to the main panel clears the compose hold so a stale
@@ -1780,7 +1769,9 @@ mod tests {
             let pty = &self.panels.iter().find(|p| p.id == panel).unwrap().pty;
             let end = pty.input_end();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while pty.entered_before(crate::signal::mono_ns()) != Some(end) {
+            while pty.entered_before(crate::signal::mono_ns(), crate::pty::EnterEdge::Written)
+                != Some(end)
+            {
                 assert!(Instant::now() < deadline, "the Enter was never written");
                 std::thread::sleep(Duration::from_millis(1));
             }

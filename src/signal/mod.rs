@@ -298,6 +298,22 @@ pub enum LifecycleKind {
     },
 }
 
+impl LifecycleKind {
+    /// The local command this hook ends: a manual compaction ends
+    /// `/compact`, and a `SessionStart` of a clear ends `/clear`. An
+    /// automatic compaction runs inside a turn and ends nothing; every other
+    /// `SessionStart` source is a (re)launch.
+    pub fn ends_command(&self) -> Option<&'static str> {
+        match self {
+            Self::PostCompact {
+                trigger: CompactTrigger::Manual,
+            } => Some("/compact"),
+            Self::SessionStart { source } if source == "clear" => Some("/clear"),
+            _ => None,
+        }
+    }
+}
+
 /// One session-lifecycle signal, posted by the `PostCompact` / `SessionStart`
 /// / `UserPromptSubmit` hooks to the caucus socket (`docs/design.md` §7). Not
 /// a turn boundary by itself: the runtime (`Multiplexer::handle_lifecycle`)
@@ -381,6 +397,17 @@ impl SignalEvent {
             Self::Unbound(s) => s.fired_ns,
             Self::Lifecycle(s) => s.fired_ns,
             Self::Note(_) | Self::TaskReport(_) => None,
+        }
+    }
+
+    /// Which time of an Enter its hook is measured against: the hook a
+    /// local command ends with may be set off by the command's own Enter
+    /// while that is still being written; any other is after an Enter only
+    /// once it was written.
+    pub(crate) fn enter_edge(&self) -> crate::pty::EnterEdge {
+        match self {
+            Self::Lifecycle(s) if s.kind.ends_command().is_some() => crate::pty::EnterEdge::Begun,
+            _ => crate::pty::EnterEdge::Written,
         }
     }
 

@@ -673,9 +673,13 @@ attachment의 marker 줄에서. 하나도 없거나 읽지 못했으면 필드�
 `fired_ns`: hook이 발화한 때, 그 머신의 monotonic clock(`signal::mono_ns`) 나노초 —
 `caucus signal post`가 무엇을 읽기 전에 찍는다. 그 머신에서만 비교하고, 시각을 다른
 머신으로 옮기지 않는다. 패널이 도는 머신의 PTY writer는 `\r`을 실은 쓰기마다 그 쓰기가
-끝난 입력 offset(spawn부터 센 바이트)과 쓰기 직전의 시각을 같은 clock으로 찍어 두고
-(`pty::EnterLog`), 신호가 오면 그 머신이 `fired_ns` 전에 쓴 마지막 Enter의 offset을
-답한다(`entered`). 로컬 패널은 main이 `ingest_signal`에서, 서브호스트 패널은 그 daemon이
+끝난 입력 offset(spawn부터 센 바이트)과, 쓰기가 시작한 시각과 끝난 시각을 같은 clock으로
+찍어 두고(`pty::EnterLog`), 신호가 오면 그 머신이 `fired_ns` 전에 쓴 마지막 Enter의
+offset을 답한다(`entered`). 어느 시각에 대는지는 hook 종류가 정한다
+(`SignalEvent::enter_edge`): 로컬 커맨드가 끝나며 내는 hook(수동 `PostCompact`,
+`clear`의 `SessionStart` — `LifecycleKind::ends_command`)은 그 커맨드의 Enter 자체가
+쓰기가 끝나기 전에 일으킬 수 있으므로 시작 시각에, 다른 hook은 끝난 시각에 댄다 — 그래서
+그 Enter를 쓰는 동안 발화한 앞 턴의 Stop은 그 뒤로 읽히지 않는다. 로컬 패널은 main이 `ingest_signal`에서, 서브호스트 패널은 그 daemon이
 신호를 받을 때 정해 `DaemonFrame::Signal.entered`(링크 프로토콜 9)로 보낸다. main은
 offset만 비교한다. 패널을 모르는 unbound 신호는 서브호스트에서 `entered`가 없다. 구버전
 poster의 줄에는 `fired_ns`가 없다. lifecycle·unbound 신호도 같은 필드를 싣는다.

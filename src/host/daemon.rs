@@ -1108,7 +1108,7 @@ impl Daemon {
         let entered = target
             .and_then(|(_, panel)| self.panels.get(&panel)?.pty.as_ref())
             .zip(event.fired_ns())
-            .and_then(|(pty, fired)| pty.entered_before(fired));
+            .and_then(|(pty, fired)| pty.entered_before(fired, event.enter_edge()));
         let line = match serde_json::to_string(event) {
             Ok(line) => (line, entered),
             Err(err) => {

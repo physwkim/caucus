@@ -805,10 +805,16 @@ impl Multiplexer {
     }
 
     /// The input offset past the last Enter this machine wrote to `panel`
-    /// before a hook of its fired at `fired_ns`, on this machine's clock.
-    pub(super) fn entered_here(&self, panel: PanelId, fired_ns: Option<u64>) -> Option<u64> {
+    /// whose `edge` came before a hook of its fired at `fired_ns`, on this
+    /// machine's clock ([`crate::signal::SignalEvent::enter_edge`]).
+    pub(super) fn entered_here(
+        &self,
+        panel: PanelId,
+        fired_ns: Option<u64>,
+        edge: crate::pty::EnterEdge,
+    ) -> Option<u64> {
         let p = self.panels.iter().find(|p| p.id == panel)?;
-        p.pty.entered_before(fired_ns?)
+        p.pty.entered_before(fired_ns?, edge)
     }
 
     /// A hook of `panel`'s claude came, a submit naming the marked sends

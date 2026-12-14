@@ -144,35 +144,74 @@ pub enum PtyError {
     WriterFull,
 }
 
-/// When the writes that hold a `\r` began to reach a PTY, on this machine's
-/// monotonic clock ([`crate::signal::mono_ns`]): the machine a panel runs on
-/// tells by them whether a hook fired after an Enter, comparing times only
-/// of its own.
+/// When the writes that hold a `\r` began and ended reaching a PTY, on this
+/// machine's monotonic clock ([`crate::signal::mono_ns`]): the machine a
+/// panel runs on tells by them whether a hook fired after an Enter,
+/// comparing times only of its own.
 #[derive(Debug, Default)]
 pub(crate) struct EnterLog {
-    /// The latest such writes, oldest first: the input offset past each and
-    /// when it was written.
-    recent: VecDeque<(u64, u64)>,
+    /// The latest such writes, oldest first.
+    recent: VecDeque<Enter>,
     /// The newest one `recent` let go.
-    dropped: Option<(u64, u64)>,
+    dropped: Option<Enter>,
+}
+
+/// One write holding a `\r`.
+#[derive(Debug, Clone, Copy)]
+struct Enter {
+    /// The input offset past it.
+    end: u64,
+    /// When it began.
+    began: u64,
+    /// When it ended; `None` while it runs.
+    written: Option<u64>,
+}
+
+/// Which time of an Enter a hook is measured against ([`EnterLog::before`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnterEdge {
+    /// Its write began: for the hook a local command ends with, which the
+    /// command's own Enter may set off before its write returns.
+    Begun,
+    /// Its write ended: for any other hook, so one that fired while the
+    /// Enter was being written is not taken as after it.
+    Written,
 }
 
 impl EnterLog {
     const KEPT: usize = 64;
 
-    fn record(&mut self, end: u64, at: u64) {
+    fn begin(&mut self, end: u64, at: u64) {
         if self.recent.len() == Self::KEPT {
             self.dropped = self.recent.pop_front();
         }
-        self.recent.push_back((end, at));
+        self.recent.push_back(Enter {
+            end,
+            began: at,
+            written: None,
+        });
     }
 
-    /// The input offset past the last Enter written before `fired`: `0`
-    /// when none was, `None` when that is older than the log keeps.
-    pub(crate) fn before(&self, fired: u64) -> Option<u64> {
+    fn written(&mut self, end: u64, at: u64) {
+        if let Some(enter) = self.recent.back_mut().filter(|e| e.end == end) {
+            enter.written = Some(at);
+        }
+    }
+
+    /// The input offset past the last Enter whose `edge` came before
+    /// `fired`: `0` when none did, `None` when that is older than the log
+    /// keeps.
+    pub(crate) fn before(&self, fired: u64, edge: EnterEdge) -> Option<u64> {
+        let at = |e: &Enter| match edge {
+            EnterEdge::Begun => Some(e.began),
+            EnterEdge::Written => e.written,
+        };
         let last = self.recent.iter().rev().chain(&self.dropped);
-        match last.into_iter().find(|&&(_, at)| at < fired) {
-            Some(&(end, _)) => Some(end),
+        match last
+            .into_iter()
+            .find(|e| at(e).is_some_and(|at| at < fired))
+        {
+            Some(e) => Some(e.end),
             None => self.dropped.is_none().then_some(0),
         }
     }
@@ -204,7 +243,7 @@ pub struct LocalPty {
     writer_tx: Option<SyncSender<(Vec<u8>, u64)>>,
     /// The input offset past the last byte queued, counted from the spawn.
     input_end: u64,
-    /// The Enters the writer thread wrote, as it wrote them.
+    /// The Enters the writer thread writes, as it begins and ends each.
     enters: Arc<Mutex<EnterLog>>,
     /// Receiving end of the reader thread's channel; `read` drains it.
     /// `None` after `kill` drops it: dropping the receiver makes a reader thread
@@ -317,15 +356,15 @@ impl LocalPty {
             .name("caucus-pty-writer".to_string())
             .spawn(move || {
                 while let Ok((chunk, end)) = writer_rx.recv() {
-                    // Logged before it is written, so no hook it causes can
-                    // fire, nor anyone ask, before the log holds it.
-                    if chunk.contains(&b'\r')
-                        && let Ok(mut log) = log.lock()
-                    {
-                        log.record(end, crate::signal::mono_ns());
+                    let enter = chunk.contains(&b'\r');
+                    if enter && let Ok(mut log) = log.lock() {
+                        log.begin(end, crate::signal::mono_ns());
                     }
                     if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
                         break;
+                    }
+                    if enter && let Ok(mut log) = log.lock() {
+                        log.written(end, crate::signal::mono_ns());
                     }
                 }
             })
@@ -407,10 +446,11 @@ impl LocalPty {
         self.input_end
     }
 
-    /// The input offset past the last Enter this machine wrote before a hook
-    /// fired at `fired_ns` on its clock ([`EnterLog::before`]).
-    pub(crate) fn entered_before(&self, fired_ns: u64) -> Option<u64> {
-        self.enters.lock().ok()?.before(fired_ns)
+    /// The input offset past the last Enter this machine wrote whose `edge`
+    /// came before a hook fired at `fired_ns` on its clock
+    /// ([`EnterLog::before`]).
+    pub(crate) fn entered_before(&self, fired_ns: u64, edge: EnterEdge) -> Option<u64> {
+        self.enters.lock().ok()?.before(fired_ns, edge)
     }
 
     /// Whether the child agent process is still running.
@@ -620,9 +660,9 @@ impl Pty {
 
     /// [`LocalPty::entered_before`] of a panel on this machine. A sub-host's
     /// is told by its host with the signal, never worked out here.
-    pub(crate) fn entered_before(&self, fired_ns: u64) -> Option<u64> {
+    pub(crate) fn entered_before(&self, fired_ns: u64, edge: EnterEdge) -> Option<u64> {
         match self {
-            Pty::Local(local) => local.entered_before(fired_ns),
+            Pty::Local(local) => local.entered_before(fired_ns, edge),
             Pty::Remote(_) => None,
         }
     }
@@ -661,30 +701,60 @@ impl Pty {
 mod tests {
     use super::*;
 
-    /// The log answers with the offset past the last Enter written strictly
-    /// before the fire time: none yet is offset 0, and a time older than
-    /// the Enters it still keeps is not known.
+    /// The log answers with the offset past the last Enter whose asked-for
+    /// edge came strictly before the fire time: none yet is offset 0, an
+    /// Enter still being written has begun but not ended, and a time older
+    /// than the Enters it still keeps is not known.
     #[test]
     fn an_enter_log_answers_by_the_last_enter_before_the_fire() {
+        let (begun, written) = (EnterEdge::Begun, EnterEdge::Written);
         let mut log = EnterLog::default();
-        assert_eq!(log.before(5), Some(0));
-        log.record(10, 100);
-        log.record(20, 200);
-        assert_eq!(log.before(100), Some(0));
-        assert_eq!(log.before(150), Some(10));
-        assert_eq!(log.before(201), Some(20));
+        assert_eq!(log.before(5, written), Some(0));
+        log.begin(10, 100);
+        log.written(10, 110);
+        log.begin(20, 200);
+        assert_eq!(log.before(100, begun), Some(0));
+        assert_eq!(log.before(105, begun), Some(10));
+        assert_eq!(log.before(105, written), Some(0));
+        assert_eq!(log.before(250, begun), Some(20));
+        assert_eq!(log.before(250, written), Some(10), "20 is still written");
+        log.written(20, 260);
+        assert_eq!(log.before(261, written), Some(20));
         for n in 0..EnterLog::KEPT as u64 - 1 {
-            log.record(30 + n, 300 + n);
+            log.begin(30 + n, 300 + n);
+            log.written(30 + n, 300 + n);
         }
-        assert_eq!(log.before(150), Some(10), "the one let go still answers");
-        assert_eq!(log.before(50), None, "older than the log keeps");
+        assert_eq!(log.before(150, begun), Some(10), "the one let go answers");
+        assert_eq!(log.before(50, begun), None, "older than the log keeps");
     }
     use std::time::{Duration, Instant};
 
-    /// An Enter is in the log as soon as its write begins: one held up by a
-    /// child that reads nothing yet is there all the while.
+    /// While a child that reads nothing yet holds an Enter's write up, the
+    /// hook a local command ends with counts it, as that Enter may be what
+    /// set it off; a Stop does not, being of the turn before, until the
+    /// write is done.
     #[test]
-    fn an_enter_is_logged_before_its_write() {
+    fn only_a_commands_own_hook_counts_an_enter_still_being_written() {
+        use crate::session::id::{PanelId, SessionId};
+        use crate::signal::{
+            CompactTrigger, LifecycleKind, LifecycleSignal, SignalEvent, TurnKind, TurnSignal,
+        };
+        let (session, panel) = (SessionId::new(), PanelId::new());
+        let compacted = SignalEvent::Lifecycle(LifecycleSignal::now(
+            session,
+            panel,
+            LifecycleKind::PostCompact {
+                trigger: CompactTrigger::Manual,
+            },
+            serde_json::Value::Null,
+        ));
+        let stop = SignalEvent::Turn(TurnSignal::now(
+            session,
+            panel,
+            TurnKind::Stop,
+            None,
+            serde_json::Value::Null,
+        ));
         let size = 1 << 20;
         let mut cmd = PtyCommand::new("/bin/sh");
         cmd.args = vec![
@@ -701,9 +771,12 @@ mod tests {
         chunk.push(b'\r');
         pty.write(&chunk).unwrap();
         let end = chunk.len() as u64;
+        let at = |pty: &Pty, hook: &SignalEvent| {
+            pty.entered_before(crate::signal::mono_ns(), hook.enter_edge())
+        };
         let deadline = Instant::now() + Duration::from_millis(500);
-        let logged = loop {
-            if pty.entered_before(crate::signal::mono_ns()) == Some(end) {
+        let begun = loop {
+            if at(&pty, &compacted) == Some(end) {
                 break true;
             }
             if Instant::now() >= deadline {
@@ -711,9 +784,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
+        let stop_during = at(&pty, &stop);
         drain_until(&mut pty, "drained");
+        let stop_after = at(&pty, &stop);
         pty.kill().unwrap();
-        assert!(logged, "not logged while its write waits");
+        assert!(begun, "its command's hook did not count it while written");
+        assert_eq!(stop_during, Some(0), "a Stop counted it while written");
+        assert_eq!(stop_after, Some(end));
     }
 
     #[test]

@@ -271,8 +271,10 @@ pub(crate) enum Event {
     },
     /// A hook of the panel's claude came: a submit naming the marked sends
     /// it took (`submitted`), a Stop, or a lifecycle hook. It fired once the
-    /// input up to `entered` was written, as the machine the panel runs on
-    /// told it; its claude is past a local command whose `\r` that covers.
+    /// input up to `entered` was written, or for the hook a local command
+    /// ends with, began to be, as the machine the panel runs on told it
+    /// ([`crate::signal::SignalEvent::enter_edge`]); its claude is past a
+    /// local command whose `\r` that covers.
     Hook {
         submitted: Vec<SendId>,
         entered: Option<u64>,
