@@ -244,7 +244,7 @@ fn hook_claude() -> Option<HookClaude> {
 
 /// The claude `pid`, read while it is running one of its hooks.
 pub(crate) fn claude_of(pid: u32) -> HookClaude {
-    let started_by = birth_env(pid).map(|env| {
+    let started_by = birth_env(pid).filter(|env| !env.is_empty()).map(|env| {
         env.split(|&b| b == 0)
             .take_while(|var| !var.is_empty())
             .find_map(|var| var.strip_prefix(b"CLAUDE_PID="))
@@ -795,6 +795,21 @@ mod tests {
             ]
         );
         assert_eq!(claude_of(u32::MAX).started_by, None, "no such process");
+    }
+
+    /// An empty birth environment proves nothing about where a claude came
+    /// from.
+    #[test]
+    fn an_empty_birth_environment_is_no_evidence() {
+        let mut bare = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .env_clear()
+            .spawn()
+            .unwrap();
+        let started_by = claude_of(bare.id()).started_by;
+        bare.kill().unwrap();
+        bare.wait().unwrap();
+        assert_eq!(started_by, None);
     }
 
     #[test]

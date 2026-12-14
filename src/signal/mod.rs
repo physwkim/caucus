@@ -444,7 +444,7 @@ pub struct HookClaude {
     /// Its pid: the `CLAUDE_PID` Claude Code gives its hooks.
     pub pid: u32,
     /// What started it, read from the environment it was born with. `None`
-    /// when that environment could not be read.
+    /// when that environment could not be read or was empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<StartedBy>,
 }
