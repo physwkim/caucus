@@ -610,7 +610,7 @@ mod tests {
     use crate::session::id::AgentId;
     use crate::session::record::SessionRecord;
     use crate::session::runtime::test_support::*;
-    use crate::signal::{TurnKind, TurnSignal, UnboundSignal};
+    use crate::signal::{LifecycleKind, LifecycleSignal, TurnKind, TurnSignal, UnboundSignal};
     use crate::term::{Grid, OutputCapture};
     use crate::worktree::manager::run_git;
 
@@ -876,6 +876,50 @@ mod tests {
         assert!(error.contains("is this repo"), "{error}");
         let spawn = error_of(spawn_on(&mut mux, "box"));
         assert!(spawn.contains("is this repo"), "{spawn}");
+
+        mux.shutdown();
+        mux.close_hosts().await;
+        daemon.stop().await;
+    }
+
+    /// A sub-host's transcripts are not readable here, so a `/clear` start
+    /// that reaches caucus before its panel's `SessionEnd(clear)` is held
+    /// until that end arrives, which moves the panel and closes the command.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sub_host_clear_start_is_adopted_when_its_end_follows() {
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let paths = test_paths(&host_tmp);
+        let mut daemon = TestDaemon::start(&paths).await;
+        let mut mux = mux(&tmp);
+        mux.connect_host(socket_host("box", paths.control_sock.clone()));
+        until("box to connect and report its load", || {
+            mux.host_summaries()[1].load.is_some()
+        })
+        .await;
+        let id = push_remote_panel(&mut mux, "box");
+        mux.manifests.get_mut(&id).unwrap().claude_session_id = Some("conv-a".into());
+        let session = mux.session.id;
+        let lifecycle = |kind, sid: &str| {
+            SignalEvent::Lifecycle(LifecycleSignal::now(
+                session,
+                id,
+                kind,
+                serde_json::json!({ "session_id": sid }),
+            ))
+        };
+
+        let start = LifecycleKind::SessionStart {
+            source: "clear".into(),
+        };
+        mux.ingest_signal(lifecycle(start, "conv-b"), None, Some("box"));
+        assert_eq!(state(&mux, id), PanelState::Working);
+        let end = LifecycleKind::SessionEnd {
+            reason: "clear".into(),
+        };
+        mux.ingest_signal(lifecycle(end, "conv-a"), None, Some("box"));
+        assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
+        assert_eq!(state(&mux, id), PanelState::Idle);
 
         mux.shutdown();
         mux.close_hosts().await;

@@ -315,11 +315,10 @@ pub struct Multiplexer {
     /// ours cannot become ours later — panels caucus spawns are matched by the
     /// exact-id rule before this cache is consulted.
     unbound_unclaimed: HashSet<String>,
-    /// Panels whose own conversation just ended with `/clear`
-    /// (`SessionEnd(reason=clear)`): the next `SessionStart(clear)` names the
-    /// conversation they continue in ([`Multiplexer::handle_bound_lifecycle`]).
-    /// Any later signal of the panel's own ends the wait.
-    clearing: HashSet<PanelId>,
+    /// What has been seen of a `/clear` on each panel
+    /// ([`Multiplexer::handle_bound_lifecycle`]). Any later signal of the
+    /// panel's own conversation ends it.
+    clears: HashMap<PanelId, unbound::ClearSeen>,
     /// The `subscribe_events` feed: the `list_panels` rows last published and
     /// their `seq` ([`Multiplexer::publish_panel_events`]).
     events: EventFeed,
@@ -481,7 +480,7 @@ impl Multiplexer {
                 view_epoch: 0,
                 pending_clipboard: None,
                 unbound_unclaimed: HashSet::new(),
-                clearing: HashSet::new(),
+                clears: HashMap::new(),
                 events,
                 tasks,
                 parked_sends: Vec::new(),

@@ -1094,26 +1094,33 @@ id는 라우팅 힌트일 뿐이다.
   레코드로 부모(패널의) 대화를 명시하지만 `via: "subprocess"`다. 이어짐은
   `via: "clear" | "compact"`뿐이며, 알 수 없는 `via`도 세지 않는다.
 - **`/clear`는 새 대화를 시작한다**(새 `session_id`; compaction은 id를 유지 —
-  실측). `SessionStart(clear)` 시점에는 새 transcript가 아직 디스크에 없어
-  lineage로 증명할 수 없고, `claude -p /clear`도 `SessionStart(clear)`를
-  발화한다(실측). 그래서 증명은 직전의 `SessionEnd(reason=clear)`가 진다 — 그
-  payload는 끝나는 대화, 즉 패널 자신의 id를 싣는다. 패널 자신의 `SessionEnd(clear)`
-  뒤의 `SessionStart(clear)`만 패널을 새 대화로 옮기고(`manifest::record_conversation`
-  + session record 재기록) `/clear` phase를 닫는다. 중첩 `/clear`의 `SessionEnd`는
-  남의 대화라 무시된다. 대기 표시(`clearing`)는 패널 자신의 다른 신호가 오면
-  풀린다.
+  실측). Claude는 `SessionEnd(clear)` hook이 돌아온 뒤 `SessionStart(clear)`를
+  발화하고, 새 transcript는 `SessionStart` hook이 돌아온 뒤에야 쓴다(실측: hook이
+  3초 기다려도 파일이 없고, 돌아온 지 0.1초 뒤 `derived-from` 레코드와 함께 생긴다).
+  `claude -p /clear`도 `SessionStart(clear)`를 발화한다(실측). 패널의 대화가 아닌
+  `SessionStart(clear)`는 버리지 않고 판정될 때까지 잡아 둔다(`unbound::ClearSeen`):
+  - 패널 자신의 `SessionEnd(clear)`(payload가 끝나는 대화, 즉 패널의 id를 싣는다)가
+    먼저 왔으면 뒤따르는 시작이 패널의 것이다.
+  - 이 머신의 패널은 잡아 둔 시작을 그 transcript가 매 tick 판정한다
+    (`poll_held_clears`): `derived-from` 레코드가 `via: "clear"`로 패널의 대화를
+    가리키면 채택, 다른 대화를 가리키면 버린다. `SessionEnd` hook이 없는 설치도,
+    두 hook이 소켓에 뒤집혀 도착한 경우도 이 길로 닫힌다.
+  - sub-host 패널은 transcript를 main이 읽을 수 없어(§7.8), 잡아 둔 시작 뒤에 온 패널
+    자신의 `SessionEnd(clear)`가 채택한다.
+
+  채택은 패널을 새 대화로 옮기고(`manifest::record_conversation` + session record
+  재기록) `/clear` phase를 닫는다. 중첩 `/clear`의 `SessionEnd`는 남의 대화라
+  무시된다. 대기 상태는 패널 자신의 다른 신호가 오면 풀린다.
 - `SessionEnd` hook은 `HOOK_EVENTS`에 추가돼 `caucus init --install-hook`이
   설치한다(doctor가 누락을 경고).
 
 **알려진 한계**
 
-- `SessionEnd` hook이 없는 설치(재설치 전)에서는 `/clear`의 hook close가 발화하지
-  않고 §7.9 3번 층(재조정)이 늦게 닫는다. 바인딩은 다음 Stop에서 새 transcript의
-  `derived-from(via=clear)`로 증명되어 옮겨진다.
 - sub-host 패널은 transcript를 main이 읽을 수 없어(§7.8) lineage fallback이 없다 —
-  `SessionEnd`가 없으면 그 패널은 `/clear` 뒤 신호를 증명하지 못한다.
-- `SessionEnd(clear)`와 `SessionStart(clear)` 사이에, 그리고 둘의 소켓 도착 순서가
-  뒤집힌 경우 다음 자기 신호 전까지, 백그라운드로 이미 돌던 중첩 프로세스가
+  그 호스트에 `SessionEnd` hook이 없으면 `/clear` 시작은 잡힌 채 판정되지 않아
+  §7.9 3번 층(재조정)이 늦게 닫고, 패널은 `/clear` 뒤 신호를 증명하지 못한다.
+- `SessionEnd(clear)`와 `SessionStart(clear)` 사이에, 그리고 sub-host에서 잡아 둔
+  시작이 있으면 다음 자기 신호 전까지, 백그라운드로 이미 돌던 중첩 프로세스가
   `/clear`를 실행하면 그 대화로 옮겨질 수 있다.
 - 패널의 대화 id 자체로 `claude --resume <id>`를 돌리는 중첩 실행은 같은 대화라
   구분하지 않는다. `caucus signal note`는 agent의 셸에서 쓰라고 만든 채널이라

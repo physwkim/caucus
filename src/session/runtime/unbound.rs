@@ -57,6 +57,18 @@ use crate::signal::{LifecycleKind, LifecycleSignal, StopDirective, TurnSignal, U
 /// correctness.
 const TRANSCRIPT_HEAD_CAP: usize = 4 * 1024 * 1024;
 
+/// What caucus has seen of one panel's `/clear`, whose two hooks reach it on
+/// separate connections and may arrive in either order.
+#[derive(Debug, Default)]
+pub(super) struct ClearSeen {
+    /// The panel's own conversation reported ending by `/clear`: the next
+    /// `/clear` start is the conversation it continues in.
+    ended: bool,
+    /// A `/clear` start naming another conversation that nothing has proven
+    /// the panel's or not yet.
+    held: Option<LifecycleSignal>,
+}
+
 /// Which resolution rule claimed an unbound signal for a panel
 /// (`resolve_unbound_panel`).
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -133,38 +145,24 @@ impl Multiplexer {
 
     /// Ingest a lifecycle signal, under the same rule as
     /// [`Self::handle_bound_signal`]: only the panel's own conversation acts
-    /// on it. The one exception is the conversation `/clear` starts, which the
-    /// panel adopts only right after its own conversation reported ending by
-    /// `/clear` — a nested `claude -p /clear` ends a conversation that is not
-    /// the panel's, so it moves nothing.
+    /// on it. The one exception is the conversation `/clear` starts, which
+    /// names a new conversation and is never dropped: it is held until proven
+    /// the panel's or not (`clear_started`) — a nested `claude -p /clear` ends
+    /// and starts conversations that are not the panel's, so it moves nothing.
     pub(super) fn handle_bound_lifecycle(&mut self, sig: LifecycleSignal) {
         let panel = sig.panel_id;
         let own = self.is_panels_own(panel, &sig.raw_hook_payload);
         match &sig.kind {
             LifecycleKind::SessionEnd { reason } if own => {
                 if reason == "clear" {
-                    self.clearing.insert(panel);
+                    self.clear_ended(panel);
                 }
             }
-            LifecycleKind::SessionStart { source }
-                if !own && source == "clear" && self.clearing.remove(&panel) =>
-            {
-                if let Some(sid) = payload_conversation(&sig.raw_hook_payload)
-                    && let Some(manifest) = self.manifests.get_mut(&panel)
-                {
-                    if let Err(err) = crate::agent::manifest::record_conversation(
-                        manifest,
-                        &self.session.root_dir,
-                        sid,
-                    ) {
-                        warn!(%panel, error = %err, "manifest conversation write failed");
-                    }
-                    self.persist_record();
-                }
-                self.handle_lifecycle(sig);
+            LifecycleKind::SessionStart { source } if !own && source == "clear" => {
+                self.clear_started(sig);
             }
             _ if own => {
-                self.clearing.remove(&panel);
+                self.clears.remove(&panel);
                 self.handle_lifecycle(sig);
             }
             _ => debug!(
@@ -173,6 +171,110 @@ impl Multiplexer {
                 "lifecycle signal names another conversation than its panel's; dropped"
             ),
         }
+    }
+
+    /// The panel's own conversation ended by `/clear`, so the `/clear` start
+    /// that follows is the conversation it continues in. A start that reached
+    /// caucus first is decided by its transcript on this machine; a sub-host's
+    /// transcript is not readable here, so there this end proves it.
+    fn clear_ended(&mut self, panel: PanelId) {
+        let local = self.panel_runs_on(panel, None);
+        let seen = self.clears.entry(panel).or_default();
+        if !local && let Some(start) = seen.held.take() {
+            self.clears.remove(&panel);
+            return self.adopt_clear(start);
+        }
+        seen.ended = true;
+    }
+
+    /// A `/clear` start naming another conversation than the panel's: adopted
+    /// right after the panel's own `SessionEnd(clear)`, otherwise held for
+    /// [`Self::poll_held_clears`] or the end that follows.
+    fn clear_started(&mut self, sig: LifecycleSignal) {
+        let panel = sig.panel_id;
+        if self.clears.get(&panel).is_some_and(|seen| seen.ended) {
+            self.clears.remove(&panel);
+            return self.adopt_clear(sig);
+        }
+        self.clears.entry(panel).or_default().held = Some(sig);
+        self.decide_held_clear(panel);
+    }
+
+    /// Decide every held `/clear` start of a panel on this machine by its
+    /// transcript, which Claude writes only after the `SessionStart` hook has
+    /// returned.
+    pub fn poll_held_clears(&mut self) {
+        let held: Vec<PanelId> = self
+            .clears
+            .iter()
+            .filter(|(_, seen)| seen.held.is_some())
+            .map(|(&panel, _)| panel)
+            .collect();
+        for panel in held {
+            self.decide_held_clear(panel);
+        }
+    }
+
+    /// Adopt `panel`'s held `/clear` start once its transcript's
+    /// `derived-from` record says it was cleared from the panel's
+    /// conversation, or drop it once that record names another.
+    fn decide_held_clear(&mut self, panel: PanelId) {
+        if !self.panel_runs_on(panel, None) {
+            return;
+        }
+        let Some(transcript) = self
+            .clears
+            .get(&panel)
+            .and_then(|seen| seen.held.as_ref())
+            .and_then(|start| start.raw_hook_payload.get("transcript_path"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        let Some(parents) = cleared_from(Path::new(transcript)) else {
+            return;
+        };
+        let current = self
+            .manifests
+            .get(&panel)
+            .and_then(|m| m.claude_session_id());
+        let proven = current.is_some_and(|id| parents.iter().any(|p| p == id));
+        let Some(seen) = self.clears.get_mut(&panel) else {
+            return;
+        };
+        let Some(start) = seen.held.take() else {
+            return;
+        };
+        if proven {
+            self.clears.remove(&panel);
+            self.adopt_clear(start);
+        } else {
+            debug!(
+                %panel,
+                claude_session_id = ?payload_conversation(&start.raw_hook_payload),
+                "a /clear start cleared another conversation than its panel's; dropped"
+            );
+            if !seen.ended {
+                self.clears.remove(&panel);
+            }
+        }
+    }
+
+    /// Move the panel to the conversation its `/clear` started and close the
+    /// command.
+    fn adopt_clear(&mut self, start: LifecycleSignal) {
+        let panel = start.panel_id;
+        if let Some(sid) = payload_conversation(&start.raw_hook_payload)
+            && let Some(manifest) = self.manifests.get_mut(&panel)
+        {
+            if let Err(err) =
+                crate::agent::manifest::record_conversation(manifest, &self.session.root_dir, sid)
+            {
+                warn!(%panel, error = %err, "manifest conversation write failed");
+            }
+            self.persist_record();
+        }
+        self.handle_lifecycle(start);
     }
 
     /// Ingest an [`UnboundSignal`]: resolve which panel (if any) it belongs to
@@ -399,6 +501,46 @@ fn transcript_head_session_ids(path: &Path) -> Option<(HashSet<String>, bool)> {
         ids.extend(continued_conversations(&record));
     }
     Some((ids, complete))
+}
+
+/// How much of a cleared conversation's transcript [`cleared_from`] reads:
+/// its `derived-from` record follows two short bookkeeping records.
+const CLEARED_HEAD_CAP: u64 = 16 * 1024;
+
+/// The conversations the transcript at `path` says `/clear` started it from,
+/// or `None` while its head holds no `derived-from` record (not written yet).
+fn cleared_from(path: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(CLEARED_HEAD_CAP)
+        .read_to_end(&mut head)
+        .ok()?;
+    let mut lines = head.split(|&b| b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        // The last fragment may be a record still being appended.
+        if lines.peek().is_none() {
+            break;
+        }
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("derived-from") {
+            continue;
+        }
+        let sessions = record.get("sessions").and_then(serde_json::Value::as_array);
+        return Some(
+            sessions
+                .into_iter()
+                .flatten()
+                .filter(|s| s.get("via").and_then(serde_json::Value::as_str) == Some("clear"))
+                .filter_map(|s| s.get("id").and_then(serde_json::Value::as_str))
+                .map(str::to_string)
+                .collect(),
+        );
+    }
+    None
 }
 
 /// The conversations a transcript's `derived-from` record says this one
@@ -936,6 +1078,72 @@ mod tests {
         mux.ingest_signal(env_lifecycle(&mux, id, start(), "conv-b"), None, None);
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
         assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A `/clear` start that reaches caucus without its panel's `SessionEnd`
+    /// first (an install without that hook, or the end arriving second) is
+    /// held, not dropped: the new transcript's `derived-from(via=clear)`
+    /// record, which Claude writes after the hook returns, moves the panel and
+    /// closes the command. A start whose record names another conversation
+    /// moves nothing.
+    #[tokio::test]
+    async fn a_clear_start_without_its_end_waits_for_its_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = panel_with_known_id(&mut mux, "conv-a");
+        let session = mux.session.id;
+        let start = |sid: &str, transcript: &Path| {
+            SignalEvent::Lifecycle(LifecycleSignal::now(
+                session,
+                id,
+                LifecycleKind::SessionStart {
+                    source: "clear".into(),
+                },
+                serde_json::json!({
+                    "session_id": sid,
+                    "transcript_path": transcript.display().to_string(),
+                }),
+            ))
+        };
+        let write_cleared = |path: &Path, sid: &str, from: &str| {
+            let head = format!(
+                "{{\"type\":\"mode\",\"sessionId\":\"{sid}\"}}\n\
+                 {{\"type\":\"derived-from\",\"sessionId\":\"{sid}\",\
+                 \"sessions\":[{{\"id\":\"{from}\",\"via\":\"clear\"}}]}}\n"
+            );
+            std::fs::write(path, head).unwrap();
+        };
+
+        let nested = tmp.path().join("nested.jsonl");
+        mux.ingest_signal(start("conv-n", &nested), None, None);
+        write_cleared(&nested, "conv-n", "conv-x");
+        mux.poll_held_clears();
+        assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-a"));
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+
+        let own = tmp.path().join("own.jsonl");
+        mux.ingest_signal(start("conv-b", &own), None, None);
+        mux.poll_held_clears();
+        assert_eq!(
+            state_of(&mux, id),
+            PanelState::Working,
+            "its transcript is not written yet"
+        );
+        write_cleared(&own, "conv-b", "conv-a");
+        mux.poll_held_clears();
+        assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+
+        let end = LifecycleKind::SessionEnd {
+            reason: "clear".into(),
+        };
+        let next = tmp.path().join("next.jsonl");
+        mux.ingest_signal(start("conv-c", &next), None, None);
+        mux.ingest_signal(env_lifecycle(&mux, id, end, "conv-b"), None, None);
+        write_cleared(&next, "conv-c", "conv-b");
+        mux.poll_held_clears();
+        assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-c"));
         mux.shutdown();
     }
 

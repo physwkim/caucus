@@ -417,7 +417,7 @@ impl Multiplexer {
         use crate::signal::StopDirective;
 
         // A turn of the panel's conversation: no `/clear` is under way.
-        self.clearing.remove(&signal.panel_id);
+        self.clears.remove(&signal.panel_id);
 
         // A Stop fired while the session still has backgrounded work in flight
         // is a *pause*, not a completion — Claude Code says so on the payload
