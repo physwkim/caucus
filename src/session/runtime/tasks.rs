@@ -55,6 +55,9 @@ pub(super) struct TaskOutbox {
     /// Whether the store may owe a live panel a settle report. Starts set
     /// for the same reason.
     reports_pending: bool,
+    // Both flags are set by every event that can make an envelope sendable:
+    // a store change (`apply_task_delta`), a refused send, a panel joining
+    // (`install_panel`) and tasks moving to a new panel id (`rebind_tasks`).
 }
 
 impl TaskOutbox {
@@ -835,7 +838,15 @@ impl Multiplexer {
     pub(crate) fn rebind_tasks(&mut self, old: Option<PanelId>, new: PanelId) {
         if let Some(old) = old.filter(|old| *old != new) {
             self.tasks.rebind(old, new);
+            self.outbox_recheck();
         }
+    }
+
+    /// Look the store over again for envelopes owed: a panel that was away
+    /// may be owed some, which a poll that skipped it stopped looking for.
+    pub(super) fn outbox_recheck(&mut self) {
+        self.outbox.instructions_pending = true;
+        self.outbox.reports_pending = true;
     }
 
     /// Fail the open tasks assigned to `panel`, which is gone for good
@@ -1633,6 +1644,71 @@ mod tests {
                 ControlResponse::A2a { response } => response,
                 other => panic!("{tool}: {other:?}"),
             }
+        }
+
+        /// A report owed to a delegator that is not on screen waits for it,
+        /// and reaches it once it joins (an adopted sub-host panel) or once
+        /// its tasks move to its new id (a relaunch), with nothing else
+        /// changing in between.
+        #[tokio::test]
+        async fn a_report_reaches_a_delegator_that_joins_later() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+
+            let away = cat_panel("lead");
+            let away_id = away.id;
+            let task = delegate_as(&mut mux, Principal::Panel(away_id), worker, "do it");
+            report(
+                &mut mux,
+                task,
+                worker,
+                Report::Completed,
+                Some("done"),
+                vec![],
+            );
+            for _ in 0..3 {
+                mux.poll_task_delivery();
+            }
+            let manifest = crate::agent::manifest::AgentManifest::new(
+                mux.session.id,
+                away_id,
+                "lead",
+                "lead-1".to_string(),
+                crate::role::spec::AgentCli::Claude,
+                None,
+            );
+            mux.install_panel(away, manifest, None);
+            mux.poll_task_delivery();
+            assert!(
+                screen(&mut mux, away_id)
+                    .contains(&format!("[task {task} report from worker] completed: done")),
+                "joined"
+            );
+
+            let old = PanelId::new();
+            let task = delegate_as(&mut mux, Principal::Panel(old), worker, "again");
+            report(
+                &mut mux,
+                task,
+                worker,
+                Report::Completed,
+                Some("twice"),
+                vec![],
+            );
+            for _ in 0..3 {
+                mux.poll_task_delivery();
+            }
+            let new = agent(&mut mux, "lead");
+            mux.rebind_tasks(Some(old), new);
+            mux.poll_task_delivery();
+            assert!(
+                screen(&mut mux, new).contains(&format!(
+                    "[task {task} report from worker] completed: twice"
+                )),
+                "rebound"
+            );
+            mux.shutdown();
         }
 
         /// A panel that delegated is typed the settle report, with the

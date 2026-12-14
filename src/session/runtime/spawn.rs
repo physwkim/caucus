@@ -398,8 +398,9 @@ impl Multiplexer {
     }
 
     /// Put a panel just created by `panel::lifecycle` on screen, with its
-    /// agent's manifest.
-    fn install_panel(
+    /// agent's manifest. Every panel joins here, so this is where a panel
+    /// that was owed task envelopes while away gets them looked up again.
+    pub(super) fn install_panel(
         &mut self,
         mut panel: Panel,
         mut manifest: AgentManifest,
@@ -424,6 +425,7 @@ impl Multiplexer {
         }
 
         self.panels.push(panel);
+        self.outbox_recheck();
         if self.focus.focused().is_none() {
             self.focus.set_focus(Some(panel_id));
         }
