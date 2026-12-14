@@ -4,6 +4,7 @@
 //! slice of the system, with a single owner for the resource it manages
 //! (`docs/design.md` §9.1).
 
+pub mod a2a;
 pub mod agent;
 pub mod cli;
 pub mod config;
