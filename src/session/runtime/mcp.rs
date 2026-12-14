@@ -301,30 +301,14 @@ impl Multiplexer {
         self.deliver_text(panel, text, enter, waiter, kind)
     }
 
-    /// The turn bookkeeping of a line `text` submitted as `kind`, whose text
-    /// has just been written to `panel`; `new_prompt` as for
-    /// [`Self::note_submission`]. Returns whether it counted a prompt.
-    fn note_written_submission(
-        &mut self,
-        panel: PanelId,
-        text: &str,
-        kind: Submission,
-        new_prompt: bool,
-    ) -> bool {
-        // Delivering a prompt opens a capture turn and flips the panel to
-        // `Working` (`docs/design.md` §4) — only when the line is submitted,
-        // since a partial line is not yet a turn, and only once its text has
-        // reached the PTY: input held for a booting agent may be refused or
-        // never written. The commitment is made here even when the submit is
-        // deferred: caucus has decided to submit, and the deferral is only the
-        // mechanical separation the agent needs to accept the Enter. An Enter
-        // given up after all withdraws it (`withdraw_submission`).
-        //
+    /// Whether the line `text`, now written to `panel` to be submitted, is a
+    /// prompt rather than a local slash command.
+    fn classify_line(&mut self, panel: PanelId, text: &str) -> bool {
         // A *local* slash command is not a prompt: it runs entirely inside the
         // agent client, starts no agent turn, and so fires no Stop hook — the
         // only other `Working -> Idle` producer. Treating one as work is not
-        // merely cosmetic: `note_prompt_delivered` opens a capture turn, flips
-        // the panel `Working`, **arms a worker watch**, and counts an
+        // merely cosmetic: a prompt opens a capture turn, flips the panel
+        // `Working`, **arms a worker watch**, and its `\r` counts an
         // outstanding prompt. The watch then reports the command's own screen
         // to main as a finished task, and nothing ever closes the turn.
         //
@@ -346,7 +330,7 @@ impl Multiplexer {
                 false
             }
             Some(LocalCommandKind::Hookless) => false,
-            None => self.note_submission(panel, kind, new_prompt),
+            None => true,
         }
     }
 
@@ -584,14 +568,14 @@ enum SubmitStage {
     /// scales with the paste size). One Enter submits every paste written
     /// since the last, so it answers each of their `waiters`. When one of
     /// those pastes was an unconditional send's, the Enter is that send's and
-    /// is written when due, whatever the conditions of the others. `counted`:
-    /// the line it submits counts an outstanding prompt, withdrawn if the
-    /// Enter is given up ([`Multiplexer::withdraw_submission`]).
+    /// is written when due, whatever the conditions of the others. `prompt`:
+    /// the line it submits is a prompt, not a local command, so the `\r`
+    /// that submits it counts one ([`Multiplexer::note_cr_written`]).
     Enter {
         due: Instant,
         waiters: Vec<SendWaiter>,
         unconditional: bool,
-        counted: bool,
+        prompt: bool,
     },
 }
 
@@ -786,14 +770,10 @@ impl Multiplexer {
                 // An Enter owed from before the agent went back to booting is
                 // dropped, as its paste was not seen; its sends are told.
                 let dropped = std::mem::replace(stage, SubmitStage::Booting(vec![held]));
-                let counted = matches!(dropped, SubmitStage::Enter { counted: true, .. });
                 for waiter in dropped.into_waiters() {
                     waiter.answer(ControlResponse::error(
                         "send_keys: the agent restarted its input before the Enter was written",
                     ));
-                }
-                if counted {
-                    self.withdraw_submission(panel);
                 }
             }
             None if booting => self.pending_submits.push(PendingSubmit {
@@ -829,63 +809,86 @@ impl Multiplexer {
                 waiter,
             });
         }
-        let behind_owed_enter = plan.defer_submit && self.owed_enter(panel).is_some();
-        // A bracketed paste's submitting `\r` was held out of the burst — it
-        // must land as a discrete keypress once the agent has ingested the
-        // paste, or it is swallowed during the `[Pasted text #N]` commit. The
-        // hold scales with the paste size (the commit it races is larger for a
-        // bigger paste), so the byte count is threaded through.
-        let done = if plan.defer_submit {
-            self.enqueue_submit(panel, text.len(), waiter);
-            None
-        } else {
-            waiter
+        if !enter {
+            return Ok(waiter);
+        }
+        // A submitted prompt opens a capture turn and flips the panel to
+        // `Working` (`docs/design.md` §4) once its text has reached the PTY —
+        // input held for a booting agent may be refused or never written —
+        // even when its `\r` is deferred: caucus has decided to submit, and
+        // the deferral is only the mechanical separation the agent needs to
+        // accept the Enter. The prompt is counted only when that `\r` is
+        // written; an Enter given up leaves the turn to
+        // [`Multiplexer::poll_lost_turns`].
+        if plan.defer_submit {
+            // A bracketed paste's submitting `\r` was held out of the burst —
+            // it must land as a discrete keypress once the agent has ingested
+            // the paste, or it is swallowed during the `[Pasted text #N]`
+            // commit. The hold scales with the paste size (the commit it races
+            // is larger for a bigger paste), so the byte count is threaded
+            // through.
+            let prompt = self.classify_line(panel, text);
+            self.enqueue_submit(panel, text.len(), waiter, prompt);
+            if prompt {
+                self.open_turn(panel, kind);
+            }
+            return Ok(None);
+        }
+        let prompt = self.classify_line(panel, text);
+        self.note_cr_written(panel, prompt);
+        if prompt {
+            self.open_turn(panel, kind);
+        }
+        Ok(waiter)
+    }
+
+    /// Settle the Enter `panel` owes, which a `\r` written some other way
+    /// just submitted along with its own line: its sends are answered, and
+    /// it is not written again. Returns whether its line was a prompt.
+    pub(super) fn settle_owed_enter(&mut self, panel: PanelId) -> bool {
+        let Some(at) = self
+            .pending_submits
+            .iter()
+            .position(|s| s.panel == panel && matches!(s.stage, SubmitStage::Enter { .. }))
+        else {
+            return false;
         };
-        if enter
-            && self.note_written_submission(panel, text, kind, !behind_owed_enter)
-            && let Some(counted) = self.owed_enter(panel)
-        {
-            *counted = true;
+        let SubmitStage::Enter {
+            waiters, prompt, ..
+        } = self.pending_submits.remove(at).stage
+        else {
+            unreachable!("position matched an Enter");
+        };
+        for waiter in waiters {
+            waiter.answer(ControlResponse::Ok);
         }
-        Ok(done)
-    }
-
-    /// Whether `panel`'s owed Enter submits a counted prompt, if it owes one.
-    fn owed_enter(&mut self, panel: PanelId) -> Option<&mut bool> {
-        self.pending_submits
-            .iter_mut()
-            .find(|s| s.panel == panel)
-            .and_then(|s| match &mut s.stage {
-                SubmitStage::Enter { counted, .. } => Some(counted),
-                SubmitStage::Booting(_) => None,
-            })
-    }
-
-    /// The outstanding prompts of `panel` were cleared, its owed Enter's with
-    /// them.
-    pub(super) fn uncount_owed_enter(&mut self, panel: PanelId) {
-        if let Some(counted) = self.owed_enter(panel) {
-            *counted = false;
-        }
+        prompt
     }
 
     /// Record a deferred submit for `panel`: its held-back `\r` becomes
     /// writable after [`submit_delay_for`]`(paste_len)` — the hold scales with
     /// the paste size. Replaces any pending submit already queued for the same
     /// panel (the latest paste wins) so a panel never accrues stale Enters;
-    /// the one Enter then answers every waiter of the pastes it submits.
-    fn enqueue_submit(&mut self, panel: PanelId, paste_len: usize, waiter: Option<SendWaiter>) {
+    /// the one Enter then answers every waiter of the pastes it submits, and
+    /// submits a prompt when any of them is one.
+    fn enqueue_submit(
+        &mut self,
+        panel: PanelId,
+        paste_len: usize,
+        waiter: Option<SendWaiter>,
+        prompt: bool,
+    ) {
         let due = Instant::now() + submit_delay_for(paste_len);
         let unconditional = waiter.is_none();
         match self.pending_submits.iter_mut().find(|s| s.panel == panel) {
             Some(s) => {
-                let (mut waiters, merged_unconditional, counted) = match &mut s.stage {
+                let (mut waiters, merged_unconditional, merged_prompt) = match &mut s.stage {
                     SubmitStage::Enter {
                         waiters,
                         unconditional,
-                        counted,
+                        prompt,
                         ..
-                    } => (std::mem::take(waiters), *unconditional, *counted),
+                    } => (std::mem::take(waiters), *unconditional, *prompt),
                     SubmitStage::Booting(_) => (Vec::new(), false, false),
                 };
                 waiters.extend(waiter);
@@ -893,7 +896,7 @@ impl Multiplexer {
                     due,
                     waiters,
                     unconditional: unconditional || merged_unconditional,
-                    counted,
+                    prompt: prompt || merged_prompt,
                 };
             }
             None => self.pending_submits.push(PendingSubmit {
@@ -902,7 +905,7 @@ impl Multiplexer {
                     due,
                     waiters: waiter.into_iter().collect(),
                     unconditional,
-                    counted: false,
+                    prompt,
                 },
             }),
         }
@@ -956,11 +959,6 @@ impl Multiplexer {
                         }
                         match self.write_delivery(panel, &text, enter, waiter, kind) {
                             Ok(done) => {
-                                // A bare Enter has no paste to wait behind and
-                                // went inline: its submit reached the PTY now.
-                                if enter && !self.submit_pending(panel) {
-                                    self.note_submit_written(panel);
-                                }
                                 if let Some(w) = done {
                                     w.answer(ControlResponse::Ok);
                                 }
@@ -985,14 +983,14 @@ impl Multiplexer {
                     due,
                     waiters,
                     unconditional,
-                    counted,
+                    prompt,
                 } => {
                     still_pending.extend(self.write_enter(
                         panel,
                         due,
                         waiters,
                         unconditional,
-                        counted,
+                        prompt,
                     ));
                 }
                 stage => still_pending.push(PendingSubmit { panel, stage }),
@@ -1017,7 +1015,7 @@ impl Multiplexer {
         due: Instant,
         mut waiters: Vec<SendWaiter>,
         unconditional: bool,
-        counted: bool,
+        prompt: bool,
     ) -> Option<PendingSubmit> {
         let held = |mux: &mut Self, waiters: &[SendWaiter]| {
             waiters.iter().any(|w| w.still_met(mux, panel, "").is_err())
@@ -1025,9 +1023,6 @@ impl Multiplexer {
         if !unconditional && held(self, &waiters) {
             waiters.retain(|w| !w.gone());
             if waiters.is_empty() {
-                if counted {
-                    self.withdraw_submission(panel);
-                }
                 return None;
             }
             if held(self, &waiters) {
@@ -1038,7 +1033,7 @@ impl Multiplexer {
                             due,
                             waiters,
                             unconditional,
-                            counted,
+                            prompt,
                         },
                     });
                 }
@@ -1051,9 +1046,6 @@ impl Multiplexer {
                         ),
                     });
                 }
-                if counted {
-                    self.withdraw_submission(panel);
-                }
                 return None;
             }
         }
@@ -1063,7 +1055,7 @@ impl Multiplexer {
         };
         let response = match written {
             Ok(()) => {
-                self.note_submit_written(panel);
+                self.note_cr_written(panel, prompt);
                 ControlResponse::Ok
             }
             Err(e) => {
@@ -1178,7 +1170,7 @@ mod tests {
                     due,
                     waiters: Vec::new(),
                     unconditional: true,
-                    counted: false,
+                    prompt: true,
                 },
             }
         }
@@ -1317,11 +1309,11 @@ mod tests {
         let mut mux = mux(&tmp);
         let panel = PanelId::new();
 
-        mux.enqueue_submit(panel, 0, None);
+        mux.enqueue_submit(panel, 0, None, true);
         let first_due = mux.pending_submits[0].due();
         assert_eq!(mux.pending_submits.len(), 1);
 
-        mux.enqueue_submit(panel, 0, None);
+        mux.enqueue_submit(panel, 0, None, true);
         assert_eq!(mux.pending_submits.len(), 1, "same panel must not stack");
         assert!(
             mux.pending_submits[0].due() >= first_due,
@@ -1383,27 +1375,25 @@ mod tests {
         assert_eq!(mux.pending_submits[0].panel, pending_panel);
     }
 
-    /// A prompt's effect clock starts when its deferred `\r` reaches the
-    /// PTY, not when the paste was typed.
+    /// A prompt's effect clock starts once its deferred `\r` is no longer
+    /// owed, not when the paste was typed.
     #[tokio::test]
     async fn a_deferred_submit_starts_the_prompt_effect_clock() {
-        use crate::panel::lifecycle::PanelState;
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let id = push_cat_panel(&mut mux, PanelState::Idle);
-        mux.pending_submits.push(PendingSubmit::enter_at(
-            id,
-            Instant::now() + Duration::from_secs(60),
-        ));
-        mux.note_prompt_delivered(id);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        McpToolSurface::send_keys(&mut mux, id, "pasted", true).unwrap();
+        mux.poll_lost_turns();
         assert_eq!(mux.prompt_effect_armed(id), Some(false));
 
         mux.poll_pending_submits();
+        mux.poll_lost_turns();
         assert_eq!(mux.prompt_effect_armed(id), Some(false), "not yet due");
 
-        mux.pending_submits[0] =
-            PendingSubmit::enter_at(id, Instant::now() - Duration::from_millis(1));
+        enters_due(&mut mux);
         mux.poll_pending_submits();
+        mux.poll_lost_turns();
         assert_eq!(mux.prompt_effect_armed(id), Some(true));
         mux.shutdown();
     }
@@ -1804,11 +1794,7 @@ mod tests {
         enters_due(&mut mux);
         mux.poll_pending_submits();
         assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
-        assert_eq!(
-            mux.prompt_effect_armed(id),
-            Some(true),
-            "the Enter was written"
-        );
+        assert_eq!(outstanding(&mux, id), 1, "the Enter was written");
         mux.shutdown();
     }
 
@@ -1831,17 +1817,13 @@ mod tests {
             mux.poll_pending_submits();
         }
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        assert_eq!(mux.prompt_effect_armed(id), Some(false), "no Enter written");
+        assert_eq!(outstanding(&mux, id), 0, "no Enter written");
         assert!(mux.submit_pending(id));
 
         mux.screen_scan_cache.remove(&id);
         mux.poll_pending_submits();
         assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
-        assert_eq!(
-            mux.prompt_effect_armed(id),
-            Some(true),
-            "the Enter was written"
-        );
+        assert_eq!(outstanding(&mux, id), 1, "the Enter was written");
         assert!(!mux.submit_pending(id));
         mux.shutdown();
     }
@@ -1890,40 +1872,144 @@ mod tests {
         mux.shutdown();
     }
 
-    /// An Enter given up withdraws the prompt its line counted: alone, the
-    /// turn it opened ends at once; behind a prompt still running, that
-    /// prompt's Stop settles the panel.
+    fn outstanding(mux: &Multiplexer, id: PanelId) -> u32 {
+        mux.outstanding_prompts.get(&id).copied().unwrap_or(0)
+    }
+
+    fn state_of(mux: &Multiplexer, id: PanelId) -> PanelState {
+        mux.panels.iter().find(|p| p.id == id).unwrap().state()
+    }
+
+    /// Give up `id`'s owed Enter: a chooser keeps it unwritten past its
+    /// time, then goes.
+    fn give_up_enter(mux: &mut Multiplexer, id: PanelId) {
+        show_menu(mux, id);
+        mux.held_enters_overdue();
+        mux.poll_pending_submits();
+        mux.screen_scan_cache.remove(&id);
+        assert!(!mux.submit_pending(id));
+    }
+
+    /// A pasted prompt is counted when its owed Enter is written, not when
+    /// it is pasted; its one Stop settles the panel.
     #[tokio::test]
-    async fn a_given_up_enter_withdraws_its_prompt() {
+    async fn an_owed_enter_counts_its_prompt_when_written() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = agent_panel(&mut mux);
         bracket(&mut mux, id);
-        let either = || when(&["idle", "working"], None);
-        let state = |mux: &Multiplexer| mux.panels.iter().find(|p| p.id == id).unwrap().state();
-        let give_up = |mux: &mut Multiplexer| {
-            show_menu(mux, id);
-            mux.held_enters_overdue();
-            mux.poll_pending_submits();
-            mux.screen_scan_cache.remove(&id);
-        };
+        McpToolSurface::send_keys(&mut mux, id, "pasted", true).unwrap();
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        assert_eq!(outstanding(&mux, id), 0);
 
-        let (tx, _rx) = oneshot::channel();
-        mux.begin_send_keys_if(id, "alone", true, either(), tx);
-        assert_eq!(state(&mux), PanelState::Working);
-        give_up(&mut mux);
-        assert_eq!(state(&mux), PanelState::Idle);
-        assert!(!mux.outstanding_prompts.contains_key(&id));
-
-        McpToolSurface::send_keys(&mut mux, id, "running", true).unwrap();
         enters_due(&mut mux);
         mux.poll_pending_submits();
-        let (tx, _rx) = oneshot::channel();
-        mux.begin_send_keys_if(id, "behind", true, either(), tx);
-        give_up(&mut mux);
-        assert_eq!(state(&mux), PanelState::Working);
+        assert_eq!(outstanding(&mux, id), 1);
         stop(&mut mux, id);
-        assert_eq!(state(&mux), PanelState::Idle);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// An Enter given up was never written: it counts nothing and leaves the
+    /// panel as it was, with the turn its paste opened for the lost-turn
+    /// probe, which times the prompt's effect once no Enter is owed.
+    #[tokio::test]
+    async fn a_given_up_enter_counts_nothing_and_leaves_its_turn() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "pasted", true, when(&["idle", "working"], None), tx);
+        give_up_enter(&mut mux, id);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        assert_eq!(outstanding(&mux, id), 0);
+
+        mux.poll_lost_turns();
+        assert_eq!(mux.prompt_effect_armed(id), Some(true));
+        mux.shutdown();
+    }
+
+    /// A bare Enter sent while a paste's Enter is owed is that paste's
+    /// submission: one prompt, the owed Enter settled and its send answered,
+    /// and no second `\r` left to write.
+    #[tokio::test]
+    async fn a_bare_enter_while_an_enter_is_owed_submits_once() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "pasted", true, when(&["idle", "working"], None), tx);
+        McpToolSurface::send_keys(&mut mux, id, "", true).unwrap();
+        assert_eq!(outstanding(&mux, id), 1);
+        assert!(!mux.submit_pending(id));
+        assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
+
+        stop(&mut mux, id);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// Input held for a booting agent is counted by the `\r`s that reach it
+    /// once flushed: a paste and a bare Enter behind it are one prompt.
+    #[tokio::test]
+    async fn a_flushed_paste_and_bare_enter_count_one_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Spawning;
+        McpToolSurface::send_keys(&mut mux, id, "pasted", true).unwrap();
+        McpToolSurface::send_keys(&mut mux, id, "", true).unwrap();
+        assert_eq!(outstanding(&mux, id), 0);
+
+        bracket(&mut mux, id);
+        mux.poll_pending_submits();
+        assert_eq!(outstanding(&mux, id), 1);
+        assert!(!mux.submit_pending(id));
+        stop(&mut mux, id);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A turn the user typed runs on while a conditional paste behind it has
+    /// its Enter given up: the typed prompt's count and turn stand, and its
+    /// Stop settles the panel.
+    #[tokio::test]
+    async fn a_given_up_enter_leaves_a_typed_turn_running() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        mux.note_prompt_delivered(id);
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "queued", true, when(&["idle", "working"], None), tx);
+        give_up_enter(&mut mux, id);
+        mux.poll_lost_turns();
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        assert_eq!(outstanding(&mux, id), 1);
+
+        stop(&mut mux, id);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// The same with a running turn that holds no counted prompt (one caucus
+    /// adopted mid-turn, say): the given-up Enter leaves it running.
+    #[tokio::test]
+    async fn a_given_up_enter_leaves_an_uncounted_turn_running() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Working;
+        let (tx, _rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "queued", true, when(&["idle", "working"], None), tx);
+        give_up_enter(&mut mux, id);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+
+        stop(&mut mux, id);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
         mux.shutdown();
     }
 

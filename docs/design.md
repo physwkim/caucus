@@ -1670,9 +1670,9 @@ bracketed paste로 감쌀 때 본문의 ESC는 보이는 `␛`(U+241B)로 쓴다
 기다리는 호출자가 있는 동안, 2분(`HELD_ENTER_TIMEOUT`)까지만 쥔다 — 호출자가 모두
 끊었거나 시간이 지나면 `\r`을 버리고(텍스트는 입력창에 남는다) 남은 호출자에게
 `failed`로 알린다. caucus 안에서는 이 답이 따로 구분된다(`ControlResponse::Unsubmitted`):
-텍스트가 이미 쓰였으니 같은 send를 다시 보내면 두 번 쳐진다. 버린 `\r`이 세던 프롬프트는
-그때 거둔다(`withdraw_submission`) — 다른 프롬프트가 턴을 붙잡고 있지 않으면 그 턴은 바로
-멈춘 프롬프트(`PromptStalled`)로 닫히고, 나중에 그 줄에 보내는 `\r`은 새 제출로 한 번 센다. 조건 없는 send의 `\r`은 쥐지 않는다: 앞서 붙은 조건부 send의
+텍스트가 이미 쓰였으니 같은 send를 다시 보내면 두 번 쳐진다. 버린 `\r`은 쓰인 적이 없으니
+센 것도 거둘 것도 없고 패널 상태도 그대로다 — paste가 연 턴은 lost-turn probe가 판정한다
+(빚진 `\r`이 없어진 때부터 효과 시계). 나중에 그 줄에 보내는 `\r`은 새 제출로 한 번 센다. 조건 없는 send의 `\r`은 쥐지 않는다: 앞서 붙은 조건부 send의
 텍스트와 한 `\r`로 합쳐져도 제때 쓰여 둘 다 제출하고, 둘 다 `ok`로 답한다. reply는
 입력이 `\r`까지 다 쓰였을 때 `ok`, 텍스트를 쓰기 전에 거부되면 그때의 상태로
 `condition_failed`(아무것도 쓰지 않음)다. 패널이 사라지거나 종료하거나 caucus가
@@ -1903,10 +1903,13 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   큐에 대기 중인 프롬프트의 경계로 오인되어, 패널이 `Idle`이 되고 watch가 앞 턴 출력을 latch해
   main에 배달했으며(오탐), 배달로 watch가 소멸해 **뒤 프롬프트의 진짜 결과는 영영 보고되지
   않았다**. `outstanding_prompts`가 이를 닫는다: 한 줄을 제출하는 `\r` 하나가 프롬프트 하나다.
-  forward는 프롬프트를 실제로 제출하는 `note_prompt_delivered`(+ hook-reply 형제)만 수행하고,
-  이미 빚진 `\r` 뒤에 붙는 paste는 그 `\r`이 둘을 한 줄로 제출하므로 세지 않는다. reverse는
-  실제 턴 경계의 `consume_outstanding_prompt`와, 빚진 `\r`을 버릴 때 그 `\r`이 센 몫을 거두는
-  `withdraw_submission`(`SubmitStage::Enter.counted`)뿐이다. 잔량이 남으면 그 경계는 턴 사이가 아니라 **큐에 대기
+  forward는 그 `\r`이 PTY에 **쓰인 때**, 쓴 쪽(지연된 Enter, send의 inline `\r`, 사용자의
+  Enter)이 `note_cr_written`으로만 센다(+ hook-reply 형제). paste 시점에는 세지 않는다 — 턴만
+  연다. 빚진 `\r`이 있는 동안 다른 경로로 쓰인 `\r`은 그 paste까지 제출하므로, 한 번 세고 빚진
+  `\r`을 정산한다(`settle_owed_enter`: 그 send에 `ok`, 다시 쓰지 않음). 한 `\r`이 합친 여러
+  paste도 하나다. 선택 메뉴에 쓰인 `\r`은 답이라 세지도 정산하지도 않는다. 버린 `\r`은 쓰이지
+  않았으니 셀 것도 거둘 것도 없다. reverse는 실제 턴 경계의 `consume_outstanding_prompt`
+  뿐이다. 잔량이 남으면 그 경계는 턴 사이가 아니라 **큐에 대기
   중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시 다시 연다
   (열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이 사라진다).
 - **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅(`close_local_command`)은
@@ -1921,8 +1924,8 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   재무장), `after_handoff`(경보를 넘기면 `Alarmed`), `queue_tasks`의 `fallback_secs`(창 재설정)만
   쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. `local_commands_without_turn`은 분류 지점(`send_keys`)에서만 삽입되고
   `close_local_command`에서만 소비된다. `outstanding_prompts`의 증가는
-  `note_prompt_outstanding`, 감소는 `consume_outstanding_prompt` 단 하나씩이며(재조정이 비우면
-  빚진 `\r`의 `counted`도 함께 지운다), 두 맵 모두
+  `note_prompt_outstanding`(`note_cr_written`과 hook-reply 형제에서만), 감소는 `consume_outstanding_prompt` 단
+  하나씩이며, 두 맵 모두
   `detach_panel`에서 패널과 함께 사라진다.
 - **Tests**: latch 후 패널을 다시 `Working`으로 깨워도 watch가 미정착으로 돌아가지 않고 기여가
   남는지; latch 후 도착한 `Stop` 훅이 리포트의 `last_message`를 덮지 못하는지; 정체 경보가 와도 backlog가

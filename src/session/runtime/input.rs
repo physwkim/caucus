@@ -50,13 +50,14 @@ const PROMPT_EFFECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScreenTrack {
-    /// A prompt opened this phase and its submitting `\r` is still held back
+    /// A prompt opened this phase and its submitting `\r` is still owed
     /// ([`Multiplexer::poll_pending_submits`]): the agent has not been asked
     /// to start anything yet.
     AwaitingSubmit,
-    /// The prompt's submit reached the PTY at this instant and nothing has
-    /// shown since. An idle prompt [`PROMPT_EFFECT_TIMEOUT`] later means the
-    /// prompt stalled.
+    /// The prompt's `\r` was no longer owed at this instant — written, or
+    /// given up with the line left unsubmitted — and nothing has shown since.
+    /// An idle prompt [`PROMPT_EFFECT_TIMEOUT`] later means the prompt
+    /// stalled.
     AwaitingEffect(Instant),
     /// No live-turn indicator yet, and the phase did not start at a submit
     /// caucus timed (a turn resumed past a blocked prompt): an idle prompt may
@@ -193,18 +194,25 @@ impl Multiplexer {
                 // Sub-panels carry no compose model, so a submit there always
                 // delivers (unchanged behaviour).
                 let delivers_prompt = submit && (!is_main || self.main_compose_since.is_some());
-                if let Some(p) = self.panels.iter_mut().find(|p| p.id == panel)
-                    && let Err(err) = p.write_input(&bytes)
-                {
-                    warn!(panel = %panel, error = %err, "panel write failed");
-                }
+                let written = match self.panels.iter_mut().find(|p| p.id == panel) {
+                    Some(p) => p
+                        .write_input(&bytes)
+                        .inspect_err(
+                            |err| warn!(panel = %panel, error = %err, "panel write failed"),
+                        )
+                        .is_ok(),
+                    None => false,
+                };
                 // A submitted line (Enter) typed directly into a panel is a
                 // prompt delivered by the user — flip it to `Working`, the
                 // same as the MCP `send_keys` path. An empty main submit is not
                 // a prompt: the keystroke still reaches the agent above, but no
-                // turn is opened and the panel stays put.
-                if delivers_prompt {
+                // turn is opened and the panel stays put — though it still
+                // submits a paste whose Enter is owed.
+                if written && delivers_prompt {
                     self.note_prompt_delivered(panel);
+                } else if written && submit {
+                    self.note_cr_written(panel, false);
                 }
             }
             InputAction::Caucus(cmd) => self.apply_command(cmd),
@@ -755,10 +763,14 @@ impl Multiplexer {
                 continue;
             }
             let activity = scan.activity;
+            let submit_owed = self.submit_pending(id);
             let probe = self
                 .lost_turn_probe
                 .entry(id)
                 .or_insert_with(|| LostTurnProbe::new(generation, now, ScreenTrack::Unconfirmed));
+            if probe.screen == ScreenTrack::AwaitingSubmit && !submit_owed {
+                probe.screen = ScreenTrack::AwaitingEffect(now);
+            }
             if let Some(loss) = probe.observe(generation, activity, now) {
                 due.push((id, loss));
             }
@@ -775,27 +787,6 @@ impl Multiplexer {
         }
     }
 
-    /// The deferred submitting `\r` of `panel`'s prompt reached the PTY
-    /// ([`Multiplexer::poll_pending_submits`]): start its prompt-effect clock.
-    pub(super) fn note_submit_written(&mut self, panel: PanelId) {
-        if let Some(probe) = self.lost_turn_probe.get_mut(&panel)
-            && probe.screen == ScreenTrack::AwaitingSubmit
-        {
-            probe.screen = ScreenTrack::AwaitingEffect(Instant::now());
-        }
-    }
-
-    /// The owed Enter of a line `panel` was given, which counted a prompt,
-    /// will not be written ([`Multiplexer::poll_pending_submits`]): the line
-    /// was never submitted, so its prompt is withdrawn, and a turn no other
-    /// prompt keeps open ends now as a stalled prompt. An Enter sent for that
-    /// line later is a submission of its own.
-    pub(super) fn withdraw_submission(&mut self, panel: PanelId) {
-        if !self.consume_outstanding_prompt(panel) {
-            self.reconcile_lost_turn(panel, LostTurn::Stalled);
-        }
-    }
-
     /// Single owner of lost-turn recovery ([`Multiplexer::poll_lost_turns`]):
     /// synthesize the missing turn boundary for a wedged `Working` panel
     /// *without inventing a result*. Close the phantom capture turn, clear the
@@ -808,7 +799,6 @@ impl Multiplexer {
     fn reconcile_lost_turn(&mut self, panel_id: PanelId, loss: LostTurn) {
         self.lost_turn_probe.remove(&panel_id);
         self.outstanding_prompts.remove(&panel_id);
-        self.uncount_owed_enter(panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return;
         };
@@ -994,62 +984,65 @@ impl Multiplexer {
         self.checked_branch_tips.insert(panel_id, tip);
     }
 
-    /// Mark a panel as having received a prompt: open a capture turn and flip
-    /// it to `Working` (`docs/design.md` §4). Used by the MCP `send_keys` path.
-    ///
-    /// A submitted prompt to the *main* panel consumes the input line, so any
-    /// compose hold is over — clear `main_compose_since` so the next round is
-    /// not held by a stale timestamp left from the line that was just sent.
+    /// Mark a panel as having received a prompt, its submitting `\r` just
+    /// written: count it, open a capture turn and flip it to `Working`
+    /// (`docs/design.md` §4).
     pub fn note_prompt_delivered(&mut self, panel_id: PanelId) {
-        self.note_submission(panel_id, Submission::Work, true);
+        self.note_cr_written(panel_id, true);
+        self.open_turn(panel_id, Submission::Work);
     }
 
-    /// [`Self::note_prompt_delivered`] for a submission of `kind`: every kind
-    /// opens the turn; only [`Submission::Work`] arms the panel's watch. A
-    /// `new_prompt` counts as an outstanding prompt unless it answers the
-    /// open turn; one submitted by an Enter another line already owes does
-    /// not, as that Enter submits both as one prompt. Returns whether it
-    /// counted.
-    pub(super) fn note_submission(
-        &mut self,
-        panel_id: PanelId,
-        kind: Submission,
-        new_prompt: bool,
-    ) -> bool {
-        if Some(panel_id) == self.main_panel_id {
-            self.main_compose_since = None;
-        }
-        // Does this submission add a turn, or resume the one already running?
-        //
-        // A panel paused on a blocked prompt (selection menu, `[y/N]`) has an
-        // open turn that has *not* ended — the agent is waiting inside it. A
-        // submission there is an **answer**: it resumes that same turn, so
-        // exactly one Stop still follows. Counting it as a second outstanding
-        // prompt makes that single Stop read as "a queued prompt is still
-        // pending", which pins the panel `Working` forever and its watch never
-        // settles — the worker finishes and main is never told.
-        //
-        // A submission into a *running but unblocked* turn is the opposite: the
-        // agent CLI queues it and runs it next, so it does bring its own Stop
-        // and must be counted. Computed here, before the mutable borrow, so the
-        // rule is uniform across every caller (`send_keys`, `select_option`, a
-        // human typing) rather than a flag each one has to get right.
-        let working_generation = self
+    /// A `\r` that submits `panel_id`'s input line was just written to its
+    /// PTY, by a send, a deferred Enter or a keypress, with `own_prompt` its
+    /// writer's line being a prompt. The only place a prompt is counted, so
+    /// the forward half of the outstanding-prompt accounting: submitted while
+    /// the panel's turn was open, a prompt opens no turn of its own (the agent
+    /// CLI queues it), so without this count the *earlier* turn's Stop would
+    /// pass for its boundary. The `\r` submits a paste whose Enter is still
+    /// owed too, so that Enter is settled here and its line counted with this
+    /// one, once.
+    ///
+    /// Into a panel paused on a blocked prompt (selection menu, `[y/N]`) the
+    /// `\r` is an **answer**: it resumes the open turn, which has *not*
+    /// ended, so exactly one Stop still follows. Counting it would make that
+    /// single Stop read as "a queued prompt is still pending", pinning the
+    /// panel `Working` forever with its watch never settled; and it submits
+    /// no pasted line, so an owed Enter stays owed.
+    pub(super) fn note_cr_written(&mut self, panel_id: PanelId, own_prompt: bool) {
+        let answers_blocked_prompt = self
             .panels
             .iter()
             .find(|p| p.id == panel_id && p.state() == PanelState::Working)
-            .map(|p| p.grid().generation());
-        let resumes_open_turn = working_generation
+            .map(|p| p.grid().generation())
             .is_some_and(|generation| self.panel_blocked_cached(panel_id, generation).is_some());
+        if answers_blocked_prompt {
+            return;
+        }
+        let owed_prompt = self.settle_owed_enter(panel_id);
+        if own_prompt || owed_prompt {
+            self.note_prompt_outstanding(panel_id);
+        }
+    }
+
+    /// Open the turn a prompt of `kind` starts on `panel_id`, its text
+    /// written: every kind opens it; only [`Submission::Work`] arms the
+    /// panel's watch. A prompt to the *main* panel consumes the input line,
+    /// so any compose hold is over — `main_compose_since` is cleared so the
+    /// next round is not held by a stale timestamp left from the line that
+    /// was just sent.
+    pub(super) fn open_turn(&mut self, panel_id: PanelId, kind: Submission) {
+        if Some(panel_id) == self.main_panel_id {
+            self.main_compose_since = None;
+        }
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
-            return false;
+            return;
         };
         panel.begin_turn();
         let opened = matches!(panel.state(), PanelState::Spawning | PanelState::Idle);
         if opened {
             let _ = lifecycle::transition(panel, PanelState::Working);
-            // The phase starts at this submit, so its effect is timed: from
-            // now when the `\r` went inline, from the deferred write otherwise.
+            // The phase starts here, so its effect is timed: from now when the
+            // `\r` went inline, from once no Enter is owed otherwise.
             let generation = panel.grid().generation();
             let now = Instant::now();
             let screen = if self.submit_pending(panel_id) {
@@ -1076,30 +1069,19 @@ impl Multiplexer {
         if kind == Submission::Work {
             self.arm_worker_watch(panel_id);
         }
-        // Forward half of the outstanding-prompt accounting. Submitted while
-        // the panel's turn was already open, this prompt opens no turn of its
-        // own (the agent CLI queues it), so without this count the *earlier*
-        // turn's Stop would pass for its boundary. An answer to a blocked
-        // prompt is excluded: it resumes the open turn and brings no extra Stop.
-        let counted = new_prompt && !resumes_open_turn;
-        if counted {
-            self.note_prompt_outstanding(panel_id);
-        }
-        counted
     }
 
     /// Forward half of `outstanding_prompts`: one more prompt is in flight on
     /// `panel_id`. Called only from the two paths that actually submit one —
-    /// [`Multiplexer::note_prompt_delivered`] and
+    /// a written `\r` ([`Multiplexer::note_cr_written`]) and
     /// [`Multiplexer::reopen_turn_after_hook_delivery`].
     fn note_prompt_outstanding(&mut self, panel_id: PanelId) {
         *self.outstanding_prompts.entry(panel_id).or_insert(0) += 1;
     }
 
     /// Reverse half of `outstanding_prompts`, and its only decrement: consume
-    /// the prompt whose turn just ended on `panel_id`, or whose Enter was
-    /// given up ([`Self::withdraw_submission`]), and report whether another
-    /// one is still queued behind it.
+    /// the prompt whose turn just ended on `panel_id`, and report whether
+    /// another one is still queued behind it.
     ///
     /// `true` means the panel is not between turns at all — the agent CLI is
     /// about to run the next queued prompt — so the caller must keep the panel
