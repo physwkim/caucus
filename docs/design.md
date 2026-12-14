@@ -667,7 +667,8 @@ env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus
 `kind`: `stop | tool_blocked | error`.
 
 `queued_prompts`: Stop hook이 transcript에서 읽은, 턴이 멈출 때 claude가 아직
-큐에 쥐고 있던 프롬프트 수(§7.11). 읽지 못하면 필드가 없고, 없음은 0으로 읽는다.
+큐에 쥐고 있던 프롬프트 수(§7.11) — 그 claude 프로세스가 시작한 뒤의 기록만 센다.
+읽지 못했거나 프로세스의 시작 시각을 모르면 필드가 없고, 없음은 0으로 읽는다.
 `prompts_taken`: 같은 transcript에서 멈춘 턴 안에 있는 제출 프롬프트 수 — 제출이
 연 턴이면(`promptSource`가 `typed`·`suggestion_accepted`) 그 턴 자신의 프롬프트,
 그리고 턴 도중 흡수한 큐 항목 각각. 큐나 알림이 연 턴(`queued`·`system`)의 자기
@@ -1184,6 +1185,11 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   기록을 만든 뒤 100–117ms 지나서야 디스크에 쓴다(실측 세 번). Stop hook 전에는 그때까지의
   기록을 쓰는 것으로 보인다 — Stop 15–350ms 전에 큐에 들어간 26개는 모두 보였다 —
   그러나 Stop 3ms 전에 들어간 하나는 Stop hook이 보지 못했다.
+- 큐는 claude 프로세스의 메모리에 있다. 프롬프트가 큐에 있는 채 kill된 claude의
+  enqueue는 짝 없이 transcript에 남고, `--resume`은 같은 파일에 이어 쓰면서 그 큐를
+  되살리지 않는다(실측). 그래서 Stop hook은 `CLAUDE_PID` 프로세스의 시작 시각
+  (Linux `/proc/<pid>/stat`, macOS `proc_pidinfo`) 이후의 큐 기록만 센다.
+  transcript에는 프로세스 시작을 적는 기록이 없다.
 - 큐에는 제출된 프롬프트 말고도 background task 알림이 들어간다(제출 신호 없음).
   턴에 흡수된 항목은 `queued_command` attachment로 기록되고 `commandMode`가
   제출이면 `prompt`, 알림이면 `task-notification`이다. user 기록은 자기 턴의
