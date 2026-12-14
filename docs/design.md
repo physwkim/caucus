@@ -2179,8 +2179,10 @@ reply 공용), question notice, blocked-prompt notice, stranded nudge, resume no
 알림도 버린다(`close_tasks_of`). 한 패널에는 지시, 정착 보고,
 알림 순으로 보낸다. 취소 알림은 맡은 패널이 그 Task를 받은 적이 있을 때만 간다.
 
-envelope은 패널 watch(§4)를 무장하지 않는다. 그 일의 결과는 Task로 돌아오므로, 같은 턴의 화면
-텍스트까지 main에 배달하면 같은 일이 두 번, 다른 모양으로 보고된다. 턴·`Working`·미결 프롬프트
+정착하지 않은 Task를 맡고 있는 패널에 보내는 envelope은 패널 watch(§4)를 무장하지 않는다. 그 턴의
+결과는 Task로 돌아오므로, 같은 턴의 화면 텍스트까지 main에 배달하면 같은 일이 두 번, 다른 모양으로
+보고된다. 그런 Task가 없는 패널(키로 일을 받고 그중 일부를 위임한 패널)에 가는 정착 보고나 취소 알림이
+여는 턴은 보통의 일이므로 watch를 무장한다 — 그 패널의 최종 결과가 main에 닿게. 턴·`Working`·미결 프롬프트
 회계(I-9)는 다른 프롬프트와 같다.
 
 **계약.** 모든 패널의 시스템 프롬프트에 task contract(`role::prompt::task_contract`)가 붙는다: `[task …]`

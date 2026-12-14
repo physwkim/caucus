@@ -155,8 +155,9 @@ impl LostTurnProbe {
 pub(super) enum Submission {
     /// Work for the panel: a prompt, an answer, a hand-typed line.
     Work,
-    /// A task envelope (`docs/design.md` §13.7): its result comes back as
-    /// the task, not as the panel's screen.
+    /// A task envelope (`docs/design.md` §13.7) to a panel holding a task
+    /// not settled: the turn's result comes back as that task, not as the
+    /// panel's screen.
     TaskEnvelope,
 }
 

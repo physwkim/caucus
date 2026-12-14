@@ -647,7 +647,7 @@ impl Multiplexer {
     /// Reads `watched_in_flight` as well as `watches`, so the answer does not
     /// depend on whether a delivery path currently holds the watch out of the
     /// list — see that field for the double-watch this closes.
-    fn worker_watched(&self, panel: PanelId) -> bool {
+    pub(super) fn worker_watched(&self, panel: PanelId) -> bool {
         self.watched_in_flight.contains(&panel) || self.watches.iter().any(|w| w.panel == panel)
     }
 

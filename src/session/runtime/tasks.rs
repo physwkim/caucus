@@ -459,7 +459,15 @@ impl Multiplexer {
             states: Some(ENVELOPE_STATES.iter().map(|s| s.to_string()).collect()),
             role: None,
         };
-        self.begin_send_if(panel, &text, true, condition, tx, Submission::TaskEnvelope);
+        // The turn an envelope opens comes back as a task while the panel
+        // holds one not settled; otherwise (a report or cancel reaching a
+        // panel whose work came by keys) it is ordinary work, and watched.
+        let kind = if self.tasks.has_running_assigned_to(panel) {
+            Submission::TaskEnvelope
+        } else {
+            Submission::Work
+        };
+        self.begin_send_if(panel, &text, true, condition, tx, kind);
         self.outbox
             .in_flight
             .insert(panel, InFlight { sent, reply: rx });
@@ -1985,6 +1993,39 @@ mod tests {
                 screen(&mut mux, fresh).contains(&format!("[task {task} from user] do it")),
                 "typed again into the new panel"
             );
+            mux.shutdown();
+        }
+
+        /// An envelope to a panel holding a running task arms no watch, its
+        /// result coming back as the task; a report reaching a delegator that
+        /// holds none opens ordinary work, which main hears through a watch.
+        #[tokio::test]
+        async fn a_report_to_a_delegator_holding_no_task_is_watched() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let main = agent(&mut mux, "main");
+            mux.main_panel_id = Some(main);
+            let lead = agent(&mut mux, "lead");
+            let helper = agent(&mut mux, "helper");
+            let part = delegate_as(&mut mux, Principal::Panel(lead), helper, "part");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(!mux.worker_watched(helper), "an instruction is the task");
+            report(
+                &mut mux,
+                part,
+                helper,
+                Report::Completed,
+                Some("done"),
+                Vec::new(),
+            );
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(
+                screen(&mut mux, lead).contains(&format!("[task {part} report from helper]")),
+                "reported"
+            );
+            assert!(mux.worker_watched(lead), "the lead's own work goes on");
             mux.shutdown();
         }
 
