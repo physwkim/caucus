@@ -2156,7 +2156,9 @@ Task를 받기도 하고 맡기기도 하는 패널(main, 위임하는 빔라인
 두 머리는 모양으로 갈린다. caucus가 main에 넣는 다른 글 — 워커 배달(push·pull·hook
 reply 공용), question notice, blocked-prompt notice, stranded nudge, resume notice — 도 조립하는 자리에서
 같은 함수를 지난다. `[task ` escape도 그 함수(`visible`) 안에 있으므로, 워커의 마지막 메시지나 질문이
-`[task … report from …]` 줄을 지어내도 main에는 `\[task `로 보인다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
+`[task … report from …]` 줄을 지어내도 main에는 `\[task `로 보인다. 읽는 쪽에게 같은 머리로 보이는
+변형도 escape한다: `[` 뒤에 공백(탭·NBSP 포함)이 얼마든 오고 대소문자 상관없이 `task`가 오면 그 `[`를
+`\[`로 쓴다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
 거부되고 다음 tick에 다시 시도한다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
 입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
 메시지)와 정착 보고는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림(취소, 리마인더)은

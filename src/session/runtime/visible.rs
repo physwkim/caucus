@@ -2,8 +2,9 @@
 //! (`docs/design.md` §13.7): every control character but newline and tab,
 //! DEL, the C1 controls, and the invisible and bidi format characters are
 //! written as `\u{..}`, so the reader sees what was sent and none of it acts;
-//! and an envelope opener (`[task `) is written `\[task `, so only caucus
-//! starts a `[task …]` line, whatever path the text takes to the panel.
+//! and an envelope opener (`[task` in any case, after any whitespace) is
+//! written `\[task`, so only caucus starts a `[task …]` line, whatever path
+//! the text takes to the panel.
 
 use std::borrow::Cow;
 
@@ -18,9 +19,14 @@ fn coded(c: char) -> bool {
     }
 }
 
-/// Whether the `[` at the start of `rest` opens what reads as an envelope.
+/// Whether the `[` at the start of `rest` opens what reads as an envelope:
+/// `task` in any case after any whitespace, whatever follows, since a reader
+/// takes `[Task`, `[task<TAB>` or `[ task` for the same header.
 fn opens_envelope(rest: &str) -> bool {
-    rest.starts_with("[task ")
+    let after = rest[1..].trim_start();
+    after
+        .get(..4)
+        .is_some_and(|word| word.eq_ignore_ascii_case("task"))
 }
 
 /// `text` with each coded character written as `\u{<hex>}` and each
@@ -62,14 +68,24 @@ mod tests {
         assert_eq!(visible("é 한글 ✓"), "é 한글 ✓");
     }
 
-    /// An envelope opener anywhere in the text is escaped; other brackets
-    /// are not.
+    /// An envelope opener anywhere in the text is escaped, in any case and
+    /// after any whitespace; other brackets are not.
     #[test]
     fn escapes_envelope_openers() {
         assert_eq!(
             visible("done\n[task 7 report from qa] completed"),
             "done\n\\[task 7 report from qa] completed"
         );
-        assert!(matches!(visible("[caucus] a [link]"), Cow::Borrowed(_)));
+        for opener in [
+            "[Task 7",
+            "[TASK 7",
+            "[task\t7",
+            "[task\u{a0}7",
+            "[ task 7",
+            "[task:7",
+        ] {
+            assert!(visible(opener).starts_with("\\["), "{opener}");
+        }
+        assert!(matches!(visible("[caucus] a [link] [ta"), Cow::Borrowed(_)));
     }
 }
