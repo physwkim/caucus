@@ -1005,6 +1005,38 @@ impl Multiplexer {
         }
     }
 
+    /// Close the tasks of every panel an open task names that is neither on
+    /// screen nor `pending` (a sub-host panel its host may still bring
+    /// back): after a resume nothing can bring it back, as when a crash fell
+    /// between rebinding tasks and writing the session record.
+    pub(crate) fn close_orphaned_tasks(&mut self, pending: &[PanelId], fate: &str) {
+        let known: HashSet<PanelId> = self
+            .panels
+            .iter()
+            .map(|p| p.id)
+            .chain(pending.iter().copied())
+            .collect();
+        let mut orphans: Vec<PanelId> = self
+            .tasks
+            .all()
+            .filter(|t| !t.state.is_terminal())
+            .flat_map(|t| {
+                let delegator = match t.delegator {
+                    Principal::Panel(id) => Some(id),
+                    Principal::User => None,
+                };
+                [Some(t.tenant), delegator]
+            })
+            .flatten()
+            .filter(|id| !known.contains(id))
+            .collect();
+        orphans.sort();
+        orphans.dedup();
+        for panel in orphans {
+            self.close_tasks_of(panel, fate);
+        }
+    }
+
     /// Whether the assignee has seen `info`'s task: an instruction of it was
     /// delivered or is being typed.
     fn assignee_has_seen(&self, info: &TaskInfo) -> bool {
@@ -1116,6 +1148,21 @@ mod tests {
                 if u.status.state == TaskState::Failed),
             "{events:?}"
         );
+        mux.shutdown();
+    }
+
+    /// After a resume, a task naming a panel that is neither on screen nor a
+    /// sub-host panel still to come back is closed; the others are kept.
+    #[tokio::test]
+    async fn a_resume_closes_tasks_left_with_no_panel() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let (lost, pending) = (PanelId::new(), PanelId::new());
+        let orphan = delegate(&mut mux, lost);
+        let waiting = delegate(&mut mux, pending);
+        mux.close_orphaned_tasks(&[pending], "could not be restored on resume");
+        assert_eq!(mux.tasks.get(&orphan).unwrap().state, TaskState::Failed);
+        assert_eq!(mux.tasks.get(&waiting).unwrap().state, TaskState::Submitted);
         mux.shutdown();
     }
 

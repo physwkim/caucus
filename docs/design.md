@@ -2031,7 +2031,10 @@ kill된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에 맡�
 쪽이 영원히 기다리지 않게. 그 패널이 맡긴 열린 Task는 caucus가 CANCELED로 닫고, 그 Task를 본 맡은
 패널에는 취소 envelope(`from caucus`)이 간다. 그 패널에게 빚진 보고는 읽을 쪽이 없으므로 표시하고
 끝낸다. 한 주인이 셋을 한다(`TaskStore::close_tasks_of`). 세션 종료(shutdown)는 Task를 그대로 둔다. 패널이 `Exited`가
-된 것만으로는 바꾸지 않는다: `restart_panel`이 되살릴 수 있다. 다만 `Exited` 패널은 그 id로 다시 돌지
+된 것만으로는 바꾸지 않는다: `restart_panel`이 되살릴 수 있다. resume은 로컬 패널을 모두 되살린 뒤,
+열린 Task가 가리키는 패널 중 화면에도 없고 아직 돌아올 sub-host 패널도 아닌 것의 Task를 같은 주인으로
+닫는다(`close_orphaned_tasks`) — 재바인딩과 session record 쓰기 사이에 caucus가 죽으면 Task 파일은 새
+id를, record는 옛 id를 가리켜 아무도 그 Task를 되찾지 못하기 때문이다. 다만 `Exited` 패널은 그 id로 다시 돌지
 않으므로(재시작은 Task가 옮겨 가는 새 패널이다) envelope을 보내지 않고 새 Task도 받지 않는다 —
 화면에 없는 패널과 같다(`takes_envelopes`). 새 Task는 `invalid_request`("has exited")로 거부된다.
 

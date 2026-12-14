@@ -596,6 +596,16 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
     // branch (and the re-persisted record below carries the true high-water).
     mux.seed_role_counts_floor(&record.role_counts);
 
+    // Every local panel is back or its tasks are closed; a task still naming
+    // some other panel (a crash between a rebind and the record's write) has
+    // none to come back to.
+    let pending: Vec<crate::session::id::PanelId> = panels
+        .iter()
+        .filter(|p| p.host.is_some())
+        .filter_map(|p| p.panel_id)
+        .collect();
+    mux.close_orphaned_tasks(&pending, NOT_RESTORED);
+
     // Restore the panel arrangement, then persist the rebuilt roster.
     mux.set_layout_mode(record.layout_mode);
     mux.persist_record();
