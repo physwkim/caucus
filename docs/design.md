@@ -2212,6 +2212,8 @@ UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
 **리마인더.** 패널의 턴이 Stop 신호로 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
 Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 끝낸 것이다 — 리마인더 envelope 하나를
 보내고 `task_reminded`를 기록한다. Task마다 지시(새 Task 또는 이어지는 메시지) 하나에 한 번뿐이다.
+리마인더의 글은 보낼 때 쓴다: 큐에서 기다리는 사이 Task가 정착했거나 다른 패널로 옮겨 갔으면 보내지
+않고 버린다(`Notice::Reminder`) — 이미 닫힌 Task를 보고하라고 하지 않게.
 자기가 맡긴 Task가 아직 정착하지 않은(SUBMITTED·WORKING) 패널은 그것을 기다리는 중이므로 리마인더를 받지 않는다(맡긴 Task가 입력·승인을 물으면 그쪽이 이 패널을 기다리는 것이므로 리마인더를 막지 않는다). caucus는 결과를
 지어내지 않는다.
 

@@ -61,7 +61,7 @@ pub(super) struct TaskOutbox {
     /// Dropped with a panel gone for good, or for a fresh conversation, which
     /// never saw the tasks they are about. Not persisted: a notice lost to a
     /// session restart is told again by the task itself.
-    notices: HashMap<PanelId, VecDeque<String>>,
+    notices: HashMap<PanelId, VecDeque<Notice>>,
     /// The envelope being typed into each panel and its send's answer.
     in_flight: HashMap<PanelId, InFlight>,
     /// Whether the store may hold an instruction not yet sent to a live
@@ -88,9 +88,19 @@ impl TaskOutbox {
         }
     }
 
-    fn notice(&mut self, panel: PanelId, text: String) {
-        self.notices.entry(panel).or_default().push_back(text);
+    fn notice(&mut self, panel: PanelId, notice: Notice) {
+        self.notices.entry(panel).or_default().push_back(notice);
     }
+}
+
+/// A notice owed a panel about a task it was handed.
+#[derive(Debug, Clone)]
+pub(super) enum Notice {
+    /// Told as written: a cancel, a refused report.
+    Told(String),
+    /// Report `task`, left unreported when a turn ended. Written when sent,
+    /// and dropped if by then the task has settled or moved to another panel.
+    Reminder(TaskId),
 }
 
 struct InFlight {
@@ -109,7 +119,7 @@ enum Sent {
         task: TaskId,
         seq: u64,
     },
-    Notice(String),
+    Notice(Notice),
 }
 
 /// `[task <id> from <sender>] <body>`: a task, a message on it or caucus's
@@ -328,12 +338,12 @@ impl Multiplexer {
                     self.outbox.reports_pending = true;
                 }
                 (Some(ControlResponse::Ok), Sent::Notice(_)) => {}
-                (Some(ControlResponse::Refused { .. }), Sent::Notice(text)) => {
+                (Some(ControlResponse::Refused { .. }), Sent::Notice(notice)) => {
                     self.outbox
                         .notices
                         .entry(panel)
                         .or_default()
-                        .push_front(text);
+                        .push_front(notice);
                 }
                 (answer, Sent::Instruction { .. }) => {
                     if !matches!(answer, Some(ControlResponse::Refused { .. })) {
@@ -423,17 +433,39 @@ impl Multiplexer {
             {
                 continue;
             }
-            let Some(text) = self
+            while let Some(notice) = self
                 .outbox
                 .notices
                 .get_mut(&panel)
                 .and_then(VecDeque::pop_front)
-            else {
-                continue;
-            };
-            self.send_envelope(panel, text.clone(), Sent::Notice(text));
+            {
+                if let Some(text) = self.notice_text(panel, &notice) {
+                    self.send_envelope(panel, text, Sent::Notice(notice));
+                    break;
+                }
+            }
         }
         self.outbox.notices.retain(|_, queue| !queue.is_empty());
+    }
+
+    /// The envelope `notice` is typed into `panel` as, or none when it no
+    /// longer applies: a reminder on a task settled or moved meanwhile.
+    pub(super) fn notice_text(&self, panel: PanelId, notice: &Notice) -> Option<String> {
+        match notice {
+            Notice::Told(text) => Some(text.clone()),
+            Notice::Reminder(task) => {
+                let info = self.tasks.get(&task.to_string())?;
+                if info.tenant != panel || info.state.is_settled() {
+                    return None;
+                }
+                let body = crate::role::prompt::task_reminder(
+                    &self.reports_via(panel),
+                    &task.to_string(),
+                    info.state.words(),
+                );
+                Some(envelope(*task, "caucus", &body))
+            }
+        }
     }
 
     /// Whether `panel` is on screen with its agent running. A panel not on
@@ -582,18 +614,12 @@ impl Multiplexer {
         if self.tasks.has_running_delegated_by(panel) {
             return;
         }
-        let reports = self.reports_via(panel);
         for task in self.tasks.owed_reminder(panel) {
-            let Some(state) = self.tasks.get(&task.to_string()).map(|t| t.state) else {
-                continue;
-            };
             if let Err(err) = self.tasks.mark_reminded(task) {
                 warn!(%task, %err, "task reminder not recorded; not sent");
                 continue;
             }
-            let body =
-                crate::role::prompt::task_reminder(&reports, &task.to_string(), state.words());
-            self.outbox.notice(panel, envelope(task, "caucus", &body));
+            self.outbox.notice(panel, Notice::Reminder(task));
             self.record_lane_event(
                 panel,
                 LaneEventKind::TaskReminded {
@@ -797,7 +823,8 @@ impl Multiplexer {
             Ok(task) => {
                 let body =
                     format!("your report was refused: {message}. Nothing changed on the task.");
-                self.outbox.notice(panel, envelope(task, "caucus", &body));
+                self.outbox
+                    .notice(panel, Notice::Told(envelope(task, "caucus", &body)));
             }
             Err(_) => warn!(%panel, task = %raw, "task report names no task id; dropped"),
         }
@@ -930,11 +957,11 @@ impl Multiplexer {
             let mut notices = self.outbox.notices.remove(&old).unwrap_or_default();
             if resumed {
                 if let Some(InFlight {
-                    sent: Sent::Notice(text),
+                    sent: Sent::Notice(notice),
                     ..
                 }) = typing
                 {
-                    notices.push_front(text);
+                    notices.push_front(notice);
                 }
                 let queue = self.outbox.notices.entry(new).or_default();
                 notices.extend(queue.drain(..));
@@ -993,7 +1020,7 @@ impl Multiplexer {
             by,
             "canceled: stop work on this task and do not report on it.",
         );
-        self.outbox.notice(tenant, text);
+        self.outbox.notice(tenant, Notice::Told(text));
     }
 }
 
@@ -2060,7 +2087,7 @@ mod tests {
             let panel = mux.panels.iter_mut().find(|p| p.id == worker).unwrap();
             crate::panel::lifecycle::transition(panel, PanelState::Exited).unwrap();
             mux.outbox
-                .notice(worker, "[task 1 from user] canceled".into());
+                .notice(worker, Notice::Told("[task 1 from user] canceled".into()));
             mux.poll_task_delivery();
             assert_eq!(mux.outbox.notices[&worker].len(), 1, "kept while exited");
 
@@ -2071,13 +2098,13 @@ mod tests {
             assert!(screen(&mut mux, resumed).contains("[task 1 from user] canceled"));
 
             mux.outbox
-                .notice(resumed, "[task 2 from user] canceled".into());
+                .notice(resumed, Notice::Told("[task 2 from user] canceled".into()));
             let fresh = agent(&mut mux, "worker");
             mux.rebind_tasks(Some(resumed), fresh, false);
             assert!(!mux.outbox.notices.contains_key(&fresh), "fresh: dropped");
 
             mux.outbox
-                .notice(fresh, "[task 3 from user] canceled".into());
+                .notice(fresh, Notice::Told("[task 3 from user] canceled".into()));
             mux.close_tasks_of(fresh, "was killed");
             assert!(!mux.outbox.notices.contains_key(&fresh), "gone: dropped");
             mux.shutdown();
@@ -2490,7 +2517,8 @@ mod tests {
             mux.poll_task_delivery();
             mux.poll_task_delivery();
             stop(&mut mux, worker);
-            let notice = mux.outbox.notices[&worker].front().unwrap().clone();
+            let queued = mux.outbox.notices[&worker].front().unwrap();
+            let notice = mux.notice_text(worker, queued).unwrap();
             assert!(
                 notice.contains(&format!("call the `task_update` tool for task {task}")),
                 "{notice}"
@@ -2537,7 +2565,8 @@ mod tests {
             let line = report_line(&mux, other, task, TaskState::Completed);
             mux.ingest_signal(line, None, None);
             assert_eq!(state(&mux), TaskState::Submitted, "not the assignee");
-            let notice = mux.outbox.notices[&other].front().unwrap().clone();
+            let queued = mux.outbox.notices[&other].front().unwrap();
+            let notice = mux.notice_text(other, queued).unwrap();
             assert!(
                 notice.starts_with(&format!(
                     "[task {task} from caucus] your report was refused:"
@@ -2552,7 +2581,8 @@ mod tests {
             let line = report_line(&mux, worker, task, TaskState::Failed);
             mux.ingest_signal(line, None, None);
             assert_eq!(state(&mux), TaskState::Completed, "final");
-            assert!(mux.outbox.notices[&worker][0].contains("refused"));
+            let queued = &mux.outbox.notices[&worker][0];
+            assert!(mux.notice_text(worker, queued).unwrap().contains("refused"));
             mux.shutdown();
         }
 
@@ -2568,7 +2598,8 @@ mod tests {
             mux.poll_task_delivery();
             stop(&mut mux, worker);
             assert_eq!(reminders(&mux, worker), 1);
-            let notice = mux.outbox.notices[&worker].front().unwrap().clone();
+            let queued = mux.outbox.notices[&worker].front().unwrap();
+            let notice = mux.notice_text(worker, queued).unwrap();
             assert!(
                 notice.starts_with(&format!("[task {task} from caucus] reminder")),
                 "{notice}"
@@ -2599,6 +2630,33 @@ mod tests {
                 1,
                 "an input-required task is not reminded"
             );
+            mux.shutdown();
+        }
+
+        /// A reminder still queued when its task settles is not typed: it
+        /// would have the panel report a task already closed.
+        #[tokio::test]
+        async fn a_reminder_on_a_task_settled_meanwhile_is_dropped() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            stop(&mut mux, worker);
+            assert_eq!(mux.outbox.notices[&worker].len(), 1, "reminder queued");
+            report(
+                &mut mux,
+                task,
+                worker,
+                Report::Completed,
+                Some("done"),
+                Vec::new(),
+            );
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(!mux.outbox.notices.contains_key(&worker), "dropped");
+            assert!(!screen(&mut mux, worker).contains("reminder"), "not typed");
             mux.shutdown();
         }
 
