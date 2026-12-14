@@ -2494,6 +2494,51 @@ mod tests {
         id
     }
 
+    /// A codex worker's notify reports its message without ending its turn;
+    /// once its screen closes the turn, that message is the watch's result.
+    #[tokio::test]
+    async fn a_codex_workers_reported_message_is_its_watched_result() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = push_cat_panel(&mut mux, "main", PanelState::Working);
+        mux.main_panel_id = Some(main);
+        let codex = push_cat_panel(&mut mux, "worker", PanelState::Working);
+        let mut manifest = crate::agent::manifest::AgentManifest::new(
+            mux.session.id,
+            codex,
+            "worker",
+            "worker-1",
+            crate::role::spec::AgentCli::Codex,
+            None,
+        );
+        let root = mux.session.root_dir.clone();
+        crate::agent::manifest::record_prompt_delivered(&mut manifest, &root).unwrap();
+        mux.manifests.insert(codex, manifest);
+        assert!(mux.arm_worker_watch(codex));
+
+        mux.handle_signal(TurnSignal::now(
+            mux.session.id,
+            codex,
+            crate::signal::TurnKind::Stop,
+            Some("3 findings".into()),
+            serde_json::json!({ "type": "agent-turn-complete" }),
+        ));
+        assert_eq!(
+            mux.panels[1].state(),
+            PanelState::Working,
+            "its screen's turn"
+        );
+        let manifest = mux.manifests.get_mut(&codex).unwrap();
+        crate::agent::manifest::record_turn_reconciled(manifest, &root).unwrap();
+        mux.panels[1].state = PanelState::Idle;
+        mux.poll_worker_watches();
+
+        let w = &mux.watches[watch_of(&mux, codex)];
+        assert!(w.settled.is_some());
+        assert_eq!(w.captured, ["3 findings"]);
+        mux.shutdown();
+    }
+
     /// `queue_tasks` configures the watch on a panel caucus is already watching,
     /// appending its tasks and applying the options — it never arms a second
     /// watch, which is what keeps delivery exactly-once without a ledger.

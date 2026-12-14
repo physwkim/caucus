@@ -220,16 +220,20 @@ impl AgentManifest {
             .any(|e| matches!(e.kind, LaneEventKind::PromptStalled))
     }
 
-    /// The final message of a turn that **ended at or after `mark`**, or
-    /// `None` if no turn signal arrived since. On a panel whose turns its
-    /// hooks end, `last_message` is written only beside a `TurnCompleted`
-    /// event (`record_turn_completed`), so a `TurnCompleted` past `mark` is
-    /// what proves the message is not an earlier turn's. A Screen-mode panel
-    /// has none (`record_turn_report`).
+    /// The final message a turn signal brought **at or after `mark`**, or
+    /// `None` if none arrived since. `last_message` is written only beside a
+    /// `TurnCompleted` (`record_turn_completed`) or, on a Screen-mode panel, a
+    /// `TurnReported` (`record_turn_report`), so one past `mark` is what
+    /// proves the message is not an earlier turn's.
     pub fn last_message_since(&self, mark: TurnMark) -> Option<&str> {
         self.events_since(mark)
             .iter()
-            .any(|e| matches!(e.kind, LaneEventKind::TurnCompleted))
+            .any(|e| {
+                matches!(
+                    e.kind,
+                    LaneEventKind::TurnCompleted | LaneEventKind::TurnReported
+                )
+            })
             .then(|| self.last_message())
             .flatten()
     }
@@ -404,12 +408,16 @@ pub(crate) fn record_turn_completed(
 }
 
 /// Record what a turn signal of a Screen-mode panel says — its message and
-/// transcript — without ending a turn: its turns are its screen's.
+/// transcript — as a `TurnReported` event, without ending a turn or moving
+/// `derived_state`: its turns are its screen's.
 pub(crate) fn record_turn_report(
     manifest: &mut AgentManifest,
     session_root: &Path,
     signal: &crate::signal::TurnSignal,
 ) -> Result<(), ManifestError> {
+    manifest
+        .lane_events
+        .push(LaneEvent::now(LaneEventKind::TurnReported));
     note_turn_signal(manifest, signal, false);
     to_disk(manifest, session_root)
 }
@@ -725,6 +733,7 @@ fn event_label(kind: &LaneEventKind) -> String {
         LaneEventKind::Started => "started".into(),
         LaneEventKind::PromptDelivered => "prompt_delivered".into(),
         LaneEventKind::TurnCompleted => "turn_completed".into(),
+        LaneEventKind::TurnReported => "turn_reported".into(),
         LaneEventKind::LocalCommandCompleted { command } => {
             format!("local_command_completed ({command})")
         }

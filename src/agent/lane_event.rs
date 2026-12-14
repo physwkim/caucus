@@ -71,6 +71,10 @@ pub enum LaneEventKind {
     /// A turn signal was received for this panel, whatever kind it carried: the
     /// turn ended. Produced by `manifest::record_turn_completed`.
     TurnCompleted,
+    /// A turn signal of a Screen-mode panel: a new final message, though not
+    /// the end of a turn, which is its screen's. Produced by
+    /// `manifest::record_turn_report`.
+    TurnReported,
     /// A local slash command (`/compact`, `/clear`) finished in the panel.
     /// Such a command runs no agent turn, so no Stop hook ever fires for it —
     /// its completion arrives as a lifecycle signal (`PostCompact` /
@@ -225,6 +229,9 @@ mod tests {
                 LaneEventKind::TurnCompleted => {
                     (manifest, "LaneEvent::now(LaneEventKind::TurnCompleted)")
                 }
+                LaneEventKind::TurnReported => {
+                    (manifest, "LaneEvent::now(LaneEventKind::TurnReported)")
+                }
                 LaneEventKind::LocalCommandCompleted { .. } => {
                     (manifest, "LaneEventKind::LocalCommandCompleted {")
                 }
@@ -260,6 +267,7 @@ mod tests {
             LaneEventKind::Started,
             LaneEventKind::PromptDelivered,
             LaneEventKind::TurnCompleted,
+            LaneEventKind::TurnReported,
             LaneEventKind::LocalCommandCompleted {
                 command: "/compact".into(),
             },

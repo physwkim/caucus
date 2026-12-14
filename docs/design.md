@@ -1200,7 +1200,9 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
 턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상
 경로다). Stop이 말하는 것 — `last_message`, transcript, 그 턴의 커밋, 맡은 Task의
 리마인더 — 은 기록하되 턴을 끝내지 않는다(`manifest::record_turn_report`):
-`TurnCompleted`를 남기지 않고 `derived_state`를 건드리지 않는다. Hook 모드 패널에서는 패널 자신의 claude로 증명된(§7.10의 `Panel`) 제출만
+`TurnCompleted` 대신 `TurnReported`를 남기고 `derived_state`를 건드리지 않는다.
+`last_message_since`는 둘 중 하나가 표시 뒤에 있어야 메시지를 새것으로 보므로, 화면이
+그 턴을 닫으면 watch는 그 메시지를 결과로 읽는다. Hook 모드 패널에서는 패널 자신의 claude로 증명된(§7.10의 `Panel`) 제출만
 패널의 것으로 세고, `Unproven`·`Nested`의 제출은 버린다. Hook 모드에서:
 
 - **send는 스스로를 밝힌다**: claude가 `user` 기록에 프롬프트로 남길 줄이면,
