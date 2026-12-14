@@ -811,21 +811,26 @@ impl Multiplexer {
         }
     }
 
-    /// Whether another turn follows the submit-hooked panel's Stop `signal`:
-    /// claude still holds a queued prompt, or more submits carried the
-    /// stopping turn's id than its transcript shows in that turn. A submit
-    /// reaches caucus before claude writes it down as queued, so this sees
-    /// one queued just before the Stop.
+    /// Whether another turn may follow the submit-hooked panel's Stop
+    /// `signal`: claude still holds a queued prompt, or more submits carried
+    /// the stopping turn's id than its transcript shows in that turn. A
+    /// submit reaches caucus before claude writes it down as queued, so this
+    /// sees one queued just before the Stop. What the transcript could not
+    /// tell keeps the panel working: the lost-turn probe ends a turn that
+    /// does not follow, while one taken as ended would run unseen.
     fn hooked_turn_continues(&self, signal: &TurnSignal) -> bool {
+        let Some(queued) = signal.queued_prompts else {
+            return true;
+        };
         let submitted = self
             .hooked_turns
             .get(&signal.panel_id)
             .filter(|turn| Some(turn.prompt_id.as_str()) == signal.prompt_id())
             .map_or(0, |turn| turn.submits);
-        let still_queued = signal
-            .prompts_taken
-            .map_or(0, |taken| submitted.saturating_sub(taken));
-        signal.queued_prompts.is_some_and(|queued| queued > 0) || still_queued > 0
+        queued > 0
+            || signal
+                .prompts_taken
+                .map_or(submitted > 0, |taken| submitted > taken)
     }
 
     /// Move the panel to the conversation its own `SessionStart` from

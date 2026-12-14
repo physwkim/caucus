@@ -667,13 +667,12 @@ env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus
 `kind`: `stop | tool_blocked | error`.
 
 `queued_prompts`: Stop hook이 transcript에서 읽은, 턴이 멈출 때 claude가 아직
-큐에 쥐고 있던 프롬프트 수(§7.11) — 그 claude 프로세스가 시작한 뒤의 기록만 센다.
-읽지 못했거나 프로세스의 시작 시각을 모르면 필드가 없고, 없음은 0으로 읽는다.
-`prompts_taken`: 같은 transcript에서 멈춘 턴 안에 있는 제출 프롬프트 수 — 제출이
-연 턴이면(`promptSource`가 `typed`·`suggestion_accepted`) 그 턴 자신의 프롬프트,
-그리고 턴 도중 흡수한 큐 항목 각각. 큐나 알림이 연 턴(`queued`·`system`)의 자기
-프롬프트는 세지 않는다. 그 턴의 기록을 찾지 못했거나, 출처를 적은 기록이 없거나 모르는
-출처이거나, 턴 중에 큐를 입력창으로 되돌렸으면 필드가 없다.
+큐에 쥐고 있던 프롬프트 수(§7.11) — 그 claude가 쓰기 시작한 offset 뒤의 기록만 센다.
+읽지 못했으면 필드가 없고, hook 패널은 그때 `Working`을 유지한다.
+`prompts_taken`: 같은 transcript에서 멈춘 턴 안에 있는 제출 프롬프트 수 — 그 턴
+자신의 프롬프트(큐나 알림이 연 턴, 곧 `promptSource`가 `queued`·`system`이면 빼고;
+출처를 적은 기록이 없으면 센다), 그리고 턴 도중 흡수한 큐 항목 각각. 그 턴의 기록을
+찾지 못했거나, 모르는 출처이거나, 턴 중에 큐를 입력창으로 되돌렸으면 필드가 없다.
 
 `transcript_path`는 hook payload의 동명 필드에서 `TurnSignal::now`가 승격한
 값 — agent의 대화 전체가 담긴 JSONL 경로다. main worker는 `list_panels`로
@@ -1187,9 +1186,18 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   그러나 Stop 3ms 전에 들어간 하나는 Stop hook이 보지 못했다.
 - 큐는 claude 프로세스의 메모리에 있다. 프롬프트가 큐에 있는 채 kill된 claude의
   enqueue는 짝 없이 transcript에 남고, `--resume`은 같은 파일에 이어 쓰면서 그 큐를
-  되살리지 않는다(실측). 그래서 Stop hook은 `CLAUDE_PID` 프로세스의 시작 시각
-  (Linux `/proc/<pid>/stat`, macOS `proc_pidinfo`) 이후의 큐 기록만 센다.
-  transcript에는 프로세스 시작을 적는 기록이 없다.
+  되살리지 않는다(실측). transcript에는 프로세스 시작을 적는 기록이 없다. 그래서
+  위치로 가른다: claude의 SessionStart hook(`startup`·`resume`·`clear`)이 그
+  순간의 transcript 길이를 `CLAUDE_PID`별로 소켓 옆 `<소켓 이름>.floors/`에 적고,
+  같은 claude의 Stop hook은 그 offset부터 읽는다(`compact`는 같은 프로세스라 그대로
+  둔다). hook은 claude가 도는 기계에서 돌므로 sub-host 패널의 transcript도 그
+  자리에서 읽는다 — main caucus는 sub-host의 transcript를 읽을 수 없고, sub-host
+  daemon은 main의 답을 기다리지 않고 hook을 놓아 준다. offset이 없거나 다른
+  transcript의 것이면 처음부터 읽는다: 남은 enqueue가 큐를 많게 셀 뿐이라 패널이
+  `Working`에 남고 lost-turn probe가 닫는다. 실측(2.1.346): 큐에 하나를 남기고 kill한
+  뒤 resume한 claude의 Stop은 `queued_prompts` 0을 보냈다(파일 전체로 세면 1). 읽지
+  못한 기록(깨진 줄, 모르는 operation)은 그 줄만 건너뛰고, 빈 큐에서 꺼내는 기록은
+  0 아래로 내리지 않는다.
 - 큐에는 제출된 프롬프트 말고도 background task 알림이 들어간다(제출 신호 없음).
   턴에 흡수된 항목은 `queued_command` attachment로 기록되고 `commandMode`가
   제출이면 `prompt`, 알림이면 `task-notification`이다. user 기록은 자기 턴의
@@ -1232,7 +1240,10 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   `promptSource`로 가른다. 그래서 큐에서 꺼낸 턴(제출 없이 열려 id를 모르는 턴) 동안의
   제출도 그 턴의 Stop에서 맞게 세고, 틀린 예측이 다음 턴으로 넘어가지 않는다. 다른
   id의 제출은 그 턴이 Stop 없이 끊겼다는 뜻이라 capture turn을 닫고 새로 연다. 제출
-  수는 같은 id의 Stop에만 쓰인다.
+  수는 같은 id의 Stop에만 쓰인다. transcript가 말하지 못한 것은 `Working`을 유지한다:
+  `queued_prompts`가 없거나, 그 턴에 제출이 있는데 `prompts_taken`이 없으면 다음 턴이
+  따르는 것으로 본다. 따르지 않는 턴은 lost-turn probe가 닫지만, 끝났다고 본 턴이
+  실제로 돌면 아무도 보지 못한다.
 - **`\r`은 아무것도 세지 않는다**: 빚진 Enter는 전달만 한다. 키 경로·
   `select_option`·send의 `\r` 어디서도 `note_cr_written`이 세거나 정산하지
   않는다. 빚진 Enter의 send에 묶인 제출이 오면 다른 키가 그것을 제출한 것이라

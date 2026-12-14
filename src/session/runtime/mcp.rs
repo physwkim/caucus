@@ -2232,9 +2232,10 @@ mod tests {
         mux.shutdown();
     }
 
-    /// Submits count only against their own turn's Stop, and only when the
-    /// transcript says what that turn took in: otherwise the transcript's
-    /// queue alone decides.
+    /// Submits count only against their own turn's Stop. When the
+    /// transcript cannot say what that turn took in, or cannot be read, the
+    /// panel stays working: the lost-turn probe ends a turn that does not
+    /// follow.
     #[tokio::test]
     async fn submits_count_only_against_their_turns_read_stop() {
         let tmp = TempDir::new().unwrap();
@@ -2243,12 +2244,31 @@ mod tests {
         submitted(&mut mux, id, "p1", "first");
         submitted(&mut mux, id, "p1", "second");
         stopped_turn(&mut mux, id, Some("p1"), 0, None);
-        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
 
         submitted(&mut mux, id, "p2", "third");
         submitted(&mut mux, id, "p2", "fourth");
         stopped_turn(&mut mux, id, Some("p3"), 0, Some(0));
         assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A Stop whose transcript could not be read leaves the panel working.
+    #[tokio::test]
+    async fn an_unread_queue_keeps_the_panel_working() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_panel(&mut mux);
+        submitted(&mut mux, id, "p1", "task");
+        let signal = crate::signal::TurnSignal::now(
+            mux.session.id,
+            id,
+            crate::signal::TurnKind::Stop,
+            None,
+            serde_json::json!({ "prompt_id": "p1" }),
+        );
+        mux.handle_signal(signal);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
         mux.shutdown();
     }
 

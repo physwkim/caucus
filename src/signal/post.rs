@@ -15,11 +15,10 @@
 
 use std::io::Read;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 
 use crate::session::id::{PanelId, SessionId};
 
@@ -76,14 +75,14 @@ pub(crate) fn run(
     let mut signal = TurnSignal::now(session_id, panel_id, kind, last_message, raw_hook_payload);
     signal.wants_reply = wants_reply;
     signal.claude = hook_claude();
-    let since = signal.claude.and_then(|claude| process_started(claude.pid));
-    if let Some(view) = signal
-        .transcript_path
-        .as_deref()
-        .and_then(|path| read_queue(path, signal.prompt_id(), since))
-    {
-        signal.queued_prompts = view.queued;
-        signal.prompts_taken = view.taken;
+    if let Some(path) = signal.transcript_path.as_deref() {
+        let from = signal
+            .claude
+            .map_or(0, |claude| floor(&floors(sock_path), claude.pid, path));
+        if let Some(view) = read_queue(path, from, signal.prompt_id()) {
+            signal.queued_prompts = Some(view.queued);
+            signal.prompts_taken = view.taken;
+        }
     }
     if !wants_reply {
         return send_line(sock_path, &signal);
@@ -232,7 +231,86 @@ pub(crate) fn run_lifecycle(
     };
     let mut signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
     signal.claude = hook_claude();
+    note_start(&floors(sock_path), &signal);
     send_line(sock_path, &signal)
+}
+
+/// Where the hooks posting to `sock_path` keep, for each claude by its pid,
+/// the transcript offset it started writing at: beside the socket, named
+/// after it, on the machine the claude runs on.
+fn floors(sock_path: &Path) -> PathBuf {
+    sock_path.with_extension("floors")
+}
+
+/// A claude starting a process (`startup`, `resume`) or a conversation
+/// (`clear`) writes its transcript from its current end on: keep that
+/// offset in `floors` for its Stop hooks ([`floor`]). A compaction goes on
+/// in the same process. Files of claudes no longer running go.
+fn note_start(floors: &Path, signal: &LifecycleSignal) {
+    let LifecycleKind::SessionStart { source } = &signal.kind else {
+        return;
+    };
+    let (Some(claude), Some(transcript)) = (
+        signal.claude,
+        super::extract_transcript_path(&signal.raw_hook_payload),
+    ) else {
+        return;
+    };
+    if !matches!(source.as_str(), "startup" | "resume" | "clear")
+        || std::fs::create_dir_all(floors).is_err()
+    {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(floors) {
+        for entry in entries.flatten() {
+            let gone = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.split('.').next()?.parse().ok())
+                .is_some_and(|pid| !running(pid));
+            if gone {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let floor = TranscriptFloor {
+        offset: std::fs::metadata(&transcript).map_or(0, |meta| meta.len()),
+        transcript,
+    };
+    let path = floors.join(claude.pid.to_string());
+    let staged = path.with_extension("new");
+    let written = serde_json::to_vec(&floor)
+        .ok()
+        .is_some_and(|bytes| std::fs::write(&staged, bytes).is_ok());
+    if written {
+        let _ = std::fs::rename(&staged, &path);
+    }
+}
+
+/// The offset in `transcript` the claude `pid` started writing at, as its
+/// SessionStart hook kept it in `floors`; 0, the whole transcript, when it
+/// kept none for that transcript.
+fn floor(floors: &Path, pid: u32, transcript: &Path) -> u64 {
+    std::fs::read(floors.join(pid.to_string()))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<TranscriptFloor>(&bytes).ok())
+        .filter(|floor| floor.transcript == transcript)
+        .map_or(0, |floor| floor.offset)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TranscriptFloor {
+    transcript: PathBuf,
+    offset: u64,
+}
+
+fn running(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing; it only checks the process exists.
+    let sent = unsafe { libc::kill(pid, 0) };
+    sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// The lifecycle event `hook` reports in its payload `raw`, or `None` when
@@ -278,17 +356,21 @@ fn lifecycle_kind(hook: LifecycleHook, raw: &mut serde_json::Value) -> Option<Li
 /// submitted prompts are in that turn. Claude writes a turn's queue
 /// drain only after its Stop hooks run, so read from a Stop hook the queued
 /// ones run as the next turn. The queue lives in the claude process, so it
-/// is read from the records written `since` that process started: a process
+/// is read from the offset `from` that process started writing at: one
 /// killed with a prompt queued leaves its enqueue in a transcript a resume
-/// goes on writing. `None` when the transcript cannot be read or holds a
-/// queue record this does not know.
-pub(crate) fn read_queue(
-    path: &Path,
-    prompt_id: Option<&str>,
-    since: Option<DateTime<Utc>>,
-) -> Option<QueueView> {
-    use std::io::BufRead;
-    let mut transcript = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+/// goes on writing. A record this cannot read counts for nothing, and a
+/// queue it cannot follow counts no lower than empty. `None` when the
+/// transcript cannot be read.
+pub(crate) fn read_queue(path: &Path, from: u64, prompt_id: Option<&str>) -> Option<QueueView> {
+    use std::io::{BufRead, Seek};
+    let mut file = std::fs::File::open(path).ok()?;
+    let from = if file.metadata().ok()?.len() < from {
+        0
+    } else {
+        from
+    };
+    file.seek(std::io::SeekFrom::Start(from)).ok()?;
+    let mut transcript = std::io::BufReader::new(file);
     let mut line = Vec::new();
     let mut queued: u32 = 0;
     let mut turn_seen = false;
@@ -300,11 +382,12 @@ pub(crate) fn read_queue(
     loop {
         line.clear();
         if transcript.read_until(b'\n', &mut line).ok()? == 0 || line.last() != Some(&b'\n') {
+            // A turn no record of which names its source counts its own.
+            let own = opener.unwrap_or(Some(1));
             return Some(QueueView {
-                queued: since.is_some().then_some(queued),
-                taken: opener
-                    .flatten()
-                    .filter(|_| !popped)
+                queued,
+                taken: own
+                    .filter(|_| turn_seen && !popped)
                     .map(|own| own + absorbed),
             });
         }
@@ -314,26 +397,20 @@ pub(crate) fn read_queue(
         if !names_turn && !absorbs && !contains(&line, QUEUE_RECORD) {
             continue;
         }
-        let record: serde_json::Value = serde_json::from_slice(&line).ok()?;
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
         let field = |key: &str| record.get(key).and_then(serde_json::Value::as_str);
         match field("type") {
-            Some("queue-operation") => {
-                let operation = field("operation")?;
-                popped |= turn_seen && operation == "popAll";
-                let this_process = match since {
-                    Some(since) => DateTime::parse_from_rfc3339(field("timestamp")?).ok()? >= since,
-                    None => false,
-                };
-                let held = match operation {
-                    "enqueue" => queued.checked_add(1),
-                    "remove" | "dequeue" => queued.checked_sub(1),
-                    "popAll" => Some(0),
-                    _ => return None,
-                };
-                if this_process {
-                    queued = held?;
+            Some("queue-operation") => match field("operation") {
+                Some("enqueue") => queued = queued.saturating_add(1),
+                Some("remove" | "dequeue") => queued = queued.saturating_sub(1),
+                Some("popAll") => {
+                    popped |= turn_seen;
+                    queued = 0;
                 }
-            }
+                _ => {}
+            },
             Some("user") if names_turn && field("promptId") == prompt_id => {
                 turn_seen = true;
                 opener = match field("promptSource") {
@@ -361,7 +438,7 @@ pub(crate) fn read_queue(
 /// [`TurnSignal::prompts_taken`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct QueueView {
-    pub(crate) queued: Option<u32>,
+    pub(crate) queued: u32,
     pub(crate) taken: Option<u32>,
 }
 
@@ -393,67 +470,6 @@ pub(crate) fn claude_of(pid: u32) -> HookClaude {
             .map_or(StartedBy::NoClaude, StartedBy::Claude)
     });
     HookClaude { pid, started_by }
-}
-
-/// When the process `pid` started.
-#[cfg(target_os = "linux")]
-fn process_started(pid: u32) -> Option<DateTime<Utc>> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Past the command, which may hold spaces and parentheses, the state is
-    // field 3 and the start, in clock ticks after boot, field 22.
-    let ticks: u64 = stat[stat.rfind(')')? + 2..]
-        .split(' ')
-        .nth(19)?
-        .parse()
-        .ok()?;
-    // SAFETY: `sysconf` reads a system constant.
-    let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
-    let mut boot = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `boot` is a `timespec` the call writes.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boot) } != 0 {
-        return None;
-    }
-    let up = Duration::new(
-        u64::try_from(boot.tv_sec).ok()?,
-        u32::try_from(boot.tv_nsec).ok()?,
-    );
-    let age = up.checked_sub(Duration::from_millis(ticks.checked_mul(1000)? / hz.max(1)))?;
-    Some(Utc::now() - chrono::Duration::from_std(age).ok()?)
-}
-
-/// When the process `pid` started.
-#[cfg(target_os = "macos")]
-fn process_started(pid: u32) -> Option<DateTime<Utc>> {
-    // SAFETY: `proc_bsdinfo` is plain integers and byte arrays.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
-    // SAFETY: `info` has `size` writable bytes, the struct this flavor fills.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            libc::c_int::try_from(pid).ok()?,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut info).cast(),
-            size,
-        )
-    };
-    if read != size {
-        return None;
-    }
-    DateTime::from_timestamp(
-        i64::try_from(info.pbi_start_tvsec).ok()?,
-        u32::try_from(info.pbi_start_tvusec)
-            .ok()?
-            .checked_mul(1000)?,
-    )
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_started(_pid: u32) -> Option<DateTime<Utc>> {
-    None
 }
 
 /// The environment the process `pid` was started with, NUL-separated.
@@ -1033,18 +1049,9 @@ mod tests {
     }
 
     fn queue(operation: &str) -> String {
-        queue_at(operation, "2026-01-01T00:00:01.000Z")
-    }
-
-    fn queue_at(operation: &str, timestamp: &str) -> String {
         format!(
-            "{{\"type\":\"queue-operation\",\"operation\":\"{operation}\",\"timestamp\":\"{timestamp}\",\"sessionId\":\"s\"}}\n"
+            "{{\"type\":\"queue-operation\",\"operation\":\"{operation}\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"sessionId\":\"s\"}}\n"
         )
-    }
-
-    /// A start before every [`queue`] record.
-    fn started() -> Option<DateTime<Utc>> {
-        DateTime::from_timestamp(1_767_225_600, 0)
     }
 
     /// Claude's queue at a Stop: what it enqueued less what a turn took in
@@ -1054,15 +1061,30 @@ mod tests {
         let held = |ops: &[&str]| {
             let lines: Vec<String> = ops.iter().map(|op| queue(op)).collect();
             let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-            read_queue(transcript(&lines).path(), None, started()).and_then(|view| view.queued)
+            read_queue(transcript(&lines).path(), 0, None).map(|view| view.queued)
         };
         assert_eq!(held(&[]), Some(0));
         assert_eq!(held(&["enqueue", "remove"]), Some(0));
         assert_eq!(held(&["enqueue", "enqueue"]), Some(2));
         assert_eq!(held(&["enqueue", "enqueue", "dequeue"]), Some(1));
         assert_eq!(held(&["enqueue", "enqueue", "popAll", "enqueue"]), Some(1));
-        assert_eq!(held(&["remove"]), None, "more taken than queued");
-        assert_eq!(held(&["enqueue", "peek"]), None, "an operation not known");
+    }
+
+    /// A record the reader cannot follow counts for nothing and leaves the
+    /// rest counted: one it cannot parse, one without a timestamp or with an
+    /// operation it does not know, and a take from a queue it sees empty,
+    /// which counts no lower than empty.
+    #[test]
+    fn read_queue_skips_only_a_record_it_cannot_follow() {
+        let file = transcript(&[
+            &queue("dequeue"),
+            &queue("enqueue"),
+            "{\"type\":\"queue-operation\",\"operation\":\n",
+            "{\"type\":\"queue-operation\",\"operation\":\"enqueue\"}\n",
+            &queue("peek"),
+            &queue("enqueue"),
+        ]);
+        assert_eq!(read_queue(file.path(), 0, None).unwrap().queued, 3);
     }
 
     /// Other records, a record that only quotes the tag, and a line claude
@@ -1074,9 +1096,9 @@ mod tests {
             &queue("enqueue"),
             "{\"type\":\"queue-operation\",\"operation\":\"dequeue\"",
         ]);
-        let view = read_queue(file.path(), None, started());
-        assert_eq!(view.and_then(|view| view.queued), Some(1));
-        let missing = read_queue(Path::new("/nonexistent/t.jsonl"), None, started());
+        let view = read_queue(file.path(), 0, None);
+        assert_eq!(view.map(|view| view.queued), Some(1));
+        let missing = read_queue(Path::new("/nonexistent/t.jsonl"), 0, None);
         assert_eq!(missing, None);
     }
 
@@ -1106,60 +1128,91 @@ mod tests {
             &user("p1", "queued"),
             &taken("prompt"),
         ]);
-        let taken = |id| read_queue(file.path(), Some(id), started()).unwrap().taken;
+        let taken = |id| read_queue(file.path(), 0, Some(id)).unwrap().taken;
         assert_eq!(taken("p1"), Some(2));
         assert_eq!(taken("p0"), Some(4));
     }
 
-    /// The queue is read from the records the running claude wrote: an
-    /// enqueue from before it started is a process's that was killed with it,
-    /// and with no start known the count is not known.
+    /// The queue is read from where the running claude started writing,
+    /// as its SessionStart hook kept it: an enqueue before that is a killed
+    /// process's that a resume goes on writing after. With no offset kept
+    /// for the transcript, the whole of it is read.
     #[test]
-    fn read_queue_counts_only_what_the_running_claude_queued() {
-        let file = transcript(&[
-            &queue_at("enqueue", "2026-01-01T00:00:01.000Z"),
-            &queue_at("enqueue", "2026-01-01T00:00:03.000Z"),
-        ]);
-        let queued = |since: Option<&str>| {
-            let since = since.map(|at| DateTime::parse_from_rfc3339(at).unwrap().to_utc());
-            read_queue(file.path(), None, since).unwrap().queued
+    fn read_queue_counts_what_the_running_claude_queued() {
+        let floors = tempfile::tempdir().unwrap();
+        let file = transcript(&[&queue("enqueue")]);
+        let resumed = std::fs::metadata(file.path()).unwrap().len();
+        let own = std::process::id();
+        let start = |source: &str| {
+            let mut signal = LifecycleSignal::now(
+                SessionId::new(),
+                PanelId::new(),
+                LifecycleKind::SessionStart {
+                    source: source.into(),
+                },
+                serde_json::json!({ "transcript_path": file.path() }),
+            );
+            signal.claude = Some(HookClaude {
+                pid: own,
+                started_by: None,
+            });
+            note_start(floors.path(), &signal);
         };
-        assert_eq!(queued(Some("2026-01-01T00:00:00Z")), Some(2));
-        assert_eq!(queued(Some("2026-01-01T00:00:02Z")), Some(1));
-        assert_eq!(queued(None), None);
-    }
+        let queued = |pid| {
+            let from = floor(floors.path(), pid, file.path());
+            read_queue(file.path(), from, None).unwrap().queued
+        };
+        assert_eq!(queued(own), 1, "no offset kept");
+        start("resume");
+        assert_eq!(floor(floors.path(), own, file.path()), resumed);
+        assert_eq!(queued(own), 0);
+        assert_eq!(queued(own + 1), 1, "another claude's offset");
+        assert_eq!(floor(floors.path(), own, Path::new("/other.jsonl")), 0);
 
-    /// A process's start reads between the instants around its spawn, to the
-    /// kernel's clock tick.
-    #[test]
-    fn process_started_reads_a_spawned_process() {
-        let tick = chrono::Duration::milliseconds(20);
-        let before = Utc::now();
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .and_then(|mut file| std::io::Write::write_all(&mut file, queue("enqueue").as_bytes()))
             .unwrap();
-        let after = Utc::now();
-        let started = process_started(child.id());
-        child.kill().unwrap();
-        child.wait().unwrap();
-        let started = started.expect("a running process");
-        assert!(
-            started >= before - tick && started <= after + tick,
-            "{started}"
-        );
-        assert_eq!(process_started(u32::MAX), None);
+        start("compact");
+        assert_eq!(queued(own), 1, "a compaction goes on in the process");
+        start("clear");
+        assert_eq!(queued(own), 0);
     }
 
-    /// A turn's own prompt counts when a submit opened it, not when claude
-    /// ran it from its queue or a notification opened it; the first of its
-    /// records to name a source decides, and none, or one not known, leaves
-    /// the count unknown.
+    /// The offset of a claude no longer running goes when another starts.
+    #[test]
+    fn a_start_drops_the_offsets_of_claudes_gone() {
+        let floors = tempfile::tempdir().unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let stale = floors.path().join(gone.id().to_string());
+        std::fs::write(&stale, b"{}").unwrap();
+        let mut signal = LifecycleSignal::now(
+            SessionId::new(),
+            PanelId::new(),
+            LifecycleKind::SessionStart {
+                source: "startup".into(),
+            },
+            serde_json::json!({ "transcript_path": "/t.jsonl" }),
+        );
+        signal.claude = Some(HookClaude {
+            pid: std::process::id(),
+            started_by: None,
+        });
+        note_start(floors.path(), &signal);
+        assert!(!stale.exists());
+        assert!(floors.path().join(std::process::id().to_string()).exists());
+    }
+
+    /// A turn's own prompt counts unless claude ran it from its queue or a
+    /// notification opened it: the first of its records to name a source
+    /// decides, one not known leaves the count unknown, and none counts it.
     #[test]
     fn read_queue_counts_an_opener_only_for_a_submit_source() {
         let unsourced = "{\"type\":\"user\",\"promptId\":\"p1\"}\n";
         let taken_in = |lines: &[&str]| {
-            read_queue(transcript(lines).path(), Some("p1"), started())
+            read_queue(transcript(lines).path(), 0, Some("p1"))
                 .unwrap()
                 .taken
         };
@@ -1172,8 +1225,8 @@ mod tests {
         ] {
             assert_eq!(taken_in(&[&user("p1", source)]), own, "{source}");
         }
-        assert_eq!(taken_in(&[unsourced, &user("p1", "typed")]), Some(1));
-        assert_eq!(taken_in(&[unsourced, &taken("prompt")]), None);
+        assert_eq!(taken_in(&[unsourced, &user("p1", "queued")]), Some(0));
+        assert_eq!(taken_in(&[unsourced, &taken("prompt")]), Some(2));
     }
 
     /// A turn whose records the transcript does not hold, or one in which
@@ -1182,29 +1235,17 @@ mod tests {
     #[test]
     fn read_queue_cannot_tell_what_an_unseen_or_popped_turn_holds() {
         let file = transcript(&[&user("p1", "typed"), &taken("prompt")]);
-        assert_eq!(
-            read_queue(file.path(), Some("p2"), started())
-                .unwrap()
-                .taken,
-            None
-        );
-        assert_eq!(
-            read_queue(file.path(), None, started()).unwrap().taken,
-            None
-        );
+        assert_eq!(read_queue(file.path(), 0, Some("p2")).unwrap().taken, None);
+        assert_eq!(read_queue(file.path(), 0, None).unwrap().taken, None);
 
         let popped = transcript(&[&queue("popAll"), &user("p1", "typed"), &queue("popAll")]);
         assert_eq!(
-            read_queue(popped.path(), Some("p1"), started())
-                .unwrap()
-                .taken,
+            read_queue(popped.path(), 0, Some("p1")).unwrap().taken,
             None
         );
         let before = transcript(&[&queue("popAll"), &user("p1", "typed")]);
         assert_eq!(
-            read_queue(before.path(), Some("p1"), started())
-                .unwrap()
-                .taken,
+            read_queue(before.path(), 0, Some("p1")).unwrap().taken,
             Some(1)
         );
     }
