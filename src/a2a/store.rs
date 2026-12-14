@@ -222,6 +222,12 @@ struct Common {
     status_at: DateTime<Utc>,
     history: Vec<Message>,
     artifacts: Vec<Artifact>,
+    /// The number of the current status: 0 when created, one more at every
+    /// status set. Unlike `status_at` it never repeats within a task.
+    status_seq: u64,
+    /// The `status_seq` of the last status the delegator was told of.
+    /// caucus bookkeeping, not task state: written on closed tasks too.
+    reported: u64,
 }
 
 impl Common {
@@ -289,6 +295,7 @@ impl OpenTask {
         }
         self.common.status_message = message;
         self.common.status_at = at;
+        self.common.status_seq += 1;
     }
 
     fn close(
@@ -348,6 +355,7 @@ impl Entry {
             delegator: c.delegator,
             state: self.state(),
             status_at: c.status_at,
+            status_seq: c.status_seq,
             delivered: match self {
                 Self::Open(t) => t.delivered,
                 Self::Closed(_) => 0,
@@ -365,6 +373,8 @@ pub struct TaskInfo {
     pub delegator: Principal,
     pub state: TaskState,
     pub status_at: DateTime<Utc>,
+    /// The number of the current status, for [`TaskStore::mark_reported`].
+    pub status_seq: u64,
     /// How many of its instructions the assignee has been sent; 0 once the
     /// task is closed (closed tasks keep no delivery bookkeeping).
     pub delivered: usize,
@@ -437,6 +447,10 @@ struct TaskFile {
     delivered: usize,
     #[serde(default)]
     reminded: usize,
+    #[serde(default)]
+    status_seq: u64,
+    #[serde(default)]
+    reported: u64,
 }
 
 impl TaskFile {
@@ -453,6 +467,8 @@ impl TaskFile {
             created_at: c.created_at,
             delivered,
             reminded,
+            status_seq: c.status_seq,
+            reported: c.reported,
         }
     }
 
@@ -472,6 +488,8 @@ impl TaskFile {
             status_at: self.task.status.timestamp,
             history: self.task.history.unwrap_or_default(),
             artifacts: self.task.artifacts.unwrap_or_default(),
+            status_seq: self.status_seq,
+            reported: self.reported,
         };
         let open = |state| {
             Ok(Entry::Open(OpenTask {
@@ -603,6 +621,8 @@ impl TaskStore {
                 status_at: now,
                 history: vec![message],
                 artifacts: Vec::new(),
+                status_seq: 0,
+                reported: 0,
             },
             state: OpenState::Submitted,
             delivered: 0,
@@ -954,6 +974,59 @@ impl TaskStore {
         let mut next = open.clone();
         next.reminded = next.delivered;
         self.commit(Entry::Open(next))
+    }
+
+    /// Tasks a panel delegated whose latest status is settled and not yet
+    /// reported to that panel, oldest status first. The user's tasks are
+    /// told by the event feed, so they are never owed.
+    pub fn owed_reports(&self) -> Vec<TaskInfo> {
+        let mut owed: Vec<TaskInfo> = self
+            .tasks
+            .values()
+            .filter(|e| {
+                let c = e.common();
+                matches!(c.delegator, Principal::Panel(_))
+                    && e.state().is_settled()
+                    && c.reported != c.status_seq
+            })
+            .map(Entry::info)
+            .collect();
+        owed.sort_by_key(|t| (t.status_at, t.id));
+        owed
+    }
+
+    /// Open tasks `delegator` delegated that have not settled — still in
+    /// the assignee's hands — oldest first.
+    pub fn running_delegated_by(&self, delegator: Principal) -> Vec<TaskInfo> {
+        let mut running: Vec<TaskInfo> = self
+            .tasks
+            .values()
+            .filter(|e| e.common().delegator == delegator && !e.state().is_settled())
+            .map(Entry::info)
+            .collect();
+        running.sort_by_key(|t| (t.status_at, t.id));
+        running
+    }
+
+    /// Record that the delegator has been told of `task`'s status number
+    /// `seq`. A status set since then is still owed.
+    pub fn mark_reported(&mut self, task: TaskId, seq: u64) -> std::io::Result<()> {
+        let Some(entry) = self.tasks.get(&task) else {
+            return Ok(());
+        };
+        if entry.common().reported == seq {
+            return Ok(());
+        }
+        let mut next = entry.clone();
+        next.common_mut().reported = seq;
+        self.commit(next)
+    }
+
+    /// Whether `panel` has an open task assigned to it.
+    pub fn has_open_assigned_to(&self, panel: PanelId) -> bool {
+        self.tasks
+            .values()
+            .any(|e| matches!(e, Entry::Open(t) if t.common.tenant == panel))
     }
 
     /// Whether `panel` delegated a task that is still open — it is waiting
@@ -1630,5 +1703,41 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    /// A settled status is owed to the delegator until marked reported; a
+    /// new settled status is owed again, and the mark survives a reopen.
+    #[test]
+    fn reports_are_owed_once_per_settled_status() {
+        let mut f = fixture();
+        let main = Principal::Panel(f.main);
+        let id = f.create();
+        let tid: TaskId = id.parse().unwrap();
+        assert!(f.store.owed_reports().is_empty(), "submitted is not news");
+        assert_eq!(f.store.running_delegated_by(main).len(), 1);
+        f.report(&id, Report::InputRequired).unwrap();
+        let owed = f.store.owed_reports();
+        assert_eq!(owed.len(), 1);
+        assert!(f.store.running_delegated_by(main).is_empty());
+        f.store.mark_reported(tid, owed[0].status_seq).unwrap();
+        assert!(f.store.owed_reports().is_empty());
+        // Statuses set within one millisecond carry one timestamp; the mark
+        // still tells them apart.
+        let at = owed[0].status_at;
+        f.store.message(&id, main, msg("answer"), at).unwrap();
+        f.store
+            .report(&id, f.worker, Report::Completed, None, Vec::new(), at)
+            .unwrap();
+        f.store.mark_reported(tid, owed[0].status_seq).unwrap();
+        let owed = f.store.owed_reports();
+        assert_eq!(
+            owed.len(),
+            1,
+            "a mark for an older status leaves the new one owed"
+        );
+        f.store.mark_reported(tid, owed[0].status_seq).unwrap();
+        let root = f.store.dir.parent().unwrap().to_path_buf();
+        let again = TaskStore::open(&root).unwrap();
+        assert!(again.owed_reports().is_empty(), "the mark is persisted");
     }
 }

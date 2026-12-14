@@ -2,10 +2,11 @@
 //! (`docs/design.md` §0 #4, §9).
 //!
 //! The main worker (a Claude Code agent in one panel) drives every sub-agent
-//! panel through sixteen MCP tools: `send_keys`, `send_key`, `broadcast`,
+//! panel through twenty-one MCP tools: `send_keys`, `send_key`, `broadcast`,
 //! `ctrl_c`, `read_panel`, `spawn_role`, `kill_panel`, `restart_panel`,
 //! `list_panels`, `list_hosts`, `queue_tasks`, `collect_workers`, `stop_watching`,
-//! `read_menu`, `select_option`, `wait`.
+//! `read_menu`, `select_option`, `wait`, and the A2A task tools `delegate`,
+//! `task_reply`, `task_cancel`, `task_get`, `task_list`.
 //!
 //! ## Architecture
 //!
@@ -30,7 +31,7 @@
 //! `rmcp` (1.7.0) resolves cleanly but its server surface is macro-driven and
 //! its transport runs an internal loop that resists deterministic unit
 //! testing. The MCP slice caucus needs is small — `initialize` / `tools/list`
-//! / `tools/call`, sixteen tools — so [`jsonrpc`] implements exactly that, with
+//! / `tools/call`, twenty-one tools — so [`jsonrpc`] implements exactly that, with
 //! a pure dispatch core. See that module's header for the rationale.
 
 pub mod control_client;
@@ -646,6 +647,87 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
                 "required": ["panel"]
             }),
         },
+        ToolDef {
+            name: "delegate",
+            description: "Hand a panel a task as an A2A Task (docs/design.md §13). \
+                          Returns the task (its id, state submitted) at once; \
+                          caucus types it into the panel as `[task <id> from \
+                          <you>] <text>` when the panel is at its prompt, and \
+                          the panel reports through `caucus task update`. When \
+                          it completes, fails, is rejected or asks for input, \
+                          caucus brings you its report the way it brings \
+                          worker results: a push when you are idle, your Stop \
+                          hook, or collect_workers. The panel's last message is \
+                          not the result; the report is. Use send_keys for \
+                          anything that is not a task.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "panel": panel_prop(),
+                    "text": { "type": "string", "description": "The task, in full." }
+                },
+                "required": ["panel", "text"]
+            }),
+        },
+        ToolDef {
+            name: "task_reply",
+            description: "Answer a task that is input-required (or add to one \
+                          still running): the text goes to its assignee as \
+                          `[task <id> from <you>] <text>` and an input-required \
+                          task goes back to working. A finished task cannot be \
+                          continued — delegate a new one.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Task id." },
+                    "text": { "type": "string", "description": "Your reply." }
+                },
+                "required": ["task", "text"]
+            }),
+        },
+        ToolDef {
+            name: "task_cancel",
+            description: "Cancel a task you delegated that has not finished. \
+                          Its assignee, if it already received the task, is \
+                          told to stop; work it already did is not undone.",
+            input_schema: json!({
+                "type": "object",
+                "properties": { "task": { "type": "string", "description": "Task id." } },
+                "required": ["task"]
+            }),
+        },
+        ToolDef {
+            name: "task_get",
+            description: "Read one task: its state, the assignee's status \
+                          message, the whole message history and every \
+                          artifact in full.",
+            input_schema: json!({
+                "type": "object",
+                "properties": { "task": { "type": "string", "description": "Task id." } },
+                "required": ["task"]
+            }),
+        },
+        ToolDef {
+            name: "task_list",
+            description: "List tasks, most recently changed first, without \
+                          history or artifacts (read one with task_get). \
+                          Filter by state and by assignee panel.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["submitted", "working", "input-required", "auth-required",
+                                 "completed", "failed", "canceled", "rejected"],
+                        "description": "Only tasks in this state."
+                    },
+                    "panel": {
+                        "type": "string",
+                        "description": "Only tasks assigned to this panel."
+                    }
+                }
+            }),
+        },
     ]
 }
 
@@ -683,6 +765,11 @@ mod tests {
                 "read_menu",
                 "select_option",
                 "wait",
+                "delegate",
+                "task_reply",
+                "task_cancel",
+                "task_get",
+                "task_list",
             ]
         );
     }

@@ -13,7 +13,7 @@
 | 1 | 이름: `caucus`. 경로: `~/codes/caucus`. |
 | 2 | 실행 모델 = **caucus 자체 멀티플렉서**. 장기 실행 풀스크린 TUI 프로세스. agent는 caucus가 관리하는 **패널별 PTY**에서 도는 `claude` / `codex` CLI 프로세스. tmux / zellij 의존 없음 — 둘은 분석 레퍼런스(kodex 적재)일 뿐. |
 | 3 | VT 레이어 = **공개 크레이트** (경로 B-i): `vte`(escape-sequence 파서) + `portable-pty`(PTY 관리) + `ratatui`(패널 레이아웃·렌더). caucus가 직접 짜는 것은 grid `vte::Perform` 구현(~2-4k LOC) 하나뿐이며 zellij `zellij-server/src/panes/grid.rs`를 라인 단위 레퍼런스로 쓴다. zellij 크레이트 통째 vendor는 기각 — grid가 `output`/`tab`/`ui`/`route`/`screen`/`thread_bus` + `zellij-utils` ~140k LOC와 결합되어 깨끗한 추출 불가. |
-| 4 | **main worker** = caucus 패널 중 하나에서 도는 주(主) 에이전트(Claude Code). 사용자가 직접 대화한다. main은 작업을 sub-task로 분해해 — 간단한 건 자기 패널에서 직접 처리하고, 병렬화 이득이 있는 건 **caucus MCP 서버**의 16개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait`)로 sub-agent 패널을 띄워 분배·관리·병합한다. 구 'CEO' 명칭은 폐기 — 수동적 보스가 아니라 직접 일하며 sub-agent를 지휘하는 메인 워커. main 백엔드 CLI는 `--agent-cli claude\|codex`로 선택한다(기본 `claude`). codex를 고르면 caucus MCP 서버를 `-c mcp_servers.caucus.command/args/tool_timeout_sec`로 등록한다 — codex에는 `--mcp-config`가 없고 `[mcp_servers.<name>]` config로만 MCP를 받기 때문(claude는 `--mcp-config`를 쓴다). 어느 백엔드든 동일한 16개 툴로 sub-agent를 지휘한다. |
+| 4 | **main worker** = caucus 패널 중 하나에서 도는 주(主) 에이전트(Claude Code). 사용자가 직접 대화한다. main은 작업을 sub-task로 분해해 — 간단한 건 자기 패널에서 직접 처리하고, 병렬화 이득이 있는 건 **caucus MCP 서버**의 21개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait` / `delegate` / `task_reply` / `task_cancel` / `task_get` / `task_list`)로 sub-agent 패널을 띄워 분배·관리·병합한다. 구 'CEO' 명칭은 폐기 — 수동적 보스가 아니라 직접 일하며 sub-agent를 지휘하는 메인 워커. main 백엔드 CLI는 `--agent-cli claude\|codex`로 선택한다(기본 `claude`). codex를 고르면 caucus MCP 서버를 `-c mcp_servers.caucus.command/args/tool_timeout_sec`로 등록한다 — codex에는 `--mcp-config`가 없고 `[mcp_servers.<name>]` config로만 MCP를 받기 때문(claude는 `--mcp-config`를 쓴다). 어느 백엔드든 동일한 21개 툴로 sub-agent를 지휘한다. |
 | 5 | 턴 완료 신호 = Claude `Stop` hook이 **caucus 실행 프로세스의 소켓에 post**한다. 파일 sentinel(`*.sentinel.json`) + 폴링 watcher는 폐기. codex에는 Stop hook이 없으므로 codex 패널마다 `-c notify=[caucus, "signal", "codex-notify", …]`를 주입한다 — codex는 `agent-turn-complete`에 그 program을 호출하며 이벤트 JSON을 마지막 argv로 붙인다(실측 검증). `caucus signal codex-notify`가 그 JSON을 파싱해 claude Stop hook과 **동일한 `TurnSignal{Stop}`을 같은 소켓에 post**하므로, 두 백엔드가 단일 턴-완료 소유자(`handle_signal`)로 수렴한다. 이게 없으면 codex 패널은 영원히 `Working`으로 남아 그 워커는 정체 경보로만 main에 알려진다. |
 | 6 | "라운드" 개념은 **폐지** — 파일 안건 broadcast + `response-*.md` 수집도, 여러 패널을 한 묶음으로 기다리는 배리어도 없다. main이 패널에 라이브로 키를 입력하면 caucus가 그 워커를 감시하고, §5의 턴 완료 신호로 **워커별로** 결과를 되돌린다(main이 바쁜 동안 정착한 워커들은 메시지 하나로 함께 간다). |
 | 7 | Role 정의: `~/.caucus/roles.toml` (전역) + `<repo>/.caucus/roles.toml` (프로젝트 오버라이드, 우선). |
@@ -87,7 +87,7 @@ sync). 사용자는 main worker 패널과 대화하고, main worker는 작업을
 | **Round** | main worker가 여러 패널에 같은 안건을 라이브로 던지고 각 패널의 turn signal로 완료를 판정하는 한 묶음. |
 | **Manifest** | 한 agent의 LaneEvent 타임라인 + derived_state + commit_provenance 영속화. |
 | **Lane** | 한 agent의 작업 흐름. claw-code 용어 차용. |
-| **MCP 서버** | caucus가 main worker에게 노출하는 제어 인터페이스 — 16개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait`). |
+| **MCP 서버** | caucus가 main worker에게 노출하는 제어 인터페이스 — 21개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait` / `delegate` / `task_reply` / `task_cancel` / `task_get` / `task_list`). |
 | **Session record** | 한 세션의 패널 roster 영속 스냅샷(`.caucus/sessions/<id>/session.json`). `caucus resume`가 이를 읽어 패널을 재생성. |
 
 ---
@@ -1379,7 +1379,7 @@ caucus/
     ├── input/               (키 라우팅: `Ctrl-A` 프리픽스 키맵, focus·임의 키 → PTY, §9.2)
     ├── panel/
     │   └── lifecycle.rs     (Panel 구조체 + spawn/kill + 레이아웃 reflow, transition 단일 owner)
-    ├── mcp/                 (main worker용 MCP 서버: 16개 툴 — send_keys/send_key/broadcast/ctrl_c/read_panel/spawn_role/kill_panel/restart_panel/list_panels/list_hosts/queue_tasks/collect_workers/stop_watching/read_menu/select_option/wait)
+    ├── mcp/                 (main worker용 MCP 서버: 21개 툴 — send_keys/send_key/broadcast/ctrl_c/read_panel/spawn_role/kill_panel/restart_panel/list_panels/list_hosts/queue_tasks/collect_workers/stop_watching/read_menu/select_option/wait/delegate/task_reply/task_cancel/task_get/task_list)
     ├── signal/              (turn-signal 소켓 서버 + `caucus signal post` 클라이언트)
     ├── agent/
     │   ├── spawn.rs         (RoleSpec → 새 패널 + 새 AgentManifest)
@@ -1911,7 +1911,7 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
 - caucus 멀티플렉서 TUI — 풀스크린, 패널별 PTY(`portable-pty`), `vte` 기반 grid, `ratatui` 렌더
 - 패널 동적 spawn / kill + 레이아웃 reflow
 - 입력 라우팅 — focus 패널 전환, `Enter` / `Ctrl-C` / 임의 키, 완전 양방향 인터랙티브 입력(로그인·OAuth 흐름 포함)
-- main worker용 MCP 서버 — 16개 툴: `send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait`
+- main worker용 MCP 서버 — 21개 툴: `send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait` / `delegate` / `task_reply` / `task_cancel` / `task_get` / `task_list`
 - 레이아웃 제어 — `Ctrl-A` 프리픽스 키맵, 4종 레이아웃 모드 순환, transcript 오버레이 + 스크롤백 페이저(§9.2)
 - 세션 영속화 & resume — `session.json` 레코드, `caucus sessions` / `caucus resume`(§3.1)
 - agent 백엔드 다중화 — `claude` / `codex`, role별 `model`·`agent_cli` override, main worker 자체 판단 지정
@@ -2118,9 +2118,9 @@ Task가 바뀌면 그 순간 `subscribe_events` 피드에 한 줄이 나간다. 
 쪽은 escape하지 않는다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
 거부되고 다음 tick에 다시 시도한다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
 입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
-메시지)는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림(취소, 정착, 리마인더)은 메모리에만
-있다 — 재시작으로 잃은 알림은 Task 자체가 다시 말해 준다. 취소 알림은 맡은 패널이 그 Task를 받은
-적이 있을 때만 간다.
+메시지)와 정착 보고는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림(취소, 리마인더)은
+메모리에만 있다 — 재시작으로 잃은 알림은 Task 자체가 다시 말해 준다. 한 패널에는 지시, 정착 보고,
+알림 순으로 보낸다. 취소 알림은 맡은 패널이 그 Task를 받은 적이 있을 때만 간다.
 
 envelope은 패널 watch(§4)를 무장하지 않는다. 그 일의 결과는 Task로 돌아오므로, 같은 턴의 화면
 텍스트까지 main에 배달하면 같은 일이 두 번, 다른 모양으로 보고된다. 턴·`Working`·미결 프롬프트
@@ -2145,18 +2145,26 @@ Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 �
 자기가 맡긴 열린 Task가 있는 패널은 그것을 기다리는 중이므로 리마인더를 받지 않는다. caucus는 결과를
 지어내지 않는다.
 
-**맡긴 쪽에게.** main이 맡긴 Task는 패널 watch와 같은 세 경로 — idle push, `collect_workers` pull,
-hook-reply(§7.6) — 로 정착할 때마다 정확히 한 번 배달된다. 배달이 곧 task watch 제거다(I-10과 같은
-구조). task watch는 Task가 생길 때, 그리고 정착했다가 열린 비정착 상태로 돌아올 때(답장으로
-WORKING, AUTH_REQUIRED에서 WORKING 보고) 무장된다. 배달 보고는 Task 상태, 상태 메시지, Artifact(각
-1 KiB teaser, 전체는 `task_get`)이고 패널 화면이 아니다. 다른 패널이 맡긴 Task의 정착은 그 패널에
-envelope(`[task <id> from <맡은 패널 role>] <상태>: …`, 같은 보고)으로 간다 — 그 패널 자신의 blocking
-`SendMessage`가 방금 답을 받았으면 보내지 않는다. 사용자가 맡긴 Task는 이벤트로만 알린다. "정착"은
-정착 상태로 들어가거나 다른 정착 상태로 바뀐 것이다(INPUT_REQUIRED를 다시 보고한 것은 아니다).
+**맡긴 쪽에게.** 패널이 맡긴 Task가 정착 상태(§13.2)의 status를 새로 가질 때마다, 맡긴 패널은 그
+status의 보고를 한 번 받는다. 빚은 저장된 Task에서 나온다: status는 설정될 때마다 번호(`status_seq`)를
+하나씩 올리고, Task 파일의 `reported`가 지금 번호와 다르면 보고할 빚이 있다(`TaskStore::owed_reports`).
+보고가 전해지면 `mark_reported(task, seq)`가 보낸 status의 번호를 적는다. 그 사이 status가 바뀌었으면 새
+status가 다시 빚이 된다. 시각(`status_at`)은 ms 단위라 한 ms 안의 두 status를 가르지 못하므로 쓰지 않는다. 별도의 watch나 메모리
+큐가 없으므로 재시작해도 보고는 잃지도, 두 번 가지도 않는다. 보고는 envelope `[task <id> from <맡은
+패널 role>] <상태>[: <상태 메시지>]`에 Artifact마다 1 KiB teaser(전체는 `task_get`)를 붙인 것이고 패널
+화면이 아니다. 경로는 셋이다: envelope send(위 규칙, main에는 `main_deliverable`일 때), main의
+`collect_workers` pull, main의 hook-reply(§7.6). 뒤의 둘은 main에게 빚진 보고를 전부 가져가며, 지금
+타이핑 중인 하나는 건너뛴다. 맡긴 패널 자신의 blocking `SendMessage`가 그 status로 답을 받았으면 그것이
+보고다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
+Task를 `task(s) still running`으로 함께 보여 준다. 열린 Task를 맡은 패널이 `Working`이면 main은
+stranded가 아니다(§7.6의 nudge 대상에서 빠진다) — 그 보고가 깨우는 경로다.
 
 **main의 MCP 도구.** `delegate(panel, text)`, `task_reply(task, text)`, `task_cancel(task)`,
-`task_get(task)`, `task_list(state?, panel?)`. 앞의 셋은 호출자가 main이고 `returnImmediately: true`인
-A2A 연산과 같은 경로를 탄다.
+`task_get(task)`, `task_list(state?, panel?)`. `decode_tool`이 각각을 A2A 호출(SendMessage, SendMessage
+on task, CancelTask, GetTask, ListTasks)로 풀고(`ControlRequest::MainTask`), caucus가 `main_panel_id`를
+caller로 실행한다 — 제어 소켓 A2A와 같은 경로다. 보내는 둘은 `returnImmediately: true`,
+`historyLength: 0`이고, `task_list`는 history와 Artifact 없이 돌려준다. `task_list`의 `state`는
+`input-required`처럼 쓴다(`TaskState::from_name`).
 
 `register_round`는 이 트리에 없다 — `d81b888`이 라운드 도구를 패널 단위 watch로 바꿨다. 그 자리는 위
-task watch가 맡는다: 등록 없이 맡기는 순간 무장된다. 기존 패널 watch는 그대로다.
+보고 규칙이 맡는다: 등록 없이 맡기는 순간 빚이 생길 수 있다. 기존 패널 watch는 그대로다.

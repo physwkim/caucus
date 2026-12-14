@@ -14,9 +14,9 @@ use super::input::Submission;
 use super::rounds::floor_char_boundary;
 use crate::a2a::model::{
     AgentCapabilities, AgentCard, AgentInterface, AgentSkill, BINDING_URI, ListTasksResponse,
-    PROTOCOL_VERSION, Part, SendMessageResponse, StreamResponse, Task, TaskState,
+    PROTOCOL_VERSION, Part, SendMessageResponse, StreamResponse, Task,
 };
-use crate::a2a::store::{Delta, Principal, TaskError, TaskId};
+use crate::a2a::store::{Delta, Principal, TaskError, TaskId, TaskInfo};
 use crate::agent::lane_event::LaneEventKind;
 use crate::mcp::protocol::{A2aCall, ControlResponse, ErrorCode, SendCondition};
 use crate::session::id::PanelId;
@@ -36,9 +36,9 @@ pub(super) struct ParkedSend {
 }
 
 /// The envelopes caucus owes panels (`docs/design.md` §13.7): a task's
-/// instructions, which the store tracks, and notices (a cancel to the
-/// assignee, a settle to a panel that delegated, a reminder), which live
-/// here. One envelope per panel is in flight at a time, in order.
+/// instructions and settle reports, which the store tracks, and notices (a
+/// cancel to the assignee, a reminder), which live here. One envelope per
+/// panel is in flight at a time, in order.
 pub(super) struct TaskOutbox {
     /// Notices owed each panel, oldest first. Not persisted: a notice lost
     /// to a restart is told again by the task itself.
@@ -48,6 +48,9 @@ pub(super) struct TaskOutbox {
     /// Whether the store may hold an instruction not yet sent. Starts set,
     /// so a resumed session's are found.
     instructions_pending: bool,
+    /// Whether the store may owe a live panel a settle report. Starts set
+    /// for the same reason.
+    reports_pending: bool,
 }
 
 impl TaskOutbox {
@@ -56,6 +59,7 @@ impl TaskOutbox {
             notices: HashMap::new(),
             in_flight: HashMap::new(),
             instructions_pending: true,
+            reports_pending: true,
         }
     }
 
@@ -75,6 +79,11 @@ enum Sent {
         task: TaskId,
         upto: usize,
     },
+    /// A settle report on `task`'s status number `seq`.
+    Report {
+        task: TaskId,
+        seq: u64,
+    },
     Notice(String),
 }
 
@@ -85,12 +94,6 @@ fn envelope(task: TaskId, sender: &str, body: &str) -> String {
         "[task {task} from {sender}] {}",
         body.replace("[task ", "\\[task ")
     )
-}
-
-/// Whether a change from `before` to `after` is news for the delegator: the
-/// task settled, or settled differently (input required, then completed).
-pub(super) fn newly_settled(before: Option<TaskState>, after: TaskState) -> bool {
-    after.is_settled() && before != Some(after)
 }
 
 /// `task` as its delegator reads it: the state, the assignee's status
@@ -189,6 +192,7 @@ impl Multiplexer {
         }
         let mut delegator_answered = false;
         if delta.after.is_settled() {
+            self.outbox.reports_pending = true;
             let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked_sends)
                 .into_iter()
                 .partition(|p| p.task == delta.task_id);
@@ -202,18 +206,13 @@ impl Multiplexer {
                 let _ = parked.reply.send(response);
             }
         }
-        // A panel that delegated hears of the settle as an envelope, unless
-        // its own blocking call just told it. Main's tasks are watched
-        // instead; the user's are told by the event feed.
-        if let Principal::Panel(delegator) = delta.delegator
-            && Some(delegator) != self.main_panel_id
-            && !delegator_answered
-            && newly_settled(delta.before, delta.after)
+        // A delegator whose own blocking call just returned the task has
+        // been told; any other panel delegator is owed the report.
+        if delegator_answered
+            && let Some(info) = self.tasks.get(&delta.task_id.to_string())
+            && let Err(err) = self.tasks.mark_reported(info.id, info.status_seq)
         {
-            let from = self.sender_label(Principal::Panel(delta.tenant));
-            let report = task_report(&self.task_copy(delta.task_id));
-            self.outbox
-                .notice(delegator, envelope(delta.task_id, &from, &report));
+            warn!(task = %info.id, %err, "task report not recorded; it will be sent too");
         }
     }
 
@@ -241,6 +240,17 @@ impl Multiplexer {
                     if let Err(err) = self.tasks.mark_delivered(task, upto) {
                         warn!(%task, %err, "task delivery not recorded; it will be sent again");
                     }
+                }
+                (Some(ControlResponse::Ok), Sent::Report { task, seq }) => {
+                    if let Err(err) = self.tasks.mark_reported(task, seq) {
+                        warn!(%task, %err, "task report not recorded; it will be sent again");
+                    }
+                }
+                (answer, Sent::Report { .. }) => {
+                    if !matches!(answer, Some(ControlResponse::Refused { .. })) {
+                        warn!(%panel, ?answer, "task report not written; trying again");
+                    }
+                    self.outbox.reports_pending = true;
                 }
                 (Some(ControlResponse::Ok), Sent::Notice(_)) => {}
                 (Some(ControlResponse::Refused { .. }), Sent::Notice(text)) => {
@@ -290,6 +300,36 @@ impl Multiplexer {
             }
         }
 
+        if self.outbox.reports_pending {
+            let mut pending = false;
+            let mut first: HashSet<PanelId> = HashSet::new();
+            for info in self.tasks.owed_reports() {
+                let Principal::Panel(delegator) = info.delegator else {
+                    continue;
+                };
+                if !self.panels.iter().any(|p| p.id == delegator) {
+                    continue;
+                }
+                pending = true;
+                if !first.insert(delegator)
+                    || self.outbox.in_flight.contains_key(&delegator)
+                    || !self.envelope_ready(delegator)
+                {
+                    continue;
+                }
+                let text = self.report_envelope(&info);
+                self.send_envelope(
+                    delegator,
+                    text,
+                    Sent::Report {
+                        task: info.id,
+                        seq: info.status_seq,
+                    },
+                );
+            }
+            self.outbox.reports_pending = pending;
+        }
+
         let waiting: Vec<PanelId> = self.outbox.notices.keys().copied().collect();
         for panel in waiting {
             if !self.panels.iter().any(|p| p.id == panel) {
@@ -329,6 +369,75 @@ impl Multiplexer {
         self.outbox
             .in_flight
             .insert(panel, InFlight { sent, reply: rx });
+    }
+
+    /// The settle report on `info` its delegator reads, from the assignee.
+    fn report_envelope(&self, info: &TaskInfo) -> String {
+        let from = self.sender_label(Principal::Panel(info.tenant));
+        envelope(info.id, &from, &task_report(&info.task))
+    }
+
+    /// Take every settle report main is owed and has not been sent, marking
+    /// each told: the reports a pull (`collect_workers`) or main's own Stop
+    /// hook carries. A failed mark is warned and the report still goes, so
+    /// main may hear it twice but never not at all.
+    pub(super) fn take_main_reports(&mut self) -> Vec<String> {
+        let Some(main) = self.main_panel_id else {
+            return Vec::new();
+        };
+        let typing = match self.outbox.in_flight.get(&main) {
+            Some(InFlight {
+                sent: Sent::Report { task, .. },
+                ..
+            }) => Some(*task),
+            _ => None,
+        };
+        let owed: Vec<TaskInfo> = self
+            .tasks
+            .owed_reports()
+            .into_iter()
+            .filter(|t| t.delegator == Principal::Panel(main) && Some(t.id) != typing)
+            .collect();
+        owed.iter()
+            .map(|info| {
+                if let Err(err) = self.tasks.mark_reported(info.id, info.status_seq) {
+                    warn!(task = %info.id, %err, "task report not recorded; it may be sent again");
+                }
+                self.report_envelope(info)
+            })
+            .collect()
+    }
+
+    /// One line per task main delegated that is still in its assignee's
+    /// hands, for `collect_workers`.
+    pub(super) fn main_task_status(&self) -> Vec<String> {
+        let Some(main) = self.main_panel_id else {
+            return Vec::new();
+        };
+        self.tasks
+            .running_delegated_by(Principal::Panel(main))
+            .into_iter()
+            .map(|t| {
+                format!(
+                    "  - task {} → {} ({}): {}\n",
+                    t.id,
+                    self.sender_label(Principal::Panel(t.tenant)),
+                    t.tenant,
+                    t.state.words()
+                )
+            })
+            .collect()
+    }
+
+    /// Run one of main's task tools as A2A from the main panel.
+    pub(super) fn main_a2a(&mut self, call: A2aCall) -> ControlResponse {
+        let Some(main) = self.main_panel_id else {
+            return ControlResponse::Fault {
+                code: ErrorCode::Failed,
+                message: "there is no main panel to delegate from".into(),
+            };
+        };
+        self.a2a_now(Some(main), call)
     }
 
     /// The sender an envelope names: the user, or a panel by its role.
@@ -1162,7 +1271,9 @@ mod tests {
         use super::*;
         use crate::a2a::store::{NewArtifact, Report};
         use crate::agent::lane_event::LaneEventKind;
+        use crate::panel::lifecycle::PanelState;
         use crate::signal::{TurnKind, TurnSignal};
+        use serde_json::json;
         use std::time::Duration;
 
         /// An idle panel with a manifest, as an agent panel looks to the
@@ -1337,58 +1448,252 @@ mod tests {
             mux.shutdown();
         }
 
-        /// A panel that delegated hears the settle, with the result; main,
-        /// whose tasks are watched instead, does not get an envelope.
+        fn report(
+            mux: &mut Multiplexer,
+            task: TaskId,
+            by: PanelId,
+            report: Report,
+            text: Option<&str>,
+            artifacts: Vec<NewArtifact>,
+        ) {
+            let delta = mux
+                .tasks
+                .report(
+                    &task.to_string(),
+                    by,
+                    report,
+                    text.map(str::to_string),
+                    artifacts,
+                    Utc::now(),
+                )
+                .unwrap();
+            mux.apply_task_delta(delta);
+        }
+
+        fn panel_text(response: ControlResponse) -> String {
+            match response {
+                ControlResponse::Panel { text } => text,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn main_tool(
+            mux: &mut Multiplexer,
+            tool: &str,
+            args: serde_json::Value,
+        ) -> serde_json::Value {
+            let request = crate::mcp::protocol::ControlRequest::from_call(tool, &args).unwrap();
+            match mux.execute_control(request) {
+                ControlResponse::A2a { response } => response,
+                other => panic!("{tool}: {other:?}"),
+            }
+        }
+
+        /// A panel that delegated is typed the settle report, with the
+        /// result, once; a later settled status is reported again.
         #[tokio::test]
-        async fn a_panel_delegator_hears_the_settle() {
+        async fn a_panel_delegator_hears_each_settled_status_once() {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let lead = agent(&mut mux, "lead");
             let worker = agent(&mut mux, "worker");
             let task = delegate_as(&mut mux, Principal::Panel(lead), worker, "do it");
-            let delta = mux
-                .tasks
-                .report(
-                    &task.to_string(),
-                    worker,
-                    Report::Completed,
-                    Some("done".into()),
-                    vec![NewArtifact {
-                        name: Some("report.md".into()),
-                        parts: vec![Part::text("# result")],
-                    }],
-                    Utc::now(),
-                )
-                .unwrap();
-            mux.apply_task_delta(delta);
-            let notice = mux.outbox.notices[&lead].front().unwrap().clone();
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let artifact = NewArtifact {
+                name: Some("report.md".into()),
+                parts: vec![Part::text("# result")],
+            };
+            report(
+                &mut mux,
+                task,
+                worker,
+                Report::Completed,
+                Some("done"),
+                vec![artifact],
+            );
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let lead_screen = screen(&mut mux, lead);
             assert!(
-                notice.starts_with(&format!("[task {task} from worker] completed: done")),
-                "{notice}"
+                lead_screen.contains(&format!("[task {task} from worker] completed: done")),
+                "{lead_screen}"
             );
             assert!(
-                notice.contains("--- artifact report.md\n# result"),
-                "{notice}"
+                lead_screen.contains("--- artifact report.md"),
+                "{lead_screen}"
+            );
+            assert!(mux.tasks.owed_reports().is_empty(), "recorded reported");
+            mux.poll_task_delivery();
+            assert!(mux.outbox.in_flight.is_empty(), "typed once");
+            mux.shutdown();
+        }
+
+        /// Main's tools run as main; each settled report reaches main exactly
+        /// once whichever path takes it — a pull, its Stop hook, or the push
+        /// when it is idle — and running tasks are listed by the pull.
+        #[tokio::test]
+        async fn main_hears_each_report_once_across_pull_hook_and_push() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let main = agent(&mut mux, "main");
+            mux.main_panel_id = Some(main);
+            let worker = agent(&mut mux, "worker");
+
+            let sent = main_tool(
+                &mut mux,
+                "delegate",
+                json!({"panel": worker.to_string(), "text": "do it"}),
+            );
+            let task: TaskId = sent["task"]["id"].as_str().unwrap().parse().unwrap();
+            assert_eq!(sent["task"]["status"]["state"], "TASK_STATE_SUBMITTED");
+            assert!(sent["task"].get("history").is_none(), "{sent}");
+            assert_eq!(
+                mux.tasks.get(&task.to_string()).unwrap().delegator,
+                Principal::Panel(main)
+            );
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let pulled = panel_text(mux.collect_workers());
+            assert!(pulled.contains("1 task(s) still running"), "{pulled}");
+            assert!(
+                pulled.contains(&format!("task {task} → worker")),
+                "{pulled}"
             );
 
-            mux.main_panel_id = Some(lead);
-            let task = delegate_as(&mut mux, Principal::Panel(lead), worker, "again");
-            mux.outbox.notices.clear();
-            let delta = mux
-                .tasks
-                .report(
-                    &task.to_string(),
-                    worker,
-                    Report::Failed,
-                    None,
-                    Vec::new(),
-                    Utc::now(),
-                )
-                .unwrap();
-            mux.apply_task_delta(delta);
+            // Pull.
+            report(
+                &mut mux,
+                task,
+                worker,
+                Report::InputRequired,
+                Some("which branch?"),
+                Vec::new(),
+            );
+            let pulled = panel_text(mux.collect_workers());
             assert!(
-                mux.outbox.notices.is_empty(),
-                "main is not told by envelope"
+                pulled.contains(&format!(
+                    "[task {task} from worker] input required: which branch?"
+                )),
+                "{pulled}"
+            );
+            let again = panel_text(mux.collect_workers());
+            assert!(!again.contains(&format!("[task {task}")), "{again}");
+
+            // Hook reply.
+            let replied = main_tool(
+                &mut mux,
+                "task_reply",
+                json!({"task": task.to_string(), "text": "main"}),
+            );
+            assert_eq!(replied["task"]["status"]["state"], "TASK_STATE_WORKING");
+            report(
+                &mut mux,
+                task,
+                worker,
+                Report::Completed,
+                Some("merged"),
+                Vec::new(),
+            );
+            let hooked = mux.take_main_reports();
+            assert_eq!(hooked.len(), 1);
+            assert!(hooked[0].contains("completed: merged"), "{}", hooked[0]);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(
+                !screen(&mut mux, main).contains("completed: merged"),
+                "not pushed as well"
+            );
+
+            // Push.
+            let sent = main_tool(
+                &mut mux,
+                "delegate",
+                json!({"panel": worker.to_string(), "text": "next"}),
+            );
+            let next: TaskId = sent["task"]["id"].as_str().unwrap().parse().unwrap();
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            report(
+                &mut mux,
+                next,
+                worker,
+                Report::Failed,
+                Some("no disk"),
+                Vec::new(),
+            );
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(
+                screen(&mut mux, main)
+                    .contains(&format!("[task {next} from worker] failed: no disk"))
+            );
+            assert!(mux.take_main_reports().is_empty(), "taken by the push");
+
+            let listed = main_tool(&mut mux, "task_list", json!({"state": "completed"}));
+            assert_eq!(listed["tasks"].as_array().unwrap().len(), 1, "{listed}");
+            let cancel = crate::mcp::protocol::ControlRequest::from_call(
+                "task_cancel",
+                &json!({"task": next.to_string()}),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    mux.execute_control(cancel),
+                    ControlResponse::Fault {
+                        code: ErrorCode::TaskNotCancelable,
+                        ..
+                    }
+                ),
+                "a failed task is final"
+            );
+            mux.shutdown();
+        }
+
+        /// Without a main panel there is no one for main's tools to act as.
+        #[tokio::test]
+        async fn main_tools_need_a_main_panel() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let request = crate::mcp::protocol::ControlRequest::from_call(
+                "delegate",
+                &json!({"panel": worker.to_string(), "text": "x"}),
+            )
+            .unwrap();
+            assert!(matches!(
+                mux.execute_control(request),
+                ControlResponse::Fault {
+                    code: ErrorCode::Failed,
+                    ..
+                }
+            ));
+            assert_eq!(mux.tasks.all().count(), 0);
+            mux.shutdown();
+        }
+
+        /// A panel working on an open task was handed that work, so main
+        /// idle beside it is not stranded; one working on its own is.
+        #[tokio::test]
+        async fn a_panel_on_a_task_does_not_strand_main() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let main = agent(&mut mux, "main");
+            mux.main_panel_id = Some(main);
+            let worker = agent(&mut mux, "worker");
+            delegate_as(&mut mux, Principal::Panel(main), worker, "do it");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert_eq!(mux.reported_state(worker).unwrap().as_str(), "working");
+            mux.poll_stranded_main();
+            assert!(mux.main_stranded_last_nudge.is_none(), "not stranded");
+
+            let loose = agent(&mut mux, "loose");
+            mux.panels.iter_mut().find(|p| p.id == loose).unwrap().state = PanelState::Working;
+            mux.poll_stranded_main();
+            assert!(
+                mux.main_stranded_last_nudge.is_some(),
+                "the loose panel strands main"
             );
             mux.shutdown();
         }

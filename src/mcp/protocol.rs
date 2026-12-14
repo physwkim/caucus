@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::a2a::model::{
-    CancelTaskRequest, GetTaskRequest, ListTasksRequest, PROTOCOL_VERSION, Part,
-    SendMessageRequest, SubscribeToTaskRequest, TaskState,
+    CancelTaskRequest, GetTaskRequest, ListTasksRequest, Message, PROTOCOL_VERSION, Part,
+    SendMessageConfiguration, SendMessageRequest, SubscribeToTaskRequest, TaskState,
 };
 use crate::a2a::store::{NewArtifact, Report};
 use crate::config::hosts::LOCAL_HOST;
@@ -311,6 +311,10 @@ pub enum ControlRequest {
         caller: Option<PanelId>,
         call: A2aCall,
     },
+    /// One of main's task tools (`delegate`, `task_reply`, `task_cancel`,
+    /// `task_get`, `task_list`): the A2A call it stands for, run with the
+    /// main panel as caller. Answered at once with [`ControlResponse::A2a`].
+    MainTask(A2aCall),
     /// Open a lane-event subscription: answered with [`ControlResponse::Ok`],
     /// then one [`crate::agent::lane_bus::LaneEventRecord`] per lane event
     /// the session persists from then on. Nothing earlier is replayed; the
@@ -460,6 +464,22 @@ impl ControlRequest {
     }
 
     fn decode_tool(method: &str, args: &Value) -> Result<Self, String> {
+        /// Pull a required string argument.
+        fn string(args: &Value, name: &str) -> Result<String, String> {
+            args.get(name)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("missing string argument `{name}`"))
+        }
+        /// Main's sends return the task at once, without its history: the
+        /// result comes back as a report when the task settles.
+        fn at_once() -> SendMessageConfiguration {
+            SendMessageConfiguration {
+                return_immediately: true,
+                history_length: Some(0),
+                ..Default::default()
+            }
+        }
         /// Pull a required panel-id argument and parse it.
         fn panel(args: &Value) -> Result<PanelId, String> {
             let raw = args
@@ -708,6 +728,56 @@ impl ControlRequest {
                     panel: panel(args)?,
                     timeout_secs,
                 })
+            }
+            "delegate" => Ok(Self::MainTask(A2aCall::SendMessage {
+                request: Box::new(SendMessageRequest {
+                    tenant: Some(panel(args)?.to_string()),
+                    message: Message::user_text(string(args, "text")?, None),
+                    configuration: Some(at_once()),
+                    metadata: None,
+                }),
+                stream: false,
+            })),
+            "task_reply" => Ok(Self::MainTask(A2aCall::SendMessage {
+                request: Box::new(SendMessageRequest {
+                    tenant: None,
+                    message: Message::user_text(string(args, "text")?, Some(string(args, "task")?)),
+                    configuration: Some(at_once()),
+                    metadata: None,
+                }),
+                stream: false,
+            })),
+            "task_cancel" => Ok(Self::MainTask(A2aCall::CancelTask(CancelTaskRequest {
+                tenant: None,
+                id: string(args, "task")?,
+                metadata: None,
+            }))),
+            "task_get" => Ok(Self::MainTask(A2aCall::GetTask(GetTaskRequest {
+                tenant: None,
+                id: string(args, "task")?,
+                history_length: None,
+            }))),
+            "task_list" => {
+                let status = match args.get("state").and_then(Value::as_str) {
+                    None => None,
+                    Some(name) => Some(
+                        TaskState::from_name(name)
+                            .ok_or_else(|| format!("unknown task state `{name}`"))?,
+                    ),
+                };
+                let tenant = match args.get("panel") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(panel(args)?.to_string()),
+                };
+                Ok(Self::MainTask(A2aCall::ListTasks(Box::new(
+                    ListTasksRequest {
+                        tenant,
+                        status,
+                        history_length: Some(0),
+                        include_artifacts: Some(false),
+                        ..Default::default()
+                    },
+                ))))
             }
             "subscribe_events" => Ok(Self::SubscribeEvents),
             "subscribe_lane_events" => Ok(Self::SubscribeLaneEvents),
@@ -1843,5 +1913,70 @@ mod tests {
             serde_json::to_value(&reply).unwrap(),
             json!({"id": "x", "error": {"code": "task_not_found", "message": "no such task"}})
         );
+    }
+
+    /// Main's task tools decode to the A2A call each stands for, sends
+    /// returning at once without history; a bad state name is refused.
+    #[test]
+    fn main_task_tools_decode_as_a2a() {
+        let panel = PanelId::new();
+        match ControlRequest::from_call(
+            "delegate",
+            &json!({"panel": panel.to_string(), "text": "go"}),
+        )
+        .unwrap()
+        {
+            ControlRequest::MainTask(A2aCall::SendMessage {
+                request,
+                stream: false,
+            }) => {
+                assert_eq!(request.tenant, Some(panel.to_string()));
+                assert_eq!(request.message.render(), "go");
+                assert!(request.message.task_id.is_none());
+                let config = request.configuration.unwrap();
+                assert!(config.return_immediately);
+                assert_eq!(config.history_length, Some(0));
+            }
+            other => panic!("{other:?}"),
+        }
+        match ControlRequest::from_call("task_reply", &json!({"task": "t", "text": "yes"})).unwrap()
+        {
+            ControlRequest::MainTask(A2aCall::SendMessage { request, .. }) => {
+                assert_eq!(request.message.task_id.as_deref(), Some("t"));
+                assert!(request.tenant.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        match ControlRequest::from_call("task_list", &json!({"state": "input-required"})).unwrap() {
+            ControlRequest::MainTask(A2aCall::ListTasks(request)) => {
+                assert_eq!(request.status, Some(TaskState::InputRequired));
+                assert!(request.tenant.is_none());
+                assert_eq!(request.include_artifacts, Some(false));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            ControlRequest::from_call("task_cancel", &json!({"task": "t"})).unwrap(),
+            ControlRequest::MainTask(A2aCall::CancelTask(_))
+        ));
+        assert!(matches!(
+            ControlRequest::from_call("task_get", &json!({"task": "t"})).unwrap(),
+            ControlRequest::MainTask(A2aCall::GetTask(_))
+        ));
+        assert!(
+            ControlRequest::from_call("task_list", &json!({"state": "done"}))
+                .unwrap_err()
+                .contains("unknown task state")
+        );
+        assert!(
+            ControlRequest::from_call("delegate", &json!({"panel": panel.to_string()}))
+                .unwrap_err()
+                .contains("`text`")
+        );
+        assert_eq!(
+            TaskState::from_name("TASK_STATE_AUTH_REQUIRED"),
+            Some(TaskState::AuthRequired)
+        );
+        assert_eq!(TaskState::from_name("unspecified"), None);
     }
 }

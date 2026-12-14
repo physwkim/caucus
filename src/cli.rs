@@ -119,7 +119,7 @@ pub enum Command {
     /// by a human.
     #[command(subcommand)]
     Host(HostCommand),
-    /// Stdio MCP server for the main worker panel — forwards the sixteen
+    /// Stdio MCP server for the main worker panel — forwards the twenty-one
     /// caucus tools to the main process over the control socket
     /// (`docs/design.md` §0 #4). Spawned by the main worker's Claude Code
     /// instance, not by a human.

@@ -717,18 +717,26 @@ impl Multiplexer {
         }
         self.end_round_poll();
         self.persist_watches();
+        // The tasks main delegated: settle reports it is owed, then the ones
+        // still running.
+        parts.extend(self.take_main_reports());
+        let tasks = self.main_task_status();
 
-        let text = match (parts.is_empty(), status.is_empty()) {
-            (true, true) => {
-                "No workers are being watched — nothing is in flight for you.".to_string()
-            }
-            (false, true) => parts.join("\n\n"),
-            (true, false) => Self::watch_status_header(&status),
-            (false, false) => format!(
-                "{}\n\n{}",
-                parts.join("\n\n"),
-                Self::watch_status_header(&status)
-            ),
+        let mut sections = parts;
+        if !status.is_empty() {
+            sections.push(Self::watch_status_header(&status));
+        }
+        if !tasks.is_empty() {
+            sections.push(format!(
+                "{} task(s) still running\n{}",
+                tasks.len(),
+                tasks.concat()
+            ));
+        }
+        let text = if sections.is_empty() {
+            "No workers are being watched — nothing is in flight for you.".to_string()
+        } else {
+            sections.join("\n\n")
         };
         ControlResponse::Panel { text }
     }
@@ -1417,10 +1425,16 @@ impl Multiplexer {
         };
         // A live watch is itself a wake path; with one armed, main is not
         // stranded — that worker's delivery (or its stall alarm) will re-prompt it.
+        // A panel working on an open task was handed that work, and its report
+        // is the wake path.
         let working: Vec<PanelId> = if self.watches.is_empty() {
             self.panels
                 .iter()
-                .filter(|p| p.id != main_id && p.state() == PanelState::Working)
+                .filter(|p| {
+                    p.id != main_id
+                        && p.state() == PanelState::Working
+                        && !self.tasks.has_open_assigned_to(p.id)
+                })
                 .map(|p| p.id)
                 .collect()
         } else {

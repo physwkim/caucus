@@ -130,6 +130,7 @@ impl Multiplexer {
             ControlRequest::SubscribeLaneEvents => ControlResponse::Ok,
             // `drain_control` parks a blocking `SendMessage`.
             ControlRequest::A2a { caller, call } => self.a2a_now(caller, call),
+            ControlRequest::MainTask(call) => self.main_a2a(call),
         }
     }
 

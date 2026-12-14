@@ -472,6 +472,7 @@ impl Multiplexer {
         {
             let mut parts: Vec<String> = Vec::new();
             parts.extend(self.take_ready_round_deliveries());
+            parts.extend(self.take_main_reports());
             parts.extend(self.take_question_notice_texts());
             if !parts.is_empty() {
                 let reason = parts.join("\n\n");

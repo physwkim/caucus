@@ -72,6 +72,26 @@ impl TaskState {
         }
     }
 
+    /// The state `name` spells: its proto name or its words, any case, with
+    /// `-` or `_` for the spaces (`input-required`). Unspecified is never
+    /// named.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let words = name.trim().to_ascii_lowercase().replace(['-', '_'], " ");
+        let words = words.strip_prefix("task state ").unwrap_or(&words);
+        [
+            Self::Submitted,
+            Self::Working,
+            Self::Completed,
+            Self::Failed,
+            Self::Canceled,
+            Self::InputRequired,
+            Self::Rejected,
+            Self::AuthRequired,
+        ]
+        .into_iter()
+        .find(|s| s.words() == words)
+    }
+
     /// Lower-case words for text meant for an agent (`input required`).
     pub fn words(self) -> &'static str {
         match self {
@@ -177,6 +197,20 @@ pub struct Message {
 }
 
 impl Message {
+    /// A user message of one text part, on `task` if it continues one.
+    pub fn user_text(text: impl Into<String>, task: Option<String>) -> Self {
+        Self {
+            message_id: uuid::Uuid::new_v4().to_string(),
+            context_id: None,
+            task_id: task,
+            role: Role::User,
+            parts: vec![Part::text(text)],
+            metadata: None,
+            extensions: Vec::new(),
+            reference_task_ids: Vec::new(),
+        }
+    }
+
     /// Every part rendered for a terminal ([`Part::render`]), one per line.
     pub fn render(&self) -> String {
         self.parts
