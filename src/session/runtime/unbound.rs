@@ -69,6 +69,22 @@ impl Multiplexer {
         }
     }
 
+    /// Whether `signal`'s conversation becomes its panel's: it is the
+    /// panel's own claude's, or, unproven, its transcript shows it succeeds
+    /// the panel's conversation ([`succeeds`]).
+    pub(super) fn conversation_moves(&self, signal: &TurnSignal) -> bool {
+        match self.signal_owner(signal.panel_id, signal.claude) {
+            SignalOwner::Panel => true,
+            SignalOwner::Nested => false,
+            SignalOwner::Unproven => self
+                .manifests
+                .get(&signal.panel_id)
+                .and_then(|m| m.claude_session_id())
+                .zip(signal.transcript_path.as_deref())
+                .is_some_and(|(current, transcript)| succeeds(transcript, current)),
+        }
+    }
+
     /// Ingest a turn signal posted with the `CAUCUS_*` env: another claude's
     /// is dropped, and its hook allowed; any other settles the panel.
     pub(super) fn handle_bound_signal(
@@ -182,6 +198,48 @@ impl Multiplexer {
             .find(|&(&id, m)| m.claude_session_id() == Some(sid) && self.panel_runs_on(id, host))
             .map(|(&id, _)| id)
     }
+}
+
+/// The most of a transcript [`succeeds`] reads: its `derived-from` record
+/// comes with the conversation's first records.
+const TRANSCRIPT_HEAD_CAP: u64 = 4 * 1024 * 1024;
+
+/// Whether the transcript at `path` is of a conversation that succeeds
+/// `current` in the same claude: its `derived-from` record, the last in its
+/// head as Claude Code keeps the last, names `current` as the conversation
+/// a `/clear` or a compaction carried on. A claude another claude launched
+/// names its launcher `via: subprocess`, and can carry that launcher's own
+/// `clear` lineage with it, so a record naming any launcher proves nothing.
+fn succeeds(path: &std::path::Path, current: &str) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(TRANSCRIPT_HEAD_CAP).read_to_end(&mut head));
+    if read.is_err() {
+        return false;
+    }
+    let Some(sessions) = head
+        .split(|&b| b == b'\n')
+        .rev()
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .find(|r| r.get("type").and_then(serde_json::Value::as_str) == Some("derived-from"))
+        .and_then(|r| r.get("sessions")?.as_array().cloned())
+    else {
+        return false;
+    };
+    let field = |s: &serde_json::Value, key: &str| {
+        s.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let via = |s: &serde_json::Value| field(s, "via");
+    !sessions
+        .iter()
+        .any(|s| via(s).as_deref() == Some("subprocess"))
+        && sessions.iter().any(|s| {
+            matches!(via(s).as_deref(), Some("clear" | "compact"))
+                && field(s, "id").as_deref() == Some(current)
+        })
 }
 
 #[cfg(test)]
@@ -824,6 +882,72 @@ mod tests {
         mux.ingest_signal(env_stop(&mux, claude, None, nested), None, None);
         assert_eq!(state_of(&mux, claude), PanelState::Idle, "it counts");
         assert_eq!(mux.manifests[&claude].claude_session_id(), Some("conv-own"));
+        mux.shutdown();
+    }
+
+    /// An unproven Stop moves the panel's conversation only to one its
+    /// transcript proves a successor of it: carried on by a `/clear`. A
+    /// nested `claude -p` names its launcher, and is no successor even when
+    /// it carries that launcher's `clear` lineage, nor is a conversation
+    /// with no lineage at all.
+    #[tokio::test]
+    async fn an_unproven_stop_moves_only_to_a_proven_successor() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let panel = panel_with_known_id(&mut mux, "conv-a");
+        let transcript = |name: &str, sessions: serde_json::Value| {
+            let path = tmp.path().join(name);
+            let derived = serde_json::json!({
+                "type": "derived-from", "v": 1, "sessionId": name, "sessions": sessions,
+            });
+            let user = serde_json::json!({ "type": "user", "sessionId": name });
+            std::fs::write(&path, format!("{derived}\n{user}\n")).unwrap();
+            path
+        };
+        let session = |id: &str, via: &str| serde_json::json!({ "type": "claude_code_session", "id": id, "via": via });
+        let nested = transcript(
+            "conv-n",
+            serde_json::json!([session("conv-x", "subprocess"), session("conv-a", "clear")]),
+        );
+        let fresh = transcript("conv-f", serde_json::json!([]));
+        let cleared = transcript("conv-b", serde_json::json!([session("conv-a", "clear")]));
+        let stop = |mux: &Multiplexer, sid: &str, path: &std::path::Path| {
+            let payload = serde_json::json!({
+                "session_id": sid, "transcript_path": path.display().to_string(),
+            });
+            env_stop(mux, panel, None, payload)
+        };
+
+        for (sid, path) in [("conv-n", &nested), ("conv-f", &fresh)] {
+            mux.ingest_signal(stop(&mux, sid, path), None, None);
+            assert_eq!(
+                mux.manifests[&panel].claude_session_id(),
+                Some("conv-a"),
+                "{sid}"
+            );
+        }
+        mux.ingest_signal(stop(&mux, "conv-b", &cleared), None, None);
+        assert_eq!(mux.manifests[&panel].claude_session_id(), Some("conv-b"));
+        mux.shutdown();
+    }
+
+    /// A claude whose birth environment caucus cannot read is in Screen mode
+    /// for life: caucus reads its own child's at spawn, which on this machine
+    /// it can while the child lives.
+    #[tokio::test]
+    async fn a_claude_whose_birth_env_is_unread_is_in_screen_mode() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let panel = panel_with_known_id(&mut mux, "conv-a");
+        assert!(mux.hook_mode(panel));
+        mux.manifests.get_mut(&panel).unwrap().screen_mode = true;
+        assert!(!mux.hook_mode(panel));
+
+        let mut pty =
+            crate::pty::Pty::spawn(&crate::pty::PtyCommand::new("/bin/cat"), 80, 24).unwrap();
+        assert!(pty.birth_env_readable());
+        pty.kill().unwrap();
+        assert!(!pty.birth_env_readable(), "a reaped child has none to read");
         mux.shutdown();
     }
 

@@ -417,6 +417,13 @@ pub(crate) fn claude_of(pid: u32) -> HookClaude {
     HookClaude { pid, started_by }
 }
 
+/// Whether this machine can read the environment the process `pid` was
+/// started with, as [`claude_of`] reads a claude's. What it reads may be
+/// empty while `pid` is between its fork and its exec.
+pub(crate) fn birth_env_readable(pid: u32) -> bool {
+    birth_env(pid).is_some()
+}
+
 /// The environment the process `pid` was started with, NUL-separated.
 #[cfg(target_os = "linux")]
 fn birth_env(pid: u32) -> Option<Vec<u8>> {

@@ -1111,8 +1111,13 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   - `Panel`: manifest가 claude 패널로 적고 `started_by`가 `no_claude`. 패널의 신호다.
   - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
     읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 턴 신호는 패널의 것으로
-    세지만, 제출 신호는 버리고 Stop도 `SessionStart`도 대화를 옮기지 않는다 — Stop은
-    패널이 이미 지닌 대화를 시작된 것으로 적을 뿐이다.
+    세지만, 제출 신호는 버리고 `SessionStart`는 대화를 옮기지 않는다. Stop은 그
+    transcript가 패널의 현재 대화를 잇는다고 보일 때만 대화를 옮긴다
+    (`Multiplexer::conversation_moves`): 머리의 마지막 `derived-from` 기록이 현재 대화를
+    `via: clear`나 `compact`로 적고, `via: subprocess`는 하나도 적지 않아야 한다 — 다른
+    claude가 띄운 claude(중첩 `claude -p`)는 띄운 쪽을 subprocess로 적고, 띄운 쪽의
+    `clear` 계보까지 지고 올 수 있으므로 후계가 아니다. 그 밖의 Stop은 패널이 이미 지닌
+    대화를 시작된 것으로 적을 뿐이다.
 - **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
   자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
   pid(놓치거나 wrapper가 claude를 다시 띄우면 낡는다)도 아니다. 증거는 신호를 낸
@@ -1136,10 +1141,13 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 
 **알려진 한계**
 
+- caucus는 claude를 띄울 때 그 자식의 태생 env를 한 번 읽어 보고, 읽지 못하면(그런
+  OS) 그 패널을 평생 Screen 모드로 둔다(manifest `screen_mode`). 서브호스트 패널은 main이
+  그 자식을 읽을 수 없어 이 검사를 하지 않는다.
 - `CLAUDE_PID`를 넣지 않는 구버전 Claude Code, 이 변경 전 `caucus`가 PATH에 있는
-  호스트, 태생 env를 읽지 못하는 OS에서는 모든 신호가 `Unproven`이다 — 중첩 claude의
-  Stop도 패널의 것으로 세고, 제출은 모두 버린다. 그래서 그 Hook 모드 패널에 사용자가
-  친 프롬프트는 턴을 열지 못한다. spawn 때 이것을 가릴 Claude Code 버전 검사는 없다.
+  호스트에서는 모든 신호가 `Unproven`이다 — 중첩 claude의 Stop도 패널의 것으로 세고,
+  제출은 모두 버린다. 그래서 그 Hook 모드 패널에 사용자가 친 프롬프트는 턴을 열지
+  못한다. spawn 때 이것을 가릴 Claude Code 버전 검사는 없다.
 - `CLAUDE_PID`를 지우고 띄운 중첩 claude(`env -u CLAUDE_PID claude -p`, `env -i`)는
   `no_claude`로 읽혀 패널의 신호로 센다. 패널을 멈추게 하지는 않는다.
 - 패널의 claude를 띄우기 전에 `CLAUDE_PID`를 스스로 export하는 launcher면 패널

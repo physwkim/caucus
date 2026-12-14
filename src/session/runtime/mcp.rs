@@ -950,7 +950,7 @@ impl Multiplexer {
     pub(super) fn hook_mode(&self, panel: PanelId) -> bool {
         self.manifests
             .get(&panel)
-            .is_some_and(|m| m.agent_cli == AgentCli::Claude)
+            .is_some_and(|m| m.agent_cli == AgentCli::Claude && !m.screen_mode)
     }
     /// Render a panel's turn at absolute `index` for the `turn` read mode.
     ///

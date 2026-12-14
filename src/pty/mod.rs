@@ -446,6 +446,13 @@ impl LocalPty {
         self.input_end
     }
 
+    /// Whether this machine can read its child's birth environment.
+    pub(crate) fn birth_env_readable(&self) -> bool {
+        self.child
+            .process_id()
+            .is_some_and(crate::signal::post::birth_env_readable)
+    }
+
     /// The input offset past the last Enter this machine wrote whose `edge`
     /// came before a hook fired at `fired_ns` on its clock
     /// ([`EnterLog::before`]).
@@ -655,6 +662,15 @@ impl Pty {
         match self {
             Pty::Local(local) => local.input_end(),
             Pty::Remote(remote) => remote.input_end(),
+        }
+    }
+
+    /// [`LocalPty::birth_env_readable`] of a panel on this machine. A
+    /// sub-host's child is not read from here, and answers `true`.
+    pub(crate) fn birth_env_readable(&self) -> bool {
+        match self {
+            Pty::Local(local) => local.birth_env_readable(),
+            Pty::Remote(_) => true,
         }
     }
 

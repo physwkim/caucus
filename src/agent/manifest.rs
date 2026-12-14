@@ -99,6 +99,11 @@ pub struct AgentManifest {
     /// (`transcript_path`, `worktree_path`) are on that host.
     #[serde(default)]
     pub(crate) host: Option<String>,
+    /// A claude caucus could not read the birth environment of when it
+    /// started it, so none of its hooks can prove it its own: in Screen mode
+    /// for life (`Multiplexer::hook_mode`), decided at its spawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) screen_mode: bool,
     /// The agent's most recent mid-turn note (`caucus signal note`), rendered
     /// as `[kind] body`. The full history is in the lane events; this scalar
     /// is the display convenience `list_panels` surfaces, like `last_message`.
@@ -153,6 +158,7 @@ impl AgentManifest {
             conversation_started: false,
             transcript_path: None,
             host: None,
+            screen_mode: false,
             last_note: None,
             last_notification: None,
             published: 0,
@@ -357,13 +363,13 @@ pub(crate) fn write(
 /// is what the signal means and what the panel's turn counter counts. A plain
 /// `Stop` clears any prior blocker and lands the agent in `Idle`.
 ///
-/// `own`: the signal is proven the panel's own claude's (`docs/design.md`
-/// §7.10), so its conversation is the panel's.
+/// `moves`: the signal's conversation becomes the panel's
+/// ([`crate::signal::TurnSignal`]'s, `docs/design.md` §7.10).
 pub(crate) fn record_turn_completed(
     manifest: &mut AgentManifest,
     session_root: &Path,
     signal: &crate::signal::TurnSignal,
-    own: bool,
+    moves: bool,
 ) -> Result<(), ManifestError> {
     use super::lane_event::LaneFailureClass;
     use crate::signal::TurnKind;
@@ -371,7 +377,7 @@ pub(crate) fn record_turn_completed(
     manifest
         .lane_events
         .push(LaneEvent::now(LaneEventKind::TurnCompleted));
-    note_turn_signal(manifest, signal, own);
+    note_turn_signal(manifest, signal, moves);
 
     // A non-Stop turn signal carries a failure. One match produces both the
     // blocker `derived_state` reads and the timeline event that records it, so
@@ -414,25 +420,26 @@ pub(crate) fn record_turn_report(
     manifest: &mut AgentManifest,
     session_root: &Path,
     signal: &crate::signal::TurnSignal,
+    moves: bool,
 ) -> Result<(), ManifestError> {
     manifest
         .lane_events
         .push(LaneEvent::now(LaneEventKind::TurnReported));
-    note_turn_signal(manifest, signal, false);
+    note_turn_signal(manifest, signal, moves);
     to_disk(manifest, session_root)
 }
 
-/// Store a turn signal's message and transcript. Only an `own` signal moves
-/// the conversation: one that cannot prove it is the panel's claude's may be
-/// a claude the agent started, so it only marks the conversation the panel
-/// already has as begun. Absent fields keep what an earlier signal taught.
-fn note_turn_signal(manifest: &mut AgentManifest, signal: &crate::signal::TurnSignal, own: bool) {
+/// Store a turn signal's message and transcript. Only a signal that `moves`
+/// moves the conversation; any other may be a claude the agent started, so
+/// it only marks the conversation the panel already has as begun. Absent
+/// fields keep what an earlier signal taught.
+fn note_turn_signal(manifest: &mut AgentManifest, signal: &crate::signal::TurnSignal, moves: bool) {
     manifest.last_message = signal.last_message.clone();
     if let Some(sid) = signal
         .raw_hook_payload
         .get("session_id")
         .and_then(serde_json::Value::as_str)
-        && (own || manifest.claude_session_id.as_deref() == Some(sid))
+        && (moves || manifest.claude_session_id.as_deref() == Some(sid))
     {
         manifest.claude_session_id = Some(sid.to_string());
         manifest.conversation_started = true;

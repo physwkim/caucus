@@ -361,6 +361,12 @@ impl Multiplexer {
         // intention recorded earlier and hoped for.
         let mut mf = outcome.manifest;
         mf.worktree_path = worktree_path;
+        // Read once, here: a claude whose birth env this machine cannot read
+        // has hooks that prove nothing.
+        if mf.agent_cli == AgentCli::Claude && !panel.pty.birth_env_readable() {
+            warn!(panel = %panel_id, "cannot read the claude's birth environment; it runs in Screen mode");
+            mf.screen_mode = true;
+        }
         let created = mf
             .worktree_path
             .clone()

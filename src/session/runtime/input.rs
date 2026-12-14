@@ -440,13 +440,7 @@ impl Multiplexer {
         // ([`Multiplexer::hook_mode`]): its Stop moves no turn and its reply
         // sender drops here — allow. What the Stop says is still recorded.
         if !hooked {
-            if let Some(manifest) = self.manifests.get_mut(&signal.panel_id)
-                && let Err(err) =
-                    manifest::record_turn_report(manifest, &self.session.root_dir, &signal)
-            {
-                warn!(panel = %signal.panel_id, error = %err, "manifest turn-signal write failed");
-            }
-            self.record_turn_commits(signal.panel_id);
+            self.record_turn_signal(&signal, false);
             self.remind_unreported_tasks(signal.panel_id);
             return;
         }
@@ -539,7 +533,7 @@ impl Multiplexer {
             self.remind_unreported_tasks(signal.panel_id);
         }
 
-        self.record_turn_signal(&signal);
+        self.record_turn_signal(&signal, true);
 
         if delivered_by_hook {
             self.reopen_turn_after_hook_delivery(signal.panel_id);
@@ -569,18 +563,22 @@ impl Multiplexer {
     }
 
     /// Record what a turn signal says on the panel's manifest — its message,
-    /// its conversation, its end — and the commits its turn made.
-    fn record_turn_signal(&mut self, signal: &TurnSignal) {
-        let own =
-            self.signal_owner(signal.panel_id, signal.claude) == super::unbound::SignalOwner::Panel;
+    /// its conversation, and, if `ends` (Hook mode), its end — and the
+    /// commits its turn made.
+    fn record_turn_signal(&mut self, signal: &TurnSignal, ends: bool) {
+        let moves = self.conversation_moves(signal);
         // A turn signal can carry Claude's conversation id for the first time;
         // re-persist the session record so a relaunch can `--resume` it.
         let mut session_id_changed = false;
         if let Some(manifest) = self.manifests.get_mut(&signal.panel_id) {
             let before = manifest.resumable_session_id().map(str::to_string);
-            if let Err(err) =
-                manifest::record_turn_completed(manifest, &self.session.root_dir, signal, own)
-            {
+            let root = &self.session.root_dir;
+            let recorded = if ends {
+                manifest::record_turn_completed(manifest, root, signal, moves)
+            } else {
+                manifest::record_turn_report(manifest, root, signal, moves)
+            };
+            if let Err(err) = recorded {
                 warn!(panel = %signal.panel_id, error = %err, "manifest turn-signal write failed");
             }
             session_id_changed = manifest.resumable_session_id().map(str::to_string) != before;
