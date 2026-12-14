@@ -40,7 +40,8 @@ use std::path::Path;
 use tracing::{debug, warn};
 
 use super::*;
-use crate::signal::{LifecycleSignal, StopDirective, TurnSignal, UnboundSignal};
+use crate::role::spec::AgentCli;
+use crate::signal::{HookClaude, LifecycleSignal, StopDirective, TurnSignal, UnboundSignal};
 
 /// How much of a transcript's head a lineage scan reads. A fork's transcript
 /// begins with bookkeeping records (file-history snapshots can run to hundreds
@@ -75,23 +76,21 @@ pub(super) fn payload_conversation(payload: &serde_json::Value) -> Option<&str> 
 }
 
 impl Multiplexer {
-    /// Whether a signal from the claude `claude_pid` is `panel`'s own. The
-    /// panel's env names the panel, but every process the agent starts
-    /// inherits it, so a `claude` the agent runs posts under the panel too;
-    /// each claude gives its hooks its own pid, so the signal is the panel's
-    /// exactly when that is the process the panel started. A signal that does
-    /// not say (codex notify, an older claude or `caucus`), or a panel whose
-    /// pid is not known, counts (`docs/design.md` §7.10).
-    fn is_panels_own(&self, panel: PanelId, claude_pid: Option<u32>) -> bool {
-        let agent = self
-            .panels
-            .iter()
-            .find(|p| p.id == panel)
-            .and_then(|p| p.pty.agent_pid());
-        match (claude_pid, agent) {
-            (Some(claude), Some(agent)) => claude == agent,
-            _ => true,
-        }
+    /// Whether a signal from `claude` is `panel`'s own. The panel's env names
+    /// the panel, but every process the agent starts inherits it, so a
+    /// `claude` the agent runs posts under the panel too. Such a claude was
+    /// started from another, which a panel's own never is, and a claude in a
+    /// panel whose agent is not one is never its own. Only that evidence
+    /// drops a signal: one that shows none counts (`docs/design.md` §7.10).
+    fn is_panels_own(&self, panel: PanelId, claude: Option<HookClaude>) -> bool {
+        let Some(claude) = claude else {
+            return true;
+        };
+        claude.started_by.is_none()
+            && self
+                .manifests
+                .get(&panel)
+                .is_none_or(|m| m.agent_cli == AgentCli::Claude)
     }
 
     /// Ingest a turn signal posted with the `CAUCUS_*` env: the panel's own
@@ -101,12 +100,12 @@ impl Multiplexer {
         sig: TurnSignal,
         reply: Option<tokio::sync::oneshot::Sender<StopDirective>>,
     ) {
-        if self.is_panels_own(sig.panel_id, sig.claude_pid) {
+        if self.is_panels_own(sig.panel_id, sig.claude) {
             return self.handle_signal_with_reply(sig, reply);
         }
         debug!(
             panel = %sig.panel_id,
-            claude_pid = ?sig.claude_pid,
+            claude = ?sig.claude,
             "turn signal of a claude the panel runs; dropped"
         );
     }
@@ -114,12 +113,12 @@ impl Multiplexer {
     /// Ingest a lifecycle signal, under the same rule as
     /// [`Self::handle_bound_signal`].
     pub(super) fn handle_bound_lifecycle(&mut self, sig: LifecycleSignal) {
-        if self.is_panels_own(sig.panel_id, sig.claude_pid) {
+        if self.is_panels_own(sig.panel_id, sig.claude) {
             return self.handle_lifecycle(sig);
         }
         debug!(
             panel = %sig.panel_id,
-            claude_pid = ?sig.claude_pid,
+            claude = ?sig.claude,
             "lifecycle signal of a claude the panel runs; dropped"
         );
     }
@@ -157,7 +156,7 @@ impl Multiplexer {
             last_message: sig.last_message,
             transcript_path: sig.transcript_path,
             wants_reply,
-            claude_pid: None,
+            claude: None,
             raw_hook_payload: sig.raw_hook_payload,
         };
         self.handle_signal_with_reply(bound, if wants_reply { reply } else { None });
@@ -769,12 +768,12 @@ mod tests {
         assert_eq!(ids, vec!["conv-cleared", "conv-compacted", "conv-new"]);
     }
 
-    /// A Stop as a hook posts it with the panel's inherited env, from the
-    /// claude `claude_pid`.
+    /// A Stop as a hook posts it with the panel's inherited env, from
+    /// `claude`.
     fn env_stop(
         mux: &Multiplexer,
         panel: PanelId,
-        claude_pid: Option<u32>,
+        claude: Option<HookClaude>,
         payload: serde_json::Value,
     ) -> SignalEvent {
         let mut signal = TurnSignal::now(
@@ -784,15 +783,15 @@ mod tests {
             Some("mcp__alpha__alpha_ping".into()),
             payload,
         );
-        signal.claude_pid = claude_pid;
+        signal.claude = claude;
         SignalEvent::Turn(signal)
     }
 
-    /// A `/clear`'s `SessionStart` of `sid` from the claude `claude_pid`.
+    /// A `/clear`'s `SessionStart` of `sid` from `claude`.
     fn env_clear(
         mux: &Multiplexer,
         panel: PanelId,
-        claude_pid: Option<u32>,
+        claude: Option<HookClaude>,
         sid: &str,
     ) -> SignalEvent {
         let mut signal = LifecycleSignal::now(
@@ -803,21 +802,21 @@ mod tests {
             },
             serde_json::json!({ "session_id": sid }),
         );
-        signal.claude_pid = claude_pid;
+        signal.claude = claude;
         SignalEvent::Lifecycle(signal)
     }
 
-    /// The pid of the process `panel` started, and of a claude it runs.
-    fn pids(mux: &Multiplexer, panel: PanelId) -> (Option<u32>, Option<u32>) {
-        let own = mux
-            .panels
-            .iter()
-            .find(|p| p.id == panel)
-            .unwrap()
-            .pty
-            .agent_pid()
-            .unwrap();
-        (Some(own), Some(own + 1))
+    /// A panel's own claude, and a claude it started.
+    fn claudes() -> (Option<HookClaude>, Option<HookClaude>) {
+        let own = HookClaude {
+            pid: 100,
+            started_by: None,
+        };
+        let nested = HookClaude {
+            pid: 200,
+            started_by: Some(100),
+        };
+        (Some(own), Some(nested))
     }
 
     fn state_of(mux: &Multiplexer, panel: PanelId) -> PanelState {
@@ -836,7 +835,7 @@ mod tests {
         let main = panel_with_known_id(&mut mux, "conv-main");
         mux.main_panel_id = Some(main);
         mux.enqueue_question_notice(PanelId::new(), "reviewer".into(), "which API?".into());
-        let (own, nested) = pids(&mux, main);
+        let (own, nested) = claudes();
         let mut lanes = crate::agent::lane_bus::subscribe();
 
         let payload = serde_json::json!({ "session_id": "conv-nested" });
@@ -875,7 +874,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = panel_with_known_id(&mut mux, "conv-a");
-        let (own, nested) = pids(&mux, id);
+        let (own, nested) = claudes();
 
         mux.ingest_signal(env_clear(&mux, id, nested, "conv-n"), None, None);
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-a"));
@@ -914,8 +913,8 @@ mod tests {
     }
 
     /// A codex panel runs no Claude conversation: a Claude hook's Stop under
-    /// its env is a nested `claude`, while codex's own notify (which carries
-    /// no claude pid) settles it.
+    /// its env is a `claude` codex started, even one started from no other
+    /// claude, while codex's own notify (from no claude) settles it.
     #[tokio::test]
     async fn a_claude_hook_does_not_count_for_a_codex_panel() {
         let tmp = TempDir::new().unwrap();
@@ -931,13 +930,86 @@ mod tests {
         );
         mux.manifests.insert(id, mf);
 
-        let (_, nested) = pids(&mux, id);
+        let (own, _) = claudes();
         let payload = serde_json::json!({ "session_id": "conv-nested" });
-        mux.ingest_signal(env_stop(&mux, id, nested, payload), None, None);
+        mux.ingest_signal(env_stop(&mux, id, own, payload), None, None);
         assert_eq!(state_of(&mux, id), PanelState::Working);
 
         let notify = serde_json::json!({ "type": "agent-turn-complete", "thread-id": "t-1" });
         mux.ingest_signal(env_stop(&mux, id, None, notify), None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        mux.shutdown();
+    }
+
+    /// A panel whose claude runs under a wrapper that does not exec it: its
+    /// hooks, read as a hook reads them, settle the panel, and those of a
+    /// claude it started do not, however the panel launched it.
+    #[tokio::test]
+    async fn a_claude_under_a_wrapper_is_its_panels_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let dir = tmp.path();
+        let script = |name: &str, body: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let own_pid = dir.join("own.pid");
+        let nested_pid = dir.join("nested.pid");
+        let claude = script(
+            "claude",
+            format!(
+                "echo $$ > '{own}'\n\
+                 CLAUDE_PID=$$ sh -c 'echo $$ > \"$0\"; exec sleep 600' '{nested}' &\n\
+                 wait\n",
+                own = own_pid.display(),
+                nested = nested_pid.display(),
+            ),
+        );
+        let wrapper = script(
+            "wrapper",
+            format!("'{}' \"$@\"\nexit $?\n", claude.display()),
+        );
+        let mut cmd = crate::pty::PtyCommand::new("/bin/sh");
+        cmd.args = vec![wrapper.into_os_string()];
+        let mut panel = crate::bench_support::cat_panel("worker");
+        panel.pty = crate::pty::Pty::spawn(&cmd, 78, 22).unwrap();
+        panel.state = PanelState::Working;
+        let id = panel.id;
+        mux.panels.push(panel);
+        let mf = AgentManifest::new(
+            mux.session.id,
+            id,
+            "worker",
+            "worker-1",
+            AgentCli::Claude,
+            None,
+        );
+        mux.manifests.insert(id, mf);
+        let pid_in = |path: &std::path::Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(pid) = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                {
+                    return pid;
+                }
+                assert!(std::time::Instant::now() < deadline, "{path:?}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let own = crate::signal::post::claude_of(pid_in(&own_pid));
+        let nested = crate::signal::post::claude_of(pid_in(&nested_pid));
+        assert_eq!(nested.started_by, Some(own.pid));
+
+        let payload = serde_json::json!({ "session_id": "conv-nested" });
+        mux.ingest_signal(env_stop(&mux, id, Some(nested), payload), None, None);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        let payload = serde_json::json!({ "session_id": "conv-own" });
+        mux.ingest_signal(env_stop(&mux, id, Some(own), payload), None, None);
         assert_eq!(state_of(&mux, id), PanelState::Idle);
         mux.shutdown();
     }

@@ -28,8 +28,7 @@ use super::install::{
 };
 use super::load::HostLoad;
 use super::proto::{
-    Bytes, ClientFrame, DaemonFrame, HostInfo, HostPanel, MAX_FRAME_BYTES, PROTO_VERSION,
-    SpawnSpec, encode,
+    Bytes, ClientFrame, DaemonFrame, HostInfo, MAX_FRAME_BYTES, PROTO_VERSION, SpawnSpec, encode,
 };
 use crate::line_io::{CappedLine, read_capped_line};
 use crate::pty::{PtyCommand, PtyError};
@@ -181,8 +180,9 @@ struct LinkState {
     next_req: u64,
     /// The host's load as of the current connection's latest report.
     load: Option<HostLoad>,
-    /// Each panel the latest welcome listed.
-    listed: HashMap<PanelId, HostPanel>,
+    /// Each panel the latest welcome listed, with the first input byte the
+    /// host had not taken.
+    taken: HashMap<PanelId, u64>,
     /// The next signal of the link itself main has not seen.
     signals_next: u64,
     /// Signal confirmations the current connection has yet to carry, the
@@ -212,8 +212,6 @@ struct LinkPanel {
     input_base: u64,
     /// The next signal of this panel main has not seen.
     signals_next: u64,
-    /// Its process's pid on the host, once the daemon has said.
-    pid: Option<u32>,
 }
 
 impl LinkPanel {
@@ -344,7 +342,6 @@ impl HostLink {
             (cols, rows),
             Some(spec.clone()),
             0,
-            None,
             [ClientFrame::Spawn { panel, spec }],
         )
     }
@@ -353,18 +350,12 @@ impl HostLink {
     /// before main restarted and [`HostLink::connect`] was told to adopt,
     /// replaying its output from the first byte the host kept.
     pub fn adopt(&self, panel: PanelId, cols: u16, rows: u16) -> Result<RemotePty, PtyError> {
-        let (taken, pid) = self
-            .inner
-            .lock()
-            .listed
-            .get(&panel)
-            .map_or((0, None), |p| (p.input, p.pid));
+        let taken = self.inner.lock().taken.get(&panel).copied().unwrap_or(0);
         self.open(
             panel,
             (cols, rows),
             None,
             taken,
-            pid,
             [
                 ClientFrame::Attach { panel, from: 0 },
                 ClientFrame::Resize { panel, cols, rows },
@@ -378,7 +369,6 @@ impl HostLink {
         size: (u16, u16),
         unconfirmed: Option<SpawnSpec>,
         input_base: u64,
-        pid: Option<u32>,
         frames: [ClientFrame; N],
     ) -> Result<RemotePty, PtyError> {
         let (out, rx) = mpsc::channel(PANEL_QUEUE);
@@ -402,7 +392,6 @@ impl HostLink {
                     input: VecDeque::new(),
                     input_base,
                     signals_next: 0,
-                    pid,
                 },
             );
             adopting
@@ -585,7 +574,7 @@ impl Inner {
             panels,
             kills,
             requests,
-            listed,
+            taken,
             acks,
             ..
         } = &mut *state;
@@ -608,8 +597,8 @@ impl Inner {
             });
             // A panel the welcome does not list has taken none of its input
             // yet, or is gone and drops it.
-            if let Some(listed) = listed.get(&panel) {
-                p.drop_input_before(listed.input);
+            if let Some(&upto) = taken.get(&panel) {
+                p.drop_input_before(upto);
             }
             if !p.input.is_empty() {
                 frames.push(ClientFrame::Input {
@@ -665,10 +654,9 @@ impl Inner {
             DaemonFrame::Welcome(_) => warn!(host = %self.name, "unexpected second welcome"),
             DaemonFrame::Report(_) => warn!(host = %self.name, "unasked doctor report"),
             DaemonFrame::Load(load) => self.lock().load = Some(load),
-            DaemonFrame::Spawned { panel, pid } => {
+            DaemonFrame::Spawned { panel } => {
                 if let Some(p) = self.lock().panels.get_mut(&panel) {
                     p.unconfirmed = None;
-                    p.pid = pid;
                 }
             }
             DaemonFrame::Output {
@@ -1044,10 +1032,10 @@ async fn connection<'d>(
             panels,
             adopting,
             kills,
-            listed,
+            taken,
             ..
         } = &mut *state;
-        *listed = info.panels.iter().map(|p| (p.id, p.clone())).collect();
+        *taken = info.panels.iter().map(|p| (p.id, p.input)).collect();
         // Sent with the re-attach below.
         for p in &info.panels {
             if !panels.contains_key(&p.id) && !adopting.contains(&p.id) {
@@ -1213,16 +1201,6 @@ pub struct RemotePty {
 impl RemotePty {
     pub fn host(&self) -> &str {
         self.link.name()
-    }
-
-    /// The panel's pid on its host, once the daemon has reported it.
-    pub(crate) fn agent_pid(&self) -> Option<u32> {
-        self.link
-            .inner
-            .lock()
-            .panels
-            .get(&self.panel)
-            .and_then(|p| p.pid)
     }
 
     pub fn size(&self) -> (u16, u16) {

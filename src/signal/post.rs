@@ -24,8 +24,8 @@ use crate::session::id::{PanelId, SessionId};
 
 use super::MAX_REPLY_LINE_BYTES;
 use super::{
-    AgentNote, CompactTrigger, LifecycleKind, LifecycleSignal, NoteKind, SignalReply, TurnKind,
-    TurnSignal, UnboundSignal,
+    AgentNote, CompactTrigger, HookClaude, LifecycleKind, LifecycleSignal, NoteKind, SignalReply,
+    TurnKind, TurnSignal, UnboundSignal,
 };
 
 /// How long the client waits for the server's one reply line — the client
@@ -74,7 +74,7 @@ pub(crate) fn run(
 
     let mut signal = TurnSignal::now(session_id, panel_id, kind, last_message, raw_hook_payload);
     signal.wants_reply = wants_reply;
-    signal.claude_pid = hook_claude_pid();
+    signal.claude = hook_claude();
     if !wants_reply {
         return send_line(sock_path, &signal);
     }
@@ -233,14 +233,96 @@ pub(crate) fn run_lifecycle(
         },
     };
     let mut signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
-    signal.claude_pid = hook_claude_pid();
+    signal.claude = hook_claude();
     send_line(sock_path, &signal)
 }
 
-/// The `CLAUDE_PID` Claude Code gave this hook process
-/// ([`TurnSignal::claude_pid`]).
-fn hook_claude_pid() -> Option<u32> {
-    std::env::var("CLAUDE_PID").ok()?.parse().ok()
+/// The claude that ran this hook process: the one `CLAUDE_PID` names.
+fn hook_claude() -> Option<HookClaude> {
+    Some(claude_of(std::env::var("CLAUDE_PID").ok()?.parse().ok()?))
+}
+
+/// The claude `pid`, read while it is running one of its hooks.
+pub(crate) fn claude_of(pid: u32) -> HookClaude {
+    let started_by = birth_env(pid).and_then(|env| {
+        env.split(|&b| b == 0)
+            .take_while(|var| !var.is_empty())
+            .find_map(|var| var.strip_prefix(b"CLAUDE_PID="))
+            .and_then(|parent| std::str::from_utf8(parent).ok()?.parse().ok())
+    });
+    HookClaude {
+        pid,
+        started_by: started_by.filter(|&parent| parent != pid),
+    }
+}
+
+/// The environment the process `pid` was started with, NUL-separated.
+#[cfg(target_os = "linux")]
+fn birth_env(pid: u32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
+/// The environment the process `pid` was started with, NUL-separated.
+#[cfg(target_os = "macos")]
+fn birth_env(pid: u32) -> Option<Vec<u8>> {
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: `KERN_ARGMAX` is an int, written to `argmax`, whose size `size` holds.
+    let read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&raw mut argmax).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; usize::try_from(argmax).ok()?];
+    let mut size = buf.len();
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        libc::c_int::try_from(pid).ok()?,
+    ];
+    // SAFETY: `buf` has `size` writable bytes.
+    let read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    buf.truncate(size);
+    // `argc`, the executable's path padded with NULs, `argc` arguments, and
+    // then the environment.
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+    let rest = &buf[4..];
+    let mut at = rest.iter().position(|&b| b == 0)?;
+    while rest.get(at) == Some(&0) {
+        at += 1;
+    }
+    let mut env = &rest[at..];
+    for _ in 0..argc {
+        let end = env.iter().position(|&b| b == 0)?;
+        env = &env[end + 1..];
+    }
+    Some(env.to_vec())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn birth_env(_pid: u32) -> Option<Vec<u8>> {
+    None
 }
 
 /// Run `caucus signal note` — post one mid-turn [`AgentNote`].
@@ -670,6 +752,44 @@ mod tests {
     /// [`discover_socks`] takes exactly the signal sockets: `caucus-*.sock`,
     /// never the MCP control sockets, never unrelated files — and returns them
     /// sorted.
+    /// A claude reads as started from the claude whose `CLAUDE_PID` it was
+    /// born with; one born without it, or with its own, from none.
+    #[test]
+    fn a_claude_names_the_claude_it_was_started_from() {
+        let born = |parent: Option<&str>| {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("30").env_remove("CLAUDE_PID");
+            if let Some(parent) = parent {
+                cmd.env("CLAUDE_PID", parent);
+            }
+            cmd.spawn().unwrap()
+        };
+        let mut nested = born(Some("4242"));
+        let mut own = born(None);
+        let mut itself = std::process::Command::new("/bin/sh")
+            .args(["-c", "CLAUDE_PID=$$ exec sleep 30"])
+            .env_remove("CLAUDE_PID")
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !birth_env(itself.id()).is_some_and(|env| {
+            env.split(|&b| b == 0)
+                .any(|var| var.starts_with(b"CLAUDE_PID="))
+        }) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sh never became sleep"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started_by = [&nested, &own, &itself].map(|child| claude_of(child.id()).started_by);
+        for child in [&mut nested, &mut own, &mut itself] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(started_by, [Some(4242), None, None]);
+    }
+
     #[test]
     fn discover_socks_filters_and_sorts() {
         let dir = tempfile::tempdir().unwrap();

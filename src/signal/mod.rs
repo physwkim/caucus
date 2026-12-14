@@ -56,14 +56,11 @@ pub struct TurnSignal {
     /// `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wants_reply: bool,
-    /// The claude that ran the hook: Claude Code sets `CLAUDE_PID` to its
-    /// own pid in everything it starts, and a claude an agent runs inside its
-    /// panel sets its own, so the signal is its panel's own exactly when this
-    /// is the pid of the process the panel started (`docs/design.md` §7.10).
-    /// `None` from a poster that does not know it: codex `notify`, or a
-    /// claude or `caucus` too old to set or send it.
+    /// The claude that ran the hook. `None` from a poster that is not a
+    /// claude hook (codex `notify`), or from a claude or `caucus` too old to
+    /// say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_pid: Option<u32>,
+    pub claude: Option<HookClaude>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -88,7 +85,7 @@ impl TurnSignal {
             last_message,
             transcript_path,
             wants_reply: false,
-            claude_pid: None,
+            claude: None,
             raw_hook_payload,
         }
     }
@@ -237,9 +234,9 @@ pub struct LifecycleSignal {
     pub ts: DateTime<Utc>,
     #[serde(flatten)]
     pub kind: LifecycleKind,
-    /// The claude that ran the hook ([`TurnSignal::claude_pid`]).
+    /// The claude that ran the hook ([`TurnSignal::claude`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_pid: Option<u32>,
+    pub claude: Option<HookClaude>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -257,7 +254,7 @@ impl LifecycleSignal {
             panel_id,
             ts: Utc::now(),
             kind,
-            claude_pid: None,
+            claude: None,
             raw_hook_payload,
         }
     }
@@ -439,6 +436,18 @@ fn extract_transcript_path(payload: &serde_json::Value) -> Option<PathBuf> {
         .get("transcript_path")
         .and_then(serde_json::Value::as_str)
         .map(PathBuf::from)
+}
+
+/// The claude that ran a hook, as the hook saw it (`docs/design.md` §7.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookClaude {
+    /// Its pid: the `CLAUDE_PID` Claude Code gives its hooks.
+    pub pid: u32,
+    /// The claude it was started from: the `CLAUDE_PID` it was itself born
+    /// with, which Claude Code puts in everything it starts and caucus strips
+    /// from a panel's agent. `None` when none is seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<u32>,
 }
 
 #[cfg(test)]

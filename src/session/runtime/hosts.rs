@@ -610,7 +610,9 @@ mod tests {
     use crate::session::id::AgentId;
     use crate::session::record::SessionRecord;
     use crate::session::runtime::test_support::*;
-    use crate::signal::{LifecycleKind, LifecycleSignal, TurnKind, TurnSignal, UnboundSignal};
+    use crate::signal::{
+        HookClaude, LifecycleKind, LifecycleSignal, TurnKind, TurnSignal, UnboundSignal,
+    };
     use crate::term::{Grid, OutputCapture};
     use crate::worktree::manager::run_git;
 
@@ -916,9 +918,8 @@ mod tests {
         daemon.stop().await;
     }
 
-    /// A sub-host reports its panel's pid, which tells the panel's own
-    /// `/clear` there from one a claude nested in it runs: the nested start
-    /// moves nothing, and the panel's own moves it as it arrives.
+    /// A sub-host panel's own `/clear` moves it as it arrives, and one a
+    /// claude started there runs moves nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sub_host_panels_own_clear_moves_it_and_a_nested_one_does_not() {
         let tmp = TempDir::new().unwrap();
@@ -933,16 +934,8 @@ mod tests {
         .await;
         let id = push_remote_panel(&mut mux, "box");
         mux.manifests.get_mut(&id).unwrap().claude_session_id = Some("conv-a".into());
-        let pid = |mux: &Multiplexer| {
-            mux.panels
-                .iter()
-                .find(|p| p.id == id)
-                .and_then(|p| p.pty.agent_pid())
-        };
-        until("box to report the panel's pid", || pid(&mux).is_some()).await;
-        let own = pid(&mux).unwrap();
         let session = mux.session.id;
-        let start = |claude_pid: u32, sid: &str| {
+        let start = |started_by: Option<u32>, sid: &str| {
             let mut signal = LifecycleSignal::now(
                 session,
                 id,
@@ -951,14 +944,17 @@ mod tests {
                 },
                 serde_json::json!({ "session_id": sid }),
             );
-            signal.claude_pid = Some(claude_pid);
+            signal.claude = Some(HookClaude {
+                pid: 200,
+                started_by,
+            });
             SignalEvent::Lifecycle(signal)
         };
 
-        mux.ingest_signal(start(own + 1, "conv-n"), None, Some("box"));
+        mux.ingest_signal(start(Some(100), "conv-n"), None, Some("box"));
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-a"));
         assert_eq!(state(&mux, id), PanelState::Working);
-        mux.ingest_signal(start(own, "conv-b"), None, Some("box"));
+        mux.ingest_signal(start(None, "conv-b"), None, Some("box"));
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
         assert_eq!(state(&mux, id), PanelState::Idle);
 

@@ -879,7 +879,6 @@ impl Daemon {
                         id,
                         input: p.input_next,
                         exited: matches!(p.life, Life::Exited(_)),
-                        pid: p.pty.as_ref().and_then(LocalPty::pid),
                     })
                     .collect(),
             }),
@@ -1031,14 +1030,10 @@ impl Daemon {
             | ClientFrame::RemoveWorktree { .. }
             | ClientFrame::SignalsSeen { panel: None, .. } => unreachable!("answered above"),
             ClientFrame::Spawn { panel, spec } => {
-                let pid = self
-                    .panels
-                    .entry(panel)
-                    .or_insert_with(|| spawn_panel(link.clone(), &spec, self.panel_path.as_deref()))
-                    .pty
-                    .as_ref()
-                    .and_then(LocalPty::pid);
-                self.reply(&link, &DaemonFrame::Spawned { panel, pid });
+                self.panels.entry(panel).or_insert_with(|| {
+                    spawn_panel(link.clone(), &spec, self.panel_path.as_deref())
+                });
+                self.reply(&link, &DaemonFrame::Spawned { panel });
             }
             ClientFrame::Input {
                 panel,
