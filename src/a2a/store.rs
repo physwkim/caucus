@@ -216,6 +216,9 @@ struct Common {
     context_id: String,
     /// The panel the task is assigned to.
     tenant: PanelId,
+    /// Its role when the task was made: the name reports on the task go by,
+    /// also once the panel is gone.
+    tenant_role: String,
     delegator: Principal,
     created_at: DateTime<Utc>,
     status_message: Option<Message>,
@@ -367,6 +370,7 @@ impl Entry {
         TaskInfo {
             id: c.id,
             tenant: c.tenant,
+            tenant_role: c.tenant_role.clone(),
             delegator: c.delegator,
             state: self.state(),
             status_at: c.status_at,
@@ -380,11 +384,25 @@ impl Entry {
     }
 }
 
+impl TaskInfo {
+    /// What reports on the task call its assignee: its role.
+    pub fn assignee_label(&self) -> &str {
+        if self.tenant_role.is_empty() {
+            "panel"
+        } else {
+            &self.tenant_role
+        }
+    }
+}
+
 /// A read-only copy of one task.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskInfo {
     pub id: TaskId,
     pub tenant: PanelId,
+    /// The assignee's role when the task was made; empty on a task from
+    /// before it was kept.
+    pub tenant_role: String,
     pub delegator: Principal,
     pub state: TaskState,
     pub status_at: DateTime<Utc>,
@@ -505,6 +523,8 @@ pub enum TaskError {
 struct TaskFile {
     task: Task,
     tenant: PanelId,
+    #[serde(default)]
+    tenant_role: String,
     delegator: Principal,
     created_at: DateTime<Utc>,
     #[serde(default)]
@@ -529,6 +549,7 @@ impl TaskFile {
         Self {
             task: c.task(entry.state()),
             tenant: c.tenant,
+            tenant_role: c.tenant_role.clone(),
             delegator: c.delegator,
             created_at: c.created_at,
             delivered,
@@ -549,6 +570,7 @@ impl TaskFile {
             id,
             context_id: self.task.context_id,
             tenant: self.tenant,
+            tenant_role: self.tenant_role,
             delegator: self.delegator,
             created_at: self.created_at,
             status_message: self.task.status.message,
@@ -729,6 +751,7 @@ impl TaskStore {
     pub fn create(
         &mut self,
         tenant: PanelId,
+        tenant_role: &str,
         delegator: Principal,
         mut message: Message,
         now: DateTime<Utc>,
@@ -755,6 +778,7 @@ impl TaskStore {
                 id,
                 context_id,
                 tenant,
+                tenant_role: tenant_role.to_string(),
                 delegator,
                 created_at: now,
                 status_message: None,
@@ -1441,6 +1465,7 @@ mod tests {
                 .store
                 .create(
                     self.worker,
+                    "worker",
                     Principal::Panel(self.main),
                     msg("do it"),
                     Utc::now(),
@@ -1472,7 +1497,13 @@ mod tests {
         let mut f = fixture();
         let d = f
             .store
-            .create(f.worker, Principal::Panel(f.main), msg("x"), Utc::now())
+            .create(
+                f.worker,
+                "worker",
+                Principal::Panel(f.main),
+                msg("x"),
+                Utc::now(),
+            )
             .unwrap();
         assert_eq!(d.after, TaskState::Submitted);
         assert_eq!(d.before, None);
@@ -1668,7 +1699,8 @@ mod tests {
         let mut agent = msg("x");
         agent.role = Role::Agent;
         assert!(matches!(
-            f.store.create(f.worker, Principal::User, agent, Utc::now()),
+            f.store
+                .create(f.worker, "worker", Principal::User, agent, Utc::now()),
             Err(TaskError::InvalidParams(_))
         ));
         let mut raw = msg("x");
@@ -1679,12 +1711,18 @@ mod tests {
             metadata: None,
         }];
         assert!(matches!(
-            f.store.create(f.worker, Principal::User, raw, Utc::now()),
+            f.store
+                .create(f.worker, "worker", Principal::User, raw, Utc::now()),
             Err(TaskError::ContentTypeNotSupported(_))
         ));
         assert!(matches!(
-            f.store
-                .create(f.worker, Principal::Panel(f.worker), msg("x"), Utc::now()),
+            f.store.create(
+                f.worker,
+                "worker",
+                Principal::Panel(f.worker),
+                msg("x"),
+                Utc::now()
+            ),
             Err(TaskError::SelfDelegation(_))
         ));
         let id = f.create();
@@ -1781,7 +1819,13 @@ mod tests {
         f.store.rebind(f.main, main, true);
         let made = f
             .store
-            .create(worker, Principal::Panel(main), msg("later"), Utc::now())
+            .create(
+                worker,
+                "worker",
+                Principal::Panel(main),
+                msg("later"),
+                Utc::now(),
+            )
             .unwrap()
             .task_id
             .to_string();
@@ -1927,6 +1971,7 @@ mod tests {
                 .store
                 .create(
                     f.worker,
+                    "worker",
                     Principal::User,
                     msg("x"),
                     t0 + Duration::seconds(i),
@@ -2015,7 +2060,13 @@ mod tests {
         let created: Vec<TaskId> = (0..20)
             .map(|_| {
                 f.store
-                    .create(f.worker, Principal::Panel(f.main), msg("do it"), now)
+                    .create(
+                        f.worker,
+                        "worker",
+                        Principal::Panel(f.main),
+                        msg("do it"),
+                        now,
+                    )
                     .unwrap()
                     .task_id
             })
@@ -2034,7 +2085,13 @@ mod tests {
         let mut again = TaskStore::open(f._tmp.path()).unwrap();
         assert_eq!(order(&again), created, "reopened");
         let next = again
-            .create(f.worker, Principal::Panel(f.main), msg("later"), now)
+            .create(
+                f.worker,
+                "worker",
+                Principal::Panel(f.main),
+                msg("later"),
+                now,
+            )
             .unwrap()
             .task_id;
         assert_eq!(order(&again).last(), Some(&next), "after every older one");
@@ -2064,7 +2121,13 @@ mod tests {
         let mut f = fixture();
         let err = f
             .store
-            .create(f.worker, Principal::Panel(f.worker), msg("me"), Utc::now())
+            .create(
+                f.worker,
+                "worker",
+                Principal::Panel(f.worker),
+                msg("me"),
+                Utc::now(),
+            )
             .unwrap_err();
         assert!(
             matches!(err, TaskError::SelfDelegation(p) if p == f.worker),

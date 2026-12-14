@@ -550,7 +550,7 @@ impl Multiplexer {
 
     /// The settle report on `info` its delegator reads, from the assignee.
     fn settle_report(&self, info: &TaskInfo) -> String {
-        let from = self.sender_label(Principal::Panel(info.tenant));
+        let from = info.assignee_label().to_string();
         report_envelope(info.id, &from, &task_report(&info.task))
     }
 
@@ -600,7 +600,7 @@ impl Multiplexer {
                 format!(
                     "  - task {} → {} ({}): {}\n",
                     t.id,
-                    self.sender_label(Principal::Panel(t.tenant)),
+                    t.assignee_label(),
                     t.tenant,
                     t.state.words()
                 )
@@ -727,7 +727,8 @@ impl Multiplexer {
                 let delta = match request.message.task_id.clone() {
                     None => {
                         let tenant = self.live_tenant(request.tenant.as_deref())?;
-                        self.tasks.create(tenant, by, request.message, now)?
+                        let role = self.sender_label(Principal::Panel(tenant));
+                        self.tasks.create(tenant, &role, by, request.message, now)?
                     }
                     Some(task) => {
                         let info = self.check_tenant(&task, request.tenant.as_deref())?;
@@ -1135,9 +1136,10 @@ mod tests {
             extensions: Vec::new(),
             reference_task_ids: Vec::new(),
         };
+        let role = mux.sender_label(Principal::Panel(tenant));
         let delta = mux
             .tasks
-            .create(tenant, Principal::User, message, Utc::now())
+            .create(tenant, &role, Principal::User, message, Utc::now())
             .unwrap();
         let id = delta.task_id.to_string();
         mux.apply_task_delta(delta);
@@ -1737,7 +1739,11 @@ mod tests {
         }
 
         fn delegate_as(mux: &mut Multiplexer, by: Principal, to: PanelId, text: &str) -> TaskId {
-            let delta = mux.tasks.create(to, by, message(text), Utc::now()).unwrap();
+            let role = mux.sender_label(Principal::Panel(to));
+            let delta = mux
+                .tasks
+                .create(to, &role, by, message(text), Utc::now())
+                .unwrap();
             let id = delta.task_id;
             mux.apply_task_delta(delta);
             id
@@ -2189,6 +2195,29 @@ mod tests {
                 "told to stop"
             );
             assert!(!mux.worker_watched(helper), "a cancel is about its task");
+            mux.shutdown();
+        }
+
+        /// A report on a task whose assignee was killed still names the
+        /// assignee's role: the task kept it from its creation.
+        #[tokio::test]
+        async fn a_killed_assignee_is_still_named_by_its_role() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let lead = agent(&mut mux, "lead");
+            let reviewer = agent(&mut mux, "reviewer");
+            let task = delegate_as(&mut mux, Principal::Panel(lead), reviewer, "review");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            mux.kill_panel(reviewer).unwrap();
+            for _ in 0..4 {
+                mux.poll_task_delivery();
+            }
+            let text = screen(&mut mux, lead);
+            assert!(
+                text.contains(&format!("[task {task} report from reviewer] failed")),
+                "{text}"
+            );
             mux.shutdown();
         }
 
