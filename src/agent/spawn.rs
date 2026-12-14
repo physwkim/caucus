@@ -133,6 +133,7 @@ impl Default for SpawnRequest {
                 tools: None,
                 mcp_config: None,
                 strict_mcp_config: false,
+                skills: Vec::new(),
             },
             agent_name: String::new(),
             agent_cli_override: None,
@@ -614,6 +615,7 @@ mod tests {
             tools: None,
             mcp_config: None,
             strict_mcp_config: false,
+            skills: Vec::new(),
         }
     }
 

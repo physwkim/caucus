@@ -1360,6 +1360,7 @@ caucus/
     ├── lib.rs               (라이브러리 노출, 테스트용)
     ├── cli.rs               (init/doctor/signal/role/ctl/sessions/resume/mcp-serve 비-TUI 서브커맨드 dispatch)
     ├── ctl.rs               (`caucus ctl`: 제어 소켓 콜 1회, reply 줄을 stdout에 그대로 출력)
+    ├── a2a/                 (§13: model.rs = A2A 데이터 모델(ProtoJSON), store.rs = TaskStore, Task 상태의 단일 owner(I-11))
     ├── config/              (글로벌+프로젝트 config 병합, roles.toml 파싱)
     ├── session/
     │   ├── state.rs         (Session 상태머신, transition() 단일 owner)
@@ -1536,10 +1537,12 @@ caucus signal note [--kind progress|artifact|question] <body>
 
 caucus mcp-serve --control-sock <p> # main worker용 stdio MCP 서버
                                     # (main worker의 Claude Code가 spawn, 내부용)
-caucus ctl [--sock <p> | --session <id>] [--id <id>] <method> [<params-json>]
+caucus ctl [--sock <p> | --session <id>] [--id <id>] [--caller <panel>] <method> [<params-json>]
                                     # 실행 중인 세션의 제어 소켓에 콜 1회 (§10.3).
                                     # --session 기본값은 CAUCUS_SESSION_ID, --sock이
-                                    # 우선. reply 줄을 stdout에 그대로 출력
+                                    # 우선. reply 줄을 stdout에 그대로 출력.
+                                    # A2A 메서드용으로 --caller를 `caller`에,
+                                    # `A2A-Version: 1.0`을 serviceParams에 싣는다 (§13.4)
 ```
 
 TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MCP 툴로 sub-agent
@@ -2011,7 +2014,8 @@ custom binding이고 URI는 `urn:caucus:a2a:control-socket:v1`이다(§5.8). TCP
 - `caller` — 호출 주체 패널 id, 없으면 사용자. A2A 메서드와 `task_update`만 읽는다.
 - `serviceParams` — §3.2.6 서비스 파라미터, 키는 대소문자를 가리지 않는다. A2A 메서드에는
   `A2A-Version`이 필수이고 `1.0`만 받는다. 비어 있으면 0.3으로 읽어야 하므로(§3.6.2)
-  `version_not_supported`다.
+  `version_not_supported`다. 버전을 알아내는 `GetAgentCard`와 caucus 자체 콜 `task_update`는 받지
+  않는다.
 - `params` — 그 메서드의 A2A 요청 메시지 그대로. `tenant`는 대상 패널 id다.
 - `result` — `{"type":"a2a","response":<그 메서드의 A2A 응답 메시지>}`.
 

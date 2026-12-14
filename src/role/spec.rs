@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::a2a::model::AgentSkill;
+
 /// Which agent CLI runs in the panel for a given role (`docs/design.md` §0 #9).
 /// Serialised lowercase so `roles.toml` reads `agent_cli = "claude"`; the
 /// `clap::ValueEnum` derive renders the same lowercase spellings for the
@@ -67,6 +69,10 @@ pub struct RoleSpec {
     /// --strict-mcp-config`), ignoring user and project MCP config.
     #[serde(default)]
     pub strict_mcp_config: bool,
+    /// What a panel of this role offers, for its A2A agent card
+    /// (`docs/design.md` §13.5); empty gives one skill named after the role.
+    #[serde(default)]
+    pub skills: Vec<AgentSkill>,
 }
 
 impl RoleSpec {
@@ -115,6 +121,7 @@ mod tests {
             tools: None,
             mcp_config: None,
             strict_mcp_config: false,
+            skills: Vec::new(),
         }
     }
 

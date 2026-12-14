@@ -220,6 +220,7 @@ mod tests {
             tools: None,
             mcp_config: None,
             strict_mcp_config: false,
+            skills: Vec::new(),
         }
     }
 

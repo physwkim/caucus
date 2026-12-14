@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
+use crate::a2a::model::AgentSkill;
 use crate::role::spec::{AgentCli, RoleSpec};
 
 /// On-disk representation of a `roles.toml` file. One entry per role.
@@ -65,6 +66,9 @@ pub struct RoleEntry {
     pub mcp_config: Option<PathBuf>,
     #[serde(default)]
     pub strict_mcp_config: bool,
+    /// `[[roles.<name>.skills]]`: the role's A2A agent-card skills.
+    #[serde(default)]
+    pub skills: Vec<AgentSkill>,
 }
 
 fn default_permission_mode() -> String {
@@ -144,6 +148,7 @@ impl RolesConfig {
                     tools,
                     mcp_config: entry.mcp_config,
                     strict_mcp_config: entry.strict_mcp_config,
+                    skills: entry.skills,
                 }
             })
             .collect()
@@ -214,6 +219,7 @@ mod tests {
                     tools: None,
                     mcp_config: None,
                     strict_mcp_config: false,
+                    skills: Vec::new(),
                 },
             )]),
             main: None,
@@ -232,6 +238,7 @@ mod tests {
                     tools: None,
                     mcp_config: None,
                     strict_mcp_config: false,
+                    skills: Vec::new(),
                 },
             )]),
             main: None,

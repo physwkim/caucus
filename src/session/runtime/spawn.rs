@@ -759,6 +759,7 @@ impl Multiplexer {
                 tools: None,
                 mcp_config: None,
                 strict_mcp_config: false,
+                skills: Vec::new(),
             });
         // The label is the caller's, the defaults are worker's.
         spec.name = role.to_string();

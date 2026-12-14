@@ -147,6 +147,11 @@ impl EventFeed {
         }
     }
 
+    /// The `seq` of the last event.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
     /// The `seq` of the last event and the rows as of that event.
     pub fn snapshot(&self) -> (u64, Vec<PanelSummary>) {
         (self.seq, self.rows.clone())

@@ -111,6 +111,7 @@ pub fn embedded_defaults() -> Vec<RoleSpec> {
             tools: None,
             mcp_config: None,
             strict_mcp_config: false,
+            skills: Vec::new(),
         }
     }
     vec![
@@ -247,6 +248,7 @@ impl From<Vec<RoleSpec>> for RolesConfig {
                     tools: s.tools,
                     mcp_config: s.mcp_config,
                     strict_mcp_config: s.strict_mcp_config,
+                    skills: s.skills,
                 },
             );
         }

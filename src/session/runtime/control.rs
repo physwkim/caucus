@@ -128,6 +128,8 @@ impl Multiplexer {
             // The control server streams from the lane bus; there is no
             // snapshot to answer with.
             ControlRequest::SubscribeLaneEvents => ControlResponse::Ok,
+            // `drain_control` parks a blocking `SendMessage`.
+            ControlRequest::A2a { caller, call } => self.a2a_now(caller, call),
         }
     }
 
@@ -196,6 +198,7 @@ impl Multiplexer {
                     enter,
                     condition: Some(condition),
                 } => self.begin_send_keys_if(panel, &text, enter, condition, reply),
+                ControlRequest::A2a { caller, call } => self.begin_a2a(caller, call, reply),
                 other => {
                     let response = self.execute_control(other);
                     // A dropped reply channel means the control-socket

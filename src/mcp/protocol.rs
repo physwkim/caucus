@@ -25,6 +25,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::a2a::model::{
+    CancelTaskRequest, GetTaskRequest, ListTasksRequest, PROTOCOL_VERSION, Part,
+    SendMessageRequest, SubscribeToTaskRequest, TaskState,
+};
+use crate::a2a::store::{NewArtifact, Report};
 use crate::config::hosts::LOCAL_HOST;
 use crate::role::spec::AgentCli;
 use crate::session::id::{PanelId, SessionId};
@@ -69,6 +74,73 @@ pub struct ControlCall {
     /// That tool's arguments; absent or `null` reads as none.
     #[serde(default)]
     pub params: Value,
+    /// The panel making the call; absent is the user. Read by the A2A
+    /// methods and `task_update` only (`docs/design.md` §13.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    /// A2A service parameters (`A2A-Version`), keys case-insensitive.
+    #[serde(
+        default,
+        rename = "serviceParams",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub service_params: Option<serde_json::Map<String, Value>>,
+}
+
+impl ControlCall {
+    /// A call with no caller and no service parameters.
+    pub fn new(id: impl Into<String>, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            id: id.into(),
+            method: method.into(),
+            params,
+            caller: None,
+            service_params: None,
+        }
+    }
+}
+
+/// Why a call line did not decode: the error code to answer with and a
+/// human-readable message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl CallError {
+    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// One A2A call (`docs/design.md` §13.4), decoded with its A2A request
+/// message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum A2aCall {
+    /// `SendMessage`, or `SendStreamingMessage` when `stream`.
+    SendMessage {
+        request: Box<SendMessageRequest>,
+        stream: bool,
+    },
+    GetTask(GetTaskRequest),
+    ListTasks(Box<ListTasksRequest>),
+    CancelTask(CancelTaskRequest),
+    SubscribeToTask(SubscribeToTaskRequest),
+    /// The binding's discovery call: the card of panel `tenant`.
+    GetAgentCard {
+        tenant: String,
+    },
+    /// `task_update` — the assignee's report (not an A2A method).
+    TaskUpdate {
+        task: String,
+        report: Report,
+        text: Option<String>,
+        artifacts: Vec<NewArtifact>,
+    },
 }
 
 /// What a conditional `send_keys` requires of its panel: checked when the
@@ -232,6 +304,13 @@ pub enum ControlRequest {
     /// [`ControlResponse::Subscribed`], the snapshot the events that follow
     /// apply to. Not an MCP tool: only the control socket can stream.
     SubscribeEvents,
+    /// An A2A call, or `task_update`, from `caller` (`None`: the user).
+    /// Answered with [`ControlResponse::A2a`], or for a streaming call
+    /// [`ControlResponse::TaskStream`].
+    A2a {
+        caller: Option<PanelId>,
+        call: A2aCall,
+    },
     /// Open a lane-event subscription: answered with [`ControlResponse::Ok`],
     /// then one [`crate::agent::lane_bus::LaneEventRecord`] per lane event
     /// the session persists from then on. Nothing earlier is replayed; the
@@ -244,6 +323,143 @@ impl ControlRequest {
     /// arguments, `null` reading as none. `Err` carries a human-readable
     /// message naming the bad argument.
     pub fn from_call(method: &str, args: &Value) -> Result<Self, String> {
+        Self::decode_tool(method, args)
+    }
+
+    /// Decode one call line: the A2A methods and `task_update` with the
+    /// line's `caller` and `serviceParams`, every other method as
+    /// [`Self::from_call`] does. The control socket decodes here and nowhere
+    /// else.
+    pub fn from_control_call(call: &ControlCall) -> Result<Self, CallError> {
+        let Some(method) = A2aMethod::of(&call.method) else {
+            return Self::decode_tool(&call.method, &call.params)
+                .map_err(|message| CallError::new(ErrorCode::InvalidRequest, message));
+        };
+        let invalid = |message: String| CallError::new(ErrorCode::InvalidRequest, message);
+        let caller = match call.caller.as_deref().filter(|c| !c.is_empty()) {
+            None => None,
+            Some(raw) => Some(
+                raw.parse::<PanelId>()
+                    .map_err(|e| invalid(format!("invalid caller panel id `{raw}`: {e}")))?,
+            ),
+        };
+        if method.needs_version() {
+            check_version(call.service_params.as_ref())?;
+        }
+        let params = if call.params.is_null() {
+            Value::Object(Default::default())
+        } else {
+            call.params.clone()
+        };
+        fn parse<T: serde::de::DeserializeOwned>(
+            method: &str,
+            params: Value,
+        ) -> Result<T, CallError> {
+            serde_json::from_value(params).map_err(|e| {
+                CallError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid {method} params: {e}"),
+                )
+            })
+        }
+        let name = call.method.as_str();
+        let call = match method {
+            A2aMethod::SendMessage | A2aMethod::SendStreamingMessage => {
+                let request: SendMessageRequest = parse(name, params)?;
+                if request
+                    .configuration
+                    .as_ref()
+                    .is_some_and(|c| c.task_push_notification_config.is_some())
+                {
+                    return Err(CallError::new(
+                        ErrorCode::PushNotificationNotSupported,
+                        "caucus does not send push notifications; subscribe instead",
+                    ));
+                }
+                A2aCall::SendMessage {
+                    request: Box::new(request),
+                    stream: method == A2aMethod::SendStreamingMessage,
+                }
+            }
+            A2aMethod::GetTask => A2aCall::GetTask(parse(name, params)?),
+            A2aMethod::ListTasks => A2aCall::ListTasks(Box::new(parse(name, params)?)),
+            A2aMethod::CancelTask => A2aCall::CancelTask(parse(name, params)?),
+            A2aMethod::SubscribeToTask => A2aCall::SubscribeToTask(parse(name, params)?),
+            A2aMethod::GetAgentCard => {
+                #[derive(Deserialize)]
+                struct P {
+                    tenant: String,
+                }
+                A2aCall::GetAgentCard {
+                    tenant: parse::<P>(name, params)?.tenant,
+                }
+            }
+            A2aMethod::GetExtendedAgentCard => {
+                return Err(CallError::new(
+                    ErrorCode::UnsupportedOperation,
+                    "caucus agent cards have no extended form (extendedAgentCard: false)",
+                ));
+            }
+            A2aMethod::PushConfig => {
+                return Err(CallError::new(
+                    ErrorCode::PushNotificationNotSupported,
+                    "caucus does not send push notifications (pushNotifications: false)",
+                ));
+            }
+            A2aMethod::TaskUpdate => {
+                #[derive(Deserialize)]
+                struct P {
+                    task: String,
+                    state: TaskState,
+                    #[serde(default)]
+                    text: Option<String>,
+                    #[serde(default)]
+                    artifacts: Vec<NewArtifactParams>,
+                }
+                #[derive(Deserialize)]
+                struct NewArtifactParams {
+                    #[serde(default)]
+                    name: Option<String>,
+                    parts: Vec<Part>,
+                }
+                let p: P = parse(name, params)?;
+                let report = Report::from_state(p.state).ok_or_else(|| {
+                    invalid(format!(
+                        "task_update cannot report {}; an assignee reports working, \
+                         input-required, auth-required, completed, failed or rejected",
+                        p.state.as_str()
+                    ))
+                })?;
+                A2aCall::TaskUpdate {
+                    task: p.task,
+                    report,
+                    text: p.text.filter(|t| !t.is_empty()),
+                    artifacts: p
+                        .artifacts
+                        .into_iter()
+                        .map(|a| NewArtifact {
+                            name: a.name,
+                            parts: a.parts,
+                        })
+                        .collect(),
+                }
+            }
+        };
+        Ok(Self::A2a { caller, call })
+    }
+
+    /// Whether the call streams a task's changes after its reply.
+    pub fn streams_task(&self) -> bool {
+        matches!(
+            self,
+            Self::A2a {
+                call: A2aCall::SendMessage { stream: true, .. } | A2aCall::SubscribeToTask(_),
+                ..
+            }
+        )
+    }
+
+    fn decode_tool(method: &str, args: &Value) -> Result<Self, String> {
         /// Pull a required panel-id argument and parse it.
         fn panel(args: &Value) -> Result<PanelId, String> {
             let raw = args
@@ -500,6 +716,76 @@ impl ControlRequest {
     }
 }
 
+/// The call methods [`ControlRequest::from_control_call`] decodes as A2A.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum A2aMethod {
+    SendMessage,
+    SendStreamingMessage,
+    GetTask,
+    ListTasks,
+    CancelTask,
+    SubscribeToTask,
+    GetAgentCard,
+    GetExtendedAgentCard,
+    /// Any of the four push-notification config methods.
+    PushConfig,
+    TaskUpdate,
+}
+
+impl A2aMethod {
+    fn of(method: &str) -> Option<Self> {
+        Some(match method {
+            "SendMessage" => Self::SendMessage,
+            "SendStreamingMessage" => Self::SendStreamingMessage,
+            "GetTask" => Self::GetTask,
+            "ListTasks" => Self::ListTasks,
+            "CancelTask" => Self::CancelTask,
+            "SubscribeToTask" => Self::SubscribeToTask,
+            "GetAgentCard" => Self::GetAgentCard,
+            "GetExtendedAgentCard" => Self::GetExtendedAgentCard,
+            "CreateTaskPushNotificationConfig"
+            | "GetTaskPushNotificationConfig"
+            | "ListTaskPushNotificationConfigs"
+            | "DeleteTaskPushNotificationConfig" => Self::PushConfig,
+            "task_update" => Self::TaskUpdate,
+            _ => return None,
+        })
+    }
+
+    /// A2A methods carry `A2A-Version` (§3.6). `task_update` is caucus's own
+    /// and `GetAgentCard` is how a client learns the version, so neither
+    /// does.
+    fn needs_version(self) -> bool {
+        !matches!(self, Self::TaskUpdate | Self::GetAgentCard)
+    }
+}
+
+/// Require `A2A-Version: 1.0` among `params`, the key read case-insensitively.
+/// An absent or empty version means 0.3 (§3.6.2), which this binding does not
+/// speak.
+fn check_version(params: Option<&serde_json::Map<String, Value>>) -> Result<(), CallError> {
+    let version = params
+        .into_iter()
+        .flatten()
+        .find(|(k, _)| k.eq_ignore_ascii_case("A2A-Version"))
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or("");
+    if version == PROTOCOL_VERSION {
+        return Ok(());
+    }
+    let seen = if version.is_empty() {
+        "no A2A-Version (read as 0.3)".to_string()
+    } else {
+        format!("A2A-Version {version}")
+    };
+    Err(CallError::new(
+        ErrorCode::VersionNotSupported,
+        format!(
+            "{seen}: this binding speaks A2A {PROTOCOL_VERSION}; send serviceParams {{\"A2A-Version\":\"{PROTOCOL_VERSION}\"}}"
+        ),
+    ))
+}
+
 /// [`ControlRequest::Wait`]'s timeout when the caller names none.
 pub const DEFAULT_WAIT_SECS: u64 = 600;
 
@@ -532,6 +818,23 @@ pub enum ControlResponse {
         seq: u64,
         panels: Vec<PanelSummary>,
     },
+    /// An A2A call (or `task_update`) succeeded; `response` is the method's
+    /// A2A response message (`docs/design.md` §13.4).
+    A2a { response: Value },
+    /// A streaming A2A call is answered: `first` (a `StreamResponse`) goes
+    /// out as [`Self::A2a`], then every change to `task` published after
+    /// event `after`. Never on the wire as such: the control server unpacks
+    /// it.
+    #[serde(skip)]
+    TaskStream {
+        after: u64,
+        task: String,
+        first: Value,
+    },
+    /// The call failed with a specific `code` (the A2A errors). Never a
+    /// `result`: sent as an error.
+    #[serde(skip)]
+    Fault { code: ErrorCode, message: String },
     /// The tool call failed; `message` is human-readable. Never a `result`:
     /// [`ControlReply::response`] sends it as an error.
     #[serde(skip)]
@@ -612,6 +915,23 @@ pub enum ErrorCode {
     /// when caucus came to write its text; the error carries both. Nothing
     /// was written.
     ConditionFailed,
+    /// A2A `TaskNotFoundError`.
+    TaskNotFound,
+    /// A2A `TaskNotCancelableError`: the task is already terminal.
+    TaskNotCancelable,
+    /// A2A `PushNotificationNotSupportedError`.
+    PushNotificationNotSupported,
+    /// A2A `UnsupportedOperationError`: a message to or subscription on a
+    /// terminal task, the extended agent card.
+    UnsupportedOperation,
+    /// A2A `ContentTypeNotSupportedError`: a `raw` part.
+    ContentTypeNotSupported,
+    /// A2A `VersionNotSupportedError`.
+    VersionNotSupported,
+    /// The caller may not do this to the task: a report from a panel that
+    /// is not its assignee, a cancel or message from one that is not its
+    /// delegator.
+    PermissionDenied,
 }
 
 /// One streamed line: `{"id": ..., "event": ...}`, `id` being the
@@ -633,6 +953,15 @@ impl ControlReply {
                 message,
                 refusal: None,
             }),
+            ControlResponse::Fault { code, message } => ReplyBody::Error(ReplyError {
+                code,
+                message,
+                refusal: None,
+            }),
+            // Only the control server answers a stream, with its first item.
+            ControlResponse::TaskStream { first, .. } => {
+                ReplyBody::Result(ControlResponse::A2a { response: first })
+            }
             ControlResponse::Refused {
                 state,
                 role,
@@ -1339,6 +1668,180 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<SelectionPolicy>(&line).unwrap(),
             full
+        );
+    }
+
+    fn a2a_line(
+        method: &str,
+        caller: Option<&str>,
+        version: Option<&str>,
+        params: Value,
+    ) -> ControlCall {
+        ControlCall {
+            caller: caller.map(str::to_string),
+            service_params: version
+                .map(|v| serde_json::Map::from_iter([("a2a-version".to_string(), Value::from(v))])),
+            ..ControlCall::new("a", method, params)
+        }
+    }
+
+    fn a2a_err(call: &ControlCall) -> ErrorCode {
+        ControlRequest::from_control_call(call).unwrap_err().code
+    }
+
+    /// An A2A call decodes with its caller and request; the version key is
+    /// read case-insensitively.
+    #[test]
+    fn send_message_decodes_with_caller() {
+        let panel = PanelId::new();
+        let call = a2a_line(
+            "SendMessage",
+            Some(&panel.to_string()),
+            Some("1.0"),
+            json!({"tenant": "t", "message": {"messageId": "m", "role": "ROLE_USER",
+                   "parts": [{"text": "hi"}]}}),
+        );
+        match ControlRequest::from_control_call(&call).unwrap() {
+            ControlRequest::A2a {
+                caller,
+                call: A2aCall::SendMessage { request, stream },
+            } => {
+                assert_eq!(caller, Some(panel));
+                assert!(!stream);
+                assert_eq!(request.tenant.as_deref(), Some("t"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A2A methods need `A2A-Version: 1.0`; absent means 0.3. `task_update`
+    /// and `GetAgentCard` need none.
+    #[test]
+    fn a2a_methods_need_version_one() {
+        let params = json!({"id": "x"});
+        assert_eq!(
+            a2a_err(&a2a_line("GetTask", None, None, params.clone())),
+            ErrorCode::VersionNotSupported
+        );
+        assert_eq!(
+            a2a_err(&a2a_line("GetTask", None, Some("0.3"), params.clone())),
+            ErrorCode::VersionNotSupported
+        );
+        assert!(
+            ControlRequest::from_control_call(&a2a_line("GetTask", None, Some("1.0"), params))
+                .is_ok()
+        );
+        assert!(
+            ControlRequest::from_control_call(&a2a_line(
+                "GetAgentCard",
+                None,
+                None,
+                json!({"tenant": "p"})
+            ))
+            .is_ok()
+        );
+        assert!(
+            ControlRequest::from_control_call(&a2a_line(
+                "task_update",
+                None,
+                None,
+                json!({"task": "x", "state": "TASK_STATE_WORKING"})
+            ))
+            .is_ok()
+        );
+    }
+
+    /// Unsupported A2A features answer with their A2A error, not
+    /// `invalid_request`.
+    #[test]
+    fn unsupported_a2a_features_have_their_codes() {
+        let v = Some("1.0");
+        assert_eq!(
+            a2a_err(&a2a_line("GetExtendedAgentCard", None, v, Value::Null)),
+            ErrorCode::UnsupportedOperation
+        );
+        assert_eq!(
+            a2a_err(&a2a_line(
+                "CreateTaskPushNotificationConfig",
+                None,
+                v,
+                Value::Null
+            )),
+            ErrorCode::PushNotificationNotSupported
+        );
+        let push = json!({"message": {"messageId": "m", "role": "ROLE_USER", "parts": [{"text": "x"}]},
+                          "configuration": {"taskPushNotificationConfig": {"url": "https://x"}}});
+        assert_eq!(
+            a2a_err(&a2a_line("SendMessage", None, v, push)),
+            ErrorCode::PushNotificationNotSupported
+        );
+    }
+
+    /// Bad A2A input is `invalid_request`: a malformed caller, params that
+    /// are not the method's request, a state an assignee cannot report.
+    #[test]
+    fn bad_a2a_input_is_invalid_request() {
+        let v = Some("1.0");
+        assert_eq!(
+            a2a_err(&a2a_line("GetTask", Some("nope"), v, json!({"id": "x"}))),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            a2a_err(&a2a_line("GetTask", None, v, json!({"task": "x"}))),
+            ErrorCode::InvalidRequest
+        );
+        for state in ["TASK_STATE_SUBMITTED", "TASK_STATE_CANCELED"] {
+            assert_eq!(
+                a2a_err(&a2a_line(
+                    "task_update",
+                    None,
+                    None,
+                    json!({"task": "x", "state": state})
+                )),
+                ErrorCode::InvalidRequest
+            );
+        }
+    }
+
+    /// Streaming calls are recognized as such; the tools ignore `caller`.
+    #[test]
+    fn streams_task_and_tools_ignore_caller() {
+        let v = Some("1.0");
+        let sub = ControlRequest::from_control_call(&a2a_line(
+            "SubscribeToTask",
+            None,
+            v,
+            json!({"id": "x"}),
+        ))
+        .unwrap();
+        assert!(sub.streams_task());
+        let get =
+            ControlRequest::from_control_call(&a2a_line("GetTask", None, v, json!({"id": "x"})))
+                .unwrap();
+        assert!(!get.streams_task());
+        let tool = ControlRequest::from_control_call(&a2a_line(
+            "list_panels",
+            Some("junk"),
+            None,
+            Value::Null,
+        ))
+        .unwrap();
+        assert_eq!(tool, ControlRequest::ListPanels);
+    }
+
+    /// A fault is an error with its own code on the wire.
+    #[test]
+    fn a_fault_is_an_error_with_its_code() {
+        let reply = ControlReply::response(
+            Some("x".into()),
+            ControlResponse::Fault {
+                code: ErrorCode::TaskNotFound,
+                message: "no such task".into(),
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            json!({"id": "x", "error": {"code": "task_not_found", "message": "no such task"}})
         );
     }
 }

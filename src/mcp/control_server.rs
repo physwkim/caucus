@@ -26,6 +26,13 @@
 //! ([`lane_bus`]), keeping only this session's records; the multiplexer's
 //! answer is a plain `ok`, there being no snapshot.
 //!
+//! A streaming A2A call (`SendStreamingMessage`, `SubscribeToTask`) also
+//! subscribes to the event feed before it is queued. The multiplexer answers
+//! with the task and the feed `seq` it stands at
+//! ([`ControlResponse::TaskStream`]); the task goes out as the reply and
+//! then every later change to that task as a `{"id","event":<StreamResponse>}`
+//! line, until its terminal status (`docs/design.md` §13.4).
+//!
 //! Why route through the event loop rather than touch panels here: the
 //! `Multiplexer` is `!Send` single-owner state (it owns PTYs, grids). Control
 //! requests must execute on the same thread that pumps panels — Invariant
@@ -46,6 +53,7 @@ use super::events::{EVENT_RING, EventSubscriber, PanelEvent};
 use super::protocol::{
     ControlCall, ControlEvent, ControlReply, ControlRequest, ControlResponse, ErrorCode,
 };
+use crate::a2a::model::StreamResponse;
 use crate::agent::lane_bus::{self, BUS_CAPACITY, LaneEventRecord};
 use crate::line_io::{CappedLine, MAX_IPC_LINE_BYTES, read_capped_line};
 use crate::session::id::SessionId;
@@ -208,6 +216,7 @@ async fn handle_connection(
     // Subscribe before the call is queued, so no event published between
     // the snapshot and this task reading the reply is missed.
     let receiver = matches!(request, ControlRequest::SubscribeEvents).then(|| events.subscribe());
+    let task_receiver = request.streams_task().then(|| events.subscribe());
     let lane_receiver =
         matches!(request, ControlRequest::SubscribeLaneEvents).then(lane_bus::subscribe);
     let response = match execute(request, &tx).await {
@@ -229,6 +238,12 @@ async fn handle_connection(
         (ControlResponse::Ok, Some(receiver)) => Some(receiver),
         _ => None,
     };
+    let task_from = match (&response, task_receiver) {
+        (ControlResponse::TaskStream { after, task, .. }, Some(receiver)) => {
+            Some((*after, task.clone(), receiver))
+        }
+        _ => None,
+    };
     let sent = send_line(
         &mut write_half,
         &ControlReply::response(Some(id.clone()), response),
@@ -238,6 +253,8 @@ async fn handle_connection(
         stream_events(&id, seq, receiver, reader, &mut write_half).await;
     } else if let (true, Some(receiver)) = (sent, lane_from) {
         stream_lane_events(&id, session, receiver, reader, &mut write_half).await;
+    } else if let (true, Some((after, task, receiver))) = (sent, task_from) {
+        stream_task(&id, after, &task, receiver, reader, &mut write_half).await;
     }
 }
 
@@ -250,13 +267,9 @@ fn decode(line: &str) -> Result<(String, ControlRequest), ControlReply> {
             format!("malformed control call: {err}"),
         )
     })?;
-    match ControlRequest::from_call(&call.method, &call.params) {
+    match ControlRequest::from_control_call(&call) {
         Ok(request) => Ok((call.id, request)),
-        Err(message) => Err(ControlReply::error(
-            Some(call.id),
-            ErrorCode::InvalidRequest,
-            message,
-        )),
+        Err(err) => Err(ControlReply::error(Some(call.id), err.code, err.message)),
     }
 }
 
@@ -362,6 +375,57 @@ async fn stream_lane_events(
                             "subscriber fell {missed} lane events behind the \
                              {BUS_CAPACITY}-event bus; subscribe again and backfill \
                              from the agent manifests by index"
+                        ),
+                    );
+                    send_line(write_half, &reply).await;
+                    return;
+                }
+                Err(RecvError::Closed) => return,
+            },
+            read = reader.read(&mut discard) => {
+                if matches!(read, Ok(0) | Err(_)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Write each change to `task` published after event `after` as a
+/// [`ControlEvent`] line carrying the A2A [`StreamResponse`], and close after
+/// the terminal status update. Ends otherwise as [`stream_events`] does:
+/// the client closes, a write fails, or the subscriber lags past the ring
+/// ([`ErrorCode::EventsLost`]).
+async fn stream_task(
+    id: &str,
+    after: u64,
+    task: &str,
+    mut events: broadcast::Receiver<PanelEvent>,
+    mut reader: impl AsyncRead + Unpin,
+    write_half: &mut (impl AsyncWrite + Unpin),
+) {
+    let mut discard = [0u8; 512];
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(PanelEvent::Task { seq, update, .. })
+                    if seq > after && update.task_id() == Some(task) =>
+                {
+                    let last = matches!(&*update, StreamResponse::StatusUpdate(u)
+                        if u.status.state.is_terminal());
+                    let line = ControlEvent { id: id.to_string(), event: *update };
+                    if !send_line(write_half, &line).await || last {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(missed)) => {
+                    let reply = ControlReply::error(
+                        Some(id.to_string()),
+                        ErrorCode::EventsLost,
+                        format!(
+                            "subscriber fell {missed} events behind the {EVENT_RING}-event \
+                             ring; read the task with GetTask and subscribe again"
                         ),
                     );
                     send_line(write_half, &reply).await;
@@ -608,6 +672,87 @@ mod tests {
         assert_eq!(lost["id"], "s");
         assert_eq!(lost["error"]["code"], "events_lost");
         assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    /// A task stream sends the task as its reply, then only that task's
+    /// changes after the answer's `seq`, and closes after the terminal
+    /// status update.
+    #[tokio::test]
+    async fn a_task_stream_follows_one_task_to_its_end() {
+        use crate::a2a::model::{
+            Message, Part, Role, TaskState, TaskStatus, TaskStatusUpdateEvent,
+        };
+        use crate::a2a::store::Actor;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let mut feed = EventFeed::new();
+        let mut server = ControlServer::bind(&sock, feed.subscriber(), SessionId::new()).unwrap();
+        let tenant = PanelId::new();
+        let status = |task: &str, state| {
+            StreamResponse::StatusUpdate(Box::new(TaskStatusUpdateEvent {
+                task_id: task.into(),
+                context_id: "c".into(),
+                status: TaskStatus {
+                    state,
+                    message: None,
+                    timestamp: chrono::Utc::now(),
+                },
+            }))
+        };
+        let message = StreamResponse::Message(Box::new(Message {
+            message_id: "m".into(),
+            context_id: Some("c".into()),
+            task_id: Some("t1".into()),
+            role: Role::User,
+            parts: vec![Part::text("more")],
+            metadata: None,
+            extensions: Vec::new(),
+            reference_task_ids: Vec::new(),
+        }));
+
+        let (read_half, mut write) = UnixStream::connect(&sock).await.unwrap().into_split();
+        let mut lines = BufReader::new(read_half).lines();
+        write
+            .write_all(
+                b"{\"id\":\"w\",\"method\":\"SubscribeToTask\",\"serviceParams\":{\"A2A-Version\":\"1.0\"},\"params\":{\"id\":\"t1\"}}\n",
+            )
+            .await
+            .unwrap();
+        let job = server.jobs().recv().await.expect("job queued");
+        assert!(job.request.streams_task());
+        // Before the answer: already in the task the reply carries.
+        feed.publish_task(tenant, Actor::Caucus, &[status("t1", TaskState::Working)]);
+        job.reply
+            .send(ControlResponse::TaskStream {
+                after: feed.seq(),
+                task: "t1".into(),
+                first: json!({"task": {"id": "t1"}}),
+            })
+            .unwrap();
+        feed.publish_task(tenant, Actor::User, &[message]);
+        feed.publish_task(tenant, Actor::User, &[status("t2", TaskState::Completed)]);
+        feed.publish_task(tenant, Actor::User, &[status("t1", TaskState::Completed)]);
+        feed.publish_task(tenant, Actor::User, &[status("t1", TaskState::Working)]);
+
+        let reply = next_json(&mut lines).await;
+        assert_eq!(
+            reply["result"],
+            json!({"type": "a2a", "response": {"task": {"id": "t1"}}})
+        );
+        let first = next_json(&mut lines).await;
+        assert_eq!(first["id"], "w");
+        assert_eq!(first["event"]["message"]["messageId"], "m");
+        let last = next_json(&mut lines).await;
+        assert_eq!(last["event"]["statusUpdate"]["taskId"], "t1");
+        assert_eq!(
+            last["event"]["statusUpdate"]["status"]["state"],
+            "TASK_STATE_COMPLETED"
+        );
+        assert_eq!(
+            lines.next_line().await.unwrap(),
+            None,
+            "closed after the end"
+        );
     }
 
     /// Connect, send a `subscribe_lane_events` call, wait until it is queued

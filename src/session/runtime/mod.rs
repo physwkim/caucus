@@ -326,6 +326,9 @@ pub struct Multiplexer {
     /// (Invariant I-11). Changed only through [`Multiplexer::apply_task_delta`]'s
     /// callers, which hand it each [`crate::a2a::store::Delta`].
     tasks: TaskStore,
+    /// Blocking `SendMessage` calls waiting for their task to settle,
+    /// answered by [`Multiplexer::apply_task_delta`].
+    parked_sends: Vec<tasks::ParkedSend>,
     /// Links to the `hosts.toml` sub-hosts ([`Multiplexer::connect_hosts`]).
     hosts: hosts::Hosts,
 }
@@ -478,6 +481,7 @@ impl Multiplexer {
                 clearing: HashSet::new(),
                 events,
                 tasks,
+                parked_sends: Vec::new(),
                 hosts: hosts::Hosts::new(),
             },
             signal_server,

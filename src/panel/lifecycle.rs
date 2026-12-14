@@ -407,6 +407,7 @@ mod tests {
                 tools: None,
                 mcp_config: None,
                 strict_mcp_config: false,
+                skills: Vec::new(),
             },
             agent_name: "reviewer-r1".into(),
             ..SpawnRequest::default()

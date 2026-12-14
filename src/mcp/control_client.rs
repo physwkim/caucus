@@ -52,11 +52,7 @@ pub async fn call(
         .with_context(|| format!("connect to caucus control socket {}", sock_path.display()))?;
     let (read_half, mut write_half) = stream.into_split();
 
-    let call = ControlCall {
-        id: id.to_string(),
-        method: method.to_string(),
-        params: params.clone(),
-    };
+    let call = ControlCall::new(id, method, params.clone());
     let mut line = serde_json::to_string(&call).context("serialise control call")?;
     line.push('\n');
     write_half
@@ -97,10 +93,18 @@ fn render_response(resp: ControlResponse) -> ToolOutcome {
         ControlResponse::Subscribed { .. } => {
             ToolOutcome::Err("subscribe_events streams; it is not an MCP tool".to_string())
         }
-        // Never a `result`: a reply decodes them as errors.
-        ControlResponse::Error { message } | ControlResponse::Refused { message, .. } => {
-            ToolOutcome::Err(message)
+        ControlResponse::A2a { response } => match serde_json::to_string_pretty(&response) {
+            Ok(text) => ToolOutcome::Ok(text),
+            Err(err) => ToolOutcome::Err(format!("serialise A2A response: {err}")),
+        },
+        // mcp-serve lists no streaming A2A tool, so this is not reached.
+        ControlResponse::TaskStream { .. } => {
+            ToolOutcome::Err("a task stream is not an MCP tool".to_string())
         }
+        // Never a `result`: a reply decodes them as errors.
+        ControlResponse::Error { message }
+        | ControlResponse::Refused { message, .. }
+        | ControlResponse::Fault { message, .. } => ToolOutcome::Err(message),
     }
 }
 

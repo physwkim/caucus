@@ -139,7 +139,11 @@ pub enum Command {
         /// Request id echoed on every reply line.
         #[arg(long, default_value = "ctl")]
         id: String,
-        /// The MCP tool name to call.
+        /// The panel the call is made as (`caller`), for the A2A methods and
+        /// `task_update`; absent is the user.
+        #[arg(long)]
+        caller: Option<String>,
+        /// The MCP tool name, or A2A method, to call.
         method: String,
         /// The tool's arguments, as a JSON object.
         params: Option<String>,
@@ -419,9 +423,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             sock,
             session,
             id,
+            caller,
             method,
             params,
-        }) => run_ctl(sock, session, id, method, params),
+        }) => run_ctl(sock, session, id, caller, method, params),
         Some(Command::Sessions { format }) => run_sessions(format),
         Some(Command::Resume { session_id }) => run_resume(&session_id, prefix),
         Some(Command::Gc { older_than, prune }) => run_gc(older_than, prune),
@@ -438,11 +443,12 @@ fn run_mcp_serve(control_sock: &std::path::Path) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `caucus ctl [--sock P | --session ID] [--id ID] <method> [params]`.
+/// `caucus ctl [--sock P | --session ID] [--id ID] [--caller PANEL] <method> [params]`.
 fn run_ctl(
     sock: Option<PathBuf>,
     session: Option<String>,
     id: String,
+    caller: Option<String>,
     method: String,
     params: Option<String>,
 ) -> Result<ExitCode> {
@@ -475,7 +481,15 @@ fn run_ctl(
             return Ok(ExitCode::from(EXIT_ENV_ERROR));
         }
     };
-    let call = crate::mcp::protocol::ControlCall { id, method, params };
+    // This build speaks one A2A version; the other methods ignore it.
+    let call = crate::mcp::protocol::ControlCall {
+        caller,
+        service_params: Some(serde_json::Map::from_iter([(
+            "A2A-Version".to_string(),
+            crate::a2a::model::PROTOCOL_VERSION.into(),
+        )])),
+        ..crate::mcp::protocol::ControlCall::new(id, method, params)
+    };
     let ok = crate::ctl::exchange(stream, &call, &mut std::io::stdout().lock())?;
     Ok(if ok {
         ExitCode::SUCCESS
