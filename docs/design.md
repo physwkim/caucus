@@ -425,7 +425,10 @@ record에 남고, `caucus resume`은 `--roles-file`을 다시 주지 않으면 �
 빠진다. 이때 모든 spawn은 `RoleRegistry::admit`에서 미등록 label, inline `prompt`,
 role과 다른 `model`·`agent_cli`를 거부한다(같은 값은 role을 바꾸지 않으므로 통과).
 판정 지점은 모든 spawn 경로가 지나는 `spawn_panel_inner` 하나이고, `spawn_role(worktree=true)`는
-거부될 role로 worktree를 만들지 않도록 worktree 생성 전에 같은 판정을 먼저 받는다. 목록의
+거부될 role로 worktree를 만들지 않도록 worktree 생성 전에 같은 판정을 먼저 받는다. 기록된
+패널을 다시 띄울 때(`caucus resume`, restart, sub-host 복귀) 닫힌 집합에서는 기록된
+`model`·`agent_cli`가 아니라 role의 지금 spec을 쓴다(`relaunch_choice`) — override가 없으니
+기록은 spawn 당시의 spec일 뿐이고, 그 뒤 role을 고쳤다고 패널이 거부되면 안 된다. 목록의
 이름은 모두 정의돼 있어야 하고 main 패널 role(위 `main`)을 포함해야 한다(아니면 config 로드
 에러) — 예: `main = "bl-main"`, `closed = ["bl-main", "bl-daq", "bl-proc"]`. `closed`는 레이어 단위로 통째 바뀐다 — 프로젝트 목록이 전역 목록을 대체한다. 없으면
 지금처럼 free-form이다.

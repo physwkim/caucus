@@ -194,10 +194,11 @@ impl Multiplexer {
             .is_some()
             .then(|| record.worktree_branch.clone())
             .flatten();
+        let (agent_cli, model) = self.relaunch_choice(record.agent_cli, record.model.clone());
         let spawned = self.spawn_panel_resume(
             &record.role,
-            Some(record.agent_cli),
-            record.model.clone(),
+            agent_cli,
+            model,
             path.clone(),
             branch.clone(),
             record.claude_session_id.clone(),

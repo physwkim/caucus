@@ -566,19 +566,20 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
             None => None,
         };
 
+        let (agent_cli, model) = mux.relaunch_choice(panel.agent_cli, panel.model.clone());
         let result = if is_main {
             // Restore the main worker on its persisted backend (codex or claude).
             mux.spawn_main_panel_resume(
                 &panel.role,
                 &bin,
                 panel.claude_session_id.clone(),
-                Some(panel.agent_cli),
+                agent_cli,
             )
         } else {
             mux.spawn_panel_resume(
                 &panel.role,
-                Some(panel.agent_cli),
-                panel.model.clone(),
+                agent_cli,
+                model,
                 worktree_path.as_ref().map(|(p, _)| p.clone()),
                 worktree_path.as_ref().map(|(_, b)| b.clone()),
                 panel.claude_session_id.clone(),

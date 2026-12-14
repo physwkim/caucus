@@ -559,8 +559,7 @@ impl Multiplexer {
             .get(&panel_id)
             .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
         let role = manifest.role.clone();
-        let agent_cli = Some(manifest.agent_cli);
-        let model = manifest.model.clone();
+        let (agent_cli, model) = self.relaunch_choice(manifest.agent_cli, manifest.model.clone());
         let resume_session_id = manifest.resumable_session_id().map(str::to_string);
         let resumed = resume_session_id.is_some();
         // A restarted panel stays on its host. A host that cannot take the
@@ -714,6 +713,23 @@ impl Multiplexer {
     pub(crate) fn cancel_close(&mut self) {
         self.pending_close = None;
         self.focus.set_confirm_open(false);
+    }
+
+    /// The backend and model a recorded panel relaunches with (`caucus
+    /// resume`, a restart, a sub-host's return): what it last ran with. A
+    /// closed role set takes no override, so there the record is only the
+    /// role's spec when the panel spawned, and the role's current spec
+    /// replaces it.
+    pub(crate) fn relaunch_choice(
+        &self,
+        agent_cli: AgentCli,
+        model: Option<String>,
+    ) -> (Option<AgentCli>, Option<String>) {
+        if self.config.roles.is_closed() {
+            (None, None)
+        } else {
+            (Some(agent_cli), model)
+        }
     }
 
     /// [`crate::role::registry::RoleRegistry::admit`] for a spawn of `role`.
@@ -979,6 +995,25 @@ mod tests {
             }
         }
         assert!(mux.panels().is_empty(), "a refused spawn launches no panel");
+    }
+
+    /// A closed role set takes no override, so a restart relaunches a panel
+    /// on its role's current spec, not the model it recorded: a role edited
+    /// since the panel spawned does not refuse its own restart.
+    #[tokio::test]
+    async fn a_closed_roles_panel_restarts_on_its_current_spec() {
+        let tmp = TempDir::new().unwrap();
+        write_closed_roles(tmp.path());
+        let mut mux = mux(&tmp);
+        let Ok(id) = mux.spawn_panel("bl-daq", None, None, None) else {
+            eprintln!("skipping: no agent CLI on PATH");
+            return;
+        };
+        mux.manifests.get_mut(&id).unwrap().model = Some("opus".into());
+
+        let restarted = mux.restart_panel(id).unwrap();
+        assert_eq!(mux.manifests[&restarted].model.as_deref(), Some("sonnet"));
+        mux.shutdown();
     }
 
     /// A role naming an MCP config file that is not there fails its spawn
