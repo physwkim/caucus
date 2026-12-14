@@ -26,7 +26,7 @@ use crate::session::id::{PanelId, SendId, SessionId};
 use super::MAX_REPLY_LINE_BYTES;
 use super::{
     AgentNote, CompactTrigger, HookClaude, LifecycleKind, LifecycleSignal, NoteKind, SignalReply,
-    StartedBy, TurnKind, TurnSignal, UnboundSignal,
+    StartedBy, TurnKind, TurnSignal, UnboundKind, UnboundSignal,
 };
 
 /// How long the client waits for the server's one reply line — the client
@@ -117,32 +117,58 @@ pub(crate) fn run(
 /// (stale files, another user's) are skipped; no socket at all is a quiet
 /// no-op, matching the hook's behaviour on machines with no live caucus.
 pub(crate) fn run_discover(kind: TurnKind, fired_ns: u64) -> Result<()> {
-    let mut payload_text = String::new();
-    std::io::stdin()
-        .read_to_string(&mut payload_text)
-        .context("read Claude hook payload from stdin")?;
-    let raw_hook_payload: serde_json::Value =
-        serde_json::from_str(payload_text.trim()).unwrap_or(serde_json::Value::Null);
+    let raw_hook_payload = read_payload()?;
     let last_message = extract_last_message(&raw_hook_payload);
-    let mut signal = UnboundSignal::now(kind, last_message, raw_hook_payload);
+    let mut signal = UnboundSignal::now(UnboundKind::Turn(kind), last_message, raw_hook_payload);
     signal.fired_ns = Some(fired_ns);
     if let Some(path) = signal.transcript_path.as_deref() {
         signal.sends_taken = sends_taken(path);
     }
-
-    let mut socks = discover_socks(&std::env::temp_dir());
-    socks.extend(
-        crate::host::HostPaths::resolve(None, None, None)
-            .ok()
-            .map(|paths| paths.signal_sock),
-    );
-    if let Some(reason) = broadcast_unbound(&socks, &signal) {
+    if let Some(reason) = broadcast_unbound(&unbound_socks(), &signal) {
         println!(
             "{}",
             serde_json::json!({ "decision": "block", "reason": reason })
         );
     }
     Ok(())
+}
+
+/// Run `caucus signal post --discover --kind prompt-submit`: the submit, as
+/// [`run_discover`] posts a Stop, without the prompt's text. It counts for
+/// the panel whose conversation it names, and nothing answers it.
+pub(crate) fn run_discover_submit(fired_ns: u64) -> Result<()> {
+    let mut raw = read_payload()?;
+    let Some(LifecycleKind::PromptSubmit { prompt_id, sends }) =
+        lifecycle_kind(LifecycleHook::PromptSubmit, &mut raw)
+    else {
+        return Ok(());
+    };
+    let kind = UnboundKind::PromptSubmit { prompt_id, sends };
+    let mut signal = UnboundSignal::now(kind, None, raw);
+    signal.fired_ns = Some(fired_ns);
+    broadcast_unbound(&unbound_socks(), &signal);
+    Ok(())
+}
+
+/// The Claude hook payload on stdin; not JSON reads as `null`.
+fn read_payload() -> Result<serde_json::Value> {
+    let mut payload_text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut payload_text)
+        .context("read Claude hook payload from stdin")?;
+    Ok(serde_json::from_str(payload_text.trim()).unwrap_or(serde_json::Value::Null))
+}
+
+/// Every caucus signal socket in the temp dir, and this machine's host
+/// daemon's.
+fn unbound_socks() -> Vec<std::path::PathBuf> {
+    let mut socks = discover_socks(&std::env::temp_dir());
+    socks.extend(
+        crate::host::HostPaths::resolve(None, None, None)
+            .ok()
+            .map(|paths| paths.signal_sock),
+    );
+    socks
 }
 
 /// Post `signal` to every socket in `socks`, reading one reply line per
@@ -1109,7 +1135,7 @@ mod tests {
         let mut server = SignalServer::bind(&sock).unwrap();
 
         let signal = UnboundSignal::now(
-            TurnKind::Stop,
+            UnboundKind::Turn(TurnKind::Stop),
             Some("turn over".into()),
             serde_json::json!({ "session_id": "conv-x" }),
         );

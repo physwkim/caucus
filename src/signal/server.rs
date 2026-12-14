@@ -574,8 +574,11 @@ mod tests {
         let mut server = SignalServer::bind(&sock).unwrap();
 
         let mut stream = UnixStream::connect(&sock).await.unwrap();
-        let unbound =
-            crate::signal::UnboundSignal::now(TurnKind::Stop, None, serde_json::json!({}));
+        let unbound = crate::signal::UnboundSignal::now(
+            crate::signal::UnboundKind::Turn(TurnKind::Stop),
+            None,
+            serde_json::json!({}),
+        );
         let line = serde_json::to_string(&unbound).unwrap();
         stream.write_all(line.as_bytes()).await.unwrap();
         stream.write_all(b"\n").await.unwrap();

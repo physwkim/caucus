@@ -908,7 +908,7 @@ resume`이 fork 이전 대화를 되살린다. env 상속을 끊는 **모든** �
 
 **구조적 해결**: 신원을 프로세스 상속이 아니라 **hook payload 자체**에서
 복원한다. payload에는 Claude가 스스로 아는 것 — `session_id`(conversation id),
-`transcript_path`, `cwd` — 이 이미 들어 있다.
+`transcript_path` — 이 이미 들어 있다.
 
 - **클라이언트** (`caucus signal post --discover`, §7.3 스크립트의 fallback):
   payload만으로 `UnboundSignal`(wire 마커 `unbound: true`, untagged
@@ -918,55 +918,24 @@ resume`이 fork 이전 대화를 되살린다. env 상속을 끊는 **모든** �
   앞부분과 해시로 줄임)에 브로드캐스트하고, 소켓당 응답
   한 줄을 읽는다. 소켓 파일이 곧 레지스트리다 — 별도 상태 파일 없음, 죽은
   소켓은 connect 실패로 자체 스킵. 첫 deliver reason이 이긴다(한 대화의 owner는 최대 하나).
+  싣는 것(`UnboundKind`)은 턴 종류(Stop 등)와 프롬프트 제출(`prompt_submit`, 프롬프트
+  텍스트 없이 marker만)이다. `PostCompact`·`SessionStart`는 싣지 않는다.
 - **서버**: unbound 라인은 항상 reply slot을 받는다(§7.6과 동일한 대기).
   런타임의 `Multiplexer::handle_unbound_signal`이 단일 owner로서 unbound→bound
-  변환을 수행한다. 해석 순서:
-  1. **정확 일치** — payload의 conversation id를 이 세션의 manifest가 이미
-     보유(env만 잃은 re-host).
-  2. **계보(lineage)** — id가 처음 보는 것(fork의 새 id)이면, transcript
-     JSONL 머리(4 MiB 캡)의 top-level `sessionId`/`session_id` 필드들에서
-     부모 conversation id를 수집한다 — fork transcript는 부모에서 복사한
-     레코드를 머리에 지니고, 각 레코드는 자기 conversation id를 새긴다.
-     정확히 한 패널의 알려진 id가 나타나면 그 패널의 대화가 이어진 것.
-  3. 그 외 — 우리 것이 아님: reply sender를 drop(→ allow), 아무것도 안 바꿈.
-- **치유**: 해석된 신호는 기존 단일 owner(`handle_signal_with_reply` →
-  `record_turn_completed`)를 그대로 통과하고, 그 경로가 payload의
-  `session_id`로 manifest의 conversation id를 이미 덮어쓴다(§7.4의 기존
-  동작). 따라서 fork의 **첫** unbound 신호가 곧 치유다: 다음 신호부터는 1번
-  정확 일치로 풀리고, `caucus resume`도 fork를 되살린다. 제2의 settle 경로는
-  만들지 않았다 — unbound는 기존 owner 앞단의 *신원 해석기*일 뿐이다.
+  변환을 수행한다. 규칙은 하나다: payload의 conversation id가, 그 신호가 온
+  호스트에서 도는 패널의 manifest가 지닌 id와 **정확히 같을 때만** 그 패널 자신의
+  claude 신호다(env만 잃은 re-host). 그 Stop은 패널을 settle시키고, 그 제출은 패널
+  자신의 제출로 센다(§7.11). 그 밖에는 우리 것이 아니다: reply sender를 drop(→
+  allow)하고 아무것도 바꾸지 않는다. transcript 계보 — fork의 새 id나 `/clear`가
+  시작한 대화의 transcript가 패널의 대화를 부모로 적은 것 — 는 증거가 아니라 추론이라
+  Stop이든 제출이든 세지 않는다: 같은 조상에서 갈라진 대화는 모두 그 조상의 id를
+  지니므로, 다른 대화의 Stop이 작업 중인 패널의 round를 일찍 settle시킬 수 있다.
+  해석된 신호는 기존 owner(`handle_signal_with_reply`, `handle_prompt_submit`)를
+  그대로 지난다 — unbound는 그 앞단의 *신원 해석기*일 뿐이다.
 
-비용 방어 두 겹, 정확성 방어 두 겹:
-
-- **cwd 게이트** (비용): payload `cwd`가 세션 repo 안도, 어떤 패널 워크트리
-  안도 아니면 transcript를 읽지 않고 not-ours로 캐시한다. `cwd` 없는
-  payload는 게이트를 건너뛴다 — 게이트는 비용 절약이지 정확성 조건이 아니다.
-- **not-ours 캐시** (비용): 완독한 lineage 스캔이 아무 패널도 못 찾은
-  conversation id는 `unbound_unclaimed`에 캐시 — 이 머신의 일반 Claude
-  세션(패널 아님)이 턴마다 transcript 읽기를 유발하지 않게. 정확 일치가
-  캐시보다 **먼저** 검사되므로 캐시가 나중에 스폰된 패널을 가릴 수 없고,
-  캡에 걸린 불완전 스캔은 캐시하지 않는다(다음 신호가 재시도).
-- **모호성 불청구** (정확성): 한 transcript 머리가 두 패널의 id를 지목하면
-  어느 쪽도 청구하지 않고 warn만 남긴다 — 잘못된 패널을 settle하느니 안 한다.
-  캐시하지 않아 이상 징후가 관측 가능하게 남는다.
-- **top-level 한정** (정확성): 레코드의 message 내용 안에 *언급된* id는
-  계보를 만들지 않는다 — main worker의 대화는 sub-agent들의 id를 일상적으로
-  인용한다.
-
-**미해결 (2026-07)**: lineage 규칙은 *증거*가 아니라 *추론*이다. 같은 조상에서
-갈라진 대화는 모두 그 조상의 id를 head에 지니므로, 살아 있는 패널의 대화가
-아닌 다른 fork의 Stop도 그 패널을 claim할 수 있다. claim은 곧바로
-`handle_signal_with_reply`로 들어가 무조건 턴을 끝내고 round를 settle시키므로,
-그 경우 작업 중인 worker의 done이 main에 조기 배달된다. payload만으로는 두
-경우를 가르는 정보가 없어 지금은 게이트를 걸지 않고 **관측만** 한다:
-`handle_unbound_signal`이 lineage claim마다 claim된 패널, 매치된 조상 id,
-transcript 경로, **claim 시점의 패널 상태**를 `warn`으로 남긴다. 작업 중인
-패널을 claim한 기록이 실제로 관측되면 그때 게이트의 형태가 정해진다.
-
-**알려진 한계**: 해석은 caucus가 그 패널의 conversation id를 한 번이라도
-학습했음을 전제한다(`--resume` spawn 또는 env 경로 신호 ≥1회 —
-`record_turn_completed`가 학습 지점). 첫 신호 전에 env가 끊긴 신생 패널은
-해석 불가로 남는다. 구버전 caucus 서버는 unbound 라인 파싱에 실패해 조용히
+**알려진 한계**: 새 conversation id로 옮겨 간 대화(`--fork-session` re-host,
+env 없는 `/clear`)는 어느 패널의 것도 아니다 — 그 패널의 턴은 Stop을 잃은 턴처럼
+lost-turn 재조정(`reconcile_lost_turn`, §7.9)이 닫는다. 구버전 caucus 서버는 unbound 라인 파싱에 실패해 조용히
 버리고, 클라이언트는 그 소켓의 read timeout(2.5s)을 기다린 뒤 fail-open한다 —
 fallback 경로에서만 나는 지연이라 수용한다.
 
@@ -1085,8 +1054,7 @@ quiescence 창으로 게이트되어 있어 제2의 자유 settle 경로가 아�
   다른 CLI가 있다면 창을 넘길 수 있다 — 그때는 진행 중 턴이 조기 재조정될 수
   있으므로 창 값은 보수적으로 크게 잡았다.
 
-- lifecycle 신호는 §7.8의 unbound 경로를 타지 못한다 — `UnboundSignal`이
-  `TurnKind`만 싣고, lifecycle 소비자가 아직 거기에 연결되어 있지 않다. env가
+- `PostCompact`·`SessionStart`는 §7.8의 unbound 경로를 타지 못한다 — env가
   끊긴 패널에서 `/compact`·`/clear`를 하면 이 절의 close는 발화하지 않고
   2번 방어선(send_keys 분류)만 남는다.
 - `PostCompact` hook을 방출하지 않는 구버전 Claude Code에서는 1번 층이 통째로
@@ -1152,10 +1120,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   대화와 `--resume`할 수 있는 대화는 다르다 — 턴이 한 번도 없으면 디스크에 대화가
   없다. 그래서 restart·session record·`caucus resume`은 `resumable_session_id()`
   (그 대화의 턴이 caucus에 도착했거나 resume으로 이어 받은 뒤에만 `Some`)를 쓴다.
-- env 없는 신호(§7.8)는 이 규칙을 쓰지 않는다 — 대화 id(exact / transcript
-  lineage)로만 주인을 찾는다. lineage는 이어짐만 센다: 중첩 `claude -p`의
-  transcript도 `derived-from` 레코드로 부모 대화를 명시하지만 `via: "subprocess"`다.
-  이어짐은 `via: "clear" | "compact"`뿐이다.
+- env 없는 신호(§7.8)는 이 규칙을 쓰지 않는다 — 패널의 manifest가 지닌 대화 id와
+  정확히 같을 때만 그 패널 자신의 것이다. transcript 계보는 세지 않는다.
 
 **알려진 한계**
 
@@ -1326,9 +1292,8 @@ Hook 모드처럼 기록한다(`record_turn_signal`). Hook 모드 패널에서�
 
 **모드는 고르지 않는다**: spawn 때 정해진 모드 그대로다(위 규칙). env 없는
 Stop(§7.8)이 Hook 모드 패널로 해석되면 그 Stop도 transcript에서 읽은
-`sends_taken`을 싣고 env를 지닌 Stop처럼 처리된다. 그 패널의 제출 신호는 env 없이
-오지 않으므로(unbound 경로는 lifecycle 신호를 싣지 않는다) 사용자가 친 프롬프트는
-턴을 열지 못하고, 화면이 그 턴을 본다.
+`sends_taken`을 싣고 env를 지닌 Stop처럼 처리되고, env 없는 제출도 같은 대화 id로
+해석되면 패널 자신의 제출로 센다.
 
 **알려진 한계**
 

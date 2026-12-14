@@ -407,7 +407,23 @@ pub struct TaskReportSignal {
     pub report: crate::a2a::store::ReportParams,
 }
 
-/// A turn-completion signal posted **without** panel identity
+/// What an [`UnboundSignal`] reports: a turn's end, or a prompt claude took.
+/// A turn kind keeps its wire spelling (`"stop"`); a submit is
+/// `{"prompt_submit": {…}}`.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnboundKind {
+    /// [`LifecycleKind::PromptSubmit`], without its panel.
+    PromptSubmit {
+        prompt_id: Option<String>,
+        #[serde(default)]
+        sends: Vec<SendId>,
+    },
+    #[serde(untagged)]
+    Turn(TurnKind),
+}
+
+/// A turn-completion or prompt-submit signal posted **without** panel identity
 /// (`caucus signal post --discover`, `docs/design.md` §7.8).
 ///
 /// The `CAUCUS_*` env the exact path relies on is inherited process state, and
@@ -415,9 +431,9 @@ pub struct TaskReportSignal {
 /// nothing from the panel's PTY — the `claude daemon` re-hosts a session
 /// (`--fork-session`) on auto-update restarts and crash recovery. The hook then
 /// still fires, but knows neither the socket nor the panel. This shape carries
-/// what the hook payload itself knows — Claude's own conversation id, the
-/// transcript path, the cwd — and the *server* side resolves which panel (if
-/// any) it belongs to (`Multiplexer::handle_unbound_signal`).
+/// what the hook payload itself knows — Claude's own conversation id and the
+/// transcript path — and the *server* side resolves which panel (if any) holds
+/// that conversation id (`Multiplexer::handle_unbound_signal`).
 ///
 /// The poster broadcasts it to every live caucus signal socket and always
 /// waits for one reply line per socket, so there is no `wants_reply` field:
@@ -429,21 +445,15 @@ pub struct UnboundSignal {
     /// is a required field with no default.
     pub unbound: bool,
     pub ts: DateTime<Utc>,
-    pub kind: TurnKind,
+    pub kind: UnboundKind,
     /// Claude Code's own conversation id, lifted from the hook payload's
     /// `session_id`. `None` when the payload carries none — such a signal can
     /// never be resolved to a panel.
     pub claude_session_id: Option<String>,
     /// Conversation transcript path, lifted from the payload (as on
-    /// [`TurnSignal`]). Doubles as the lineage source when the conversation id
-    /// is one caucus has never seen (a fork's fresh id).
+    /// [`TurnSignal`]).
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
-    /// The agent process's working directory, lifted from the payload's
-    /// `cwd`. Used to cheaply bound which caucus session could own the signal
-    /// before any transcript is read.
-    #[serde(default)]
-    pub cwd: Option<PathBuf>,
     /// The agent's final assistant message, as on [`TurnSignal`].
     pub last_message: Option<String>,
     /// The caucus sends the transcript shows claude took, as on
@@ -464,25 +474,20 @@ pub struct UnboundSignal {
 
 impl UnboundSignal {
     /// Construct an unbound signal stamped with `Utc::now()`, lifting the
-    /// conversation id, transcript path, and cwd out of `raw_hook_payload` so
-    /// a constructed signal can never disagree with its own payload.
-    pub fn now(kind: TurnKind, last_message: Option<String>, raw_hook_payload: Value) -> Self {
+    /// conversation id and transcript path out of `raw_hook_payload` so a
+    /// constructed signal can never disagree with its own payload.
+    pub fn now(kind: UnboundKind, last_message: Option<String>, raw_hook_payload: Value) -> Self {
         let claude_session_id = raw_hook_payload
             .get("session_id")
             .and_then(Value::as_str)
             .map(str::to_string);
         let transcript_path = extract_transcript_path(&raw_hook_payload);
-        let cwd = raw_hook_payload
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(PathBuf::from);
         Self {
             unbound: true,
             ts: Utc::now(),
             kind,
             claude_session_id,
             transcript_path,
-            cwd,
             last_message,
             sends_taken: Vec::new(),
             fired_ns: Some(mono_ns()),
@@ -715,12 +720,11 @@ mod tests {
     #[test]
     fn unbound_now_lifts_identity_from_payload() {
         let sig = UnboundSignal::now(
-            TurnKind::Stop,
+            UnboundKind::Turn(TurnKind::Stop),
             Some("done".into()),
             serde_json::json!({
                 "session_id": "conv-1",
                 "transcript_path": "/logs/conv-1.jsonl",
-                "cwd": "/repo",
             }),
         );
         assert!(sig.unbound);
@@ -729,7 +733,29 @@ mod tests {
             sig.transcript_path.as_deref(),
             Some(std::path::Path::new("/logs/conv-1.jsonl"))
         );
-        assert_eq!(sig.cwd.as_deref(), Some(std::path::Path::new("/repo")));
+    }
+
+    /// A turn kind keeps the wire spelling it had before a submit could ride
+    /// the unbound path, and a submit comes back as one.
+    #[test]
+    fn an_unbound_kind_reads_back_as_written() {
+        for kind in [
+            UnboundKind::Turn(TurnKind::Stop),
+            UnboundKind::Turn(TurnKind::ToolBlocked),
+            UnboundKind::PromptSubmit {
+                prompt_id: Some("p1".into()),
+                sends: vec![SendId::new()],
+            },
+        ] {
+            let sig = UnboundSignal::now(kind.clone(), None, serde_json::json!({}));
+            let line = serde_json::to_string(&sig).unwrap();
+            let SignalEvent::Unbound(back) = serde_json::from_str(&line).unwrap() else {
+                panic!("not unbound: {line}");
+            };
+            assert_eq!(back.kind, kind, "{line}");
+        }
+        let line = serde_json::to_value(UnboundKind::Turn(TurnKind::Stop)).unwrap();
+        assert_eq!(line, serde_json::json!("stop"));
     }
 
     /// Untagged discrimination: an unbound line routes to `Unbound`, and the
@@ -737,7 +763,11 @@ mod tests {
     /// marker is what separates a panel-less turn line from garbage.
     #[test]
     fn signal_event_discriminates_unbound_lines() {
-        let unbound = UnboundSignal::now(TurnKind::Stop, None, serde_json::json!({}));
+        let unbound = UnboundSignal::now(
+            UnboundKind::Turn(TurnKind::Stop),
+            None,
+            serde_json::json!({}),
+        );
         let line = serde_json::to_string(&unbound).unwrap();
         assert!(matches!(
             serde_json::from_str::<SignalEvent>(&line).unwrap(),
@@ -803,7 +833,7 @@ mod tests {
                 "which base?".into(),
             )),
             SignalEvent::Unbound(UnboundSignal::now(
-                TurnKind::Stop,
+                UnboundKind::Turn(TurnKind::Stop),
                 None,
                 serde_json::json!({ "session_id": "conv-1" }),
             )),

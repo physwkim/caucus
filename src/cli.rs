@@ -795,19 +795,15 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
             if discover {
                 // No env, no identity: broadcast the payload as an unbound
                 // signal; each live caucus server resolves ownership itself
-                // (`docs/design.md` §7.8).
-                //
-                // Only a *turn* kind can ride the unbound path: `UnboundSignal`
-                // carries a `TurnKind`, and panel resolution reads the
-                // conversation's transcript lineage — which a lifecycle hook's
-                // payload names just as well, but which no lifecycle consumer
-                // is wired to yet (design §7.9, known bound). A lifecycle kind
-                // here posts nothing rather than failing: a hook process must
-                // never fail the panel it runs in.
-                let Some(kind) = kind.turn_kind() else {
-                    return Ok(ExitCode::SUCCESS);
-                };
-                crate::signal::post::run_discover(kind, fired_ns)?;
+                // (`docs/design.md` §7.8). A turn kind and a prompt submit
+                // ride it; `PostCompact` and `SessionStart` post nothing.
+                if let Some(kind) = kind.turn_kind() {
+                    crate::signal::post::run_discover(kind, fired_ns)?;
+                } else if kind.lifecycle_hook()
+                    == Some(crate::signal::post::LifecycleHook::PromptSubmit)
+                {
+                    crate::signal::post::run_discover_submit(fired_ns)?;
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             // clap enforces the three flags whenever --discover is absent.

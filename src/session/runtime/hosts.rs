@@ -1073,7 +1073,7 @@ mod tests {
         mux.note_prompt_delivered(id);
         let unbound = || {
             SignalEvent::Unbound(UnboundSignal::now(
-                TurnKind::Stop,
+                crate::signal::UnboundKind::Turn(TurnKind::Stop),
                 Some("done".into()),
                 serde_json::json!({ "session_id": "conv-remote", "cwd": "/" }),
             ))
