@@ -227,6 +227,12 @@ fn embedded(template: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether `template` names a template caucus ships, which [`resolve`] never
+/// reads from disk.
+pub fn is_embedded(template: &str) -> bool {
+    embedded(template).is_some()
+}
+
 /// Resolve `template` to the system-prompt text to inject:
 ///
 /// - an empty `template` → `Ok(None)` (the role configures no prompt);

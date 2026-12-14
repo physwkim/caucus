@@ -108,6 +108,10 @@ pub struct SessionRecord {
     /// Old records omit it (empty map → the pre-persist recount behaviour).
     #[serde(default)]
     pub role_counts: std::collections::HashMap<String, usize>,
+    /// The `--roles-file` the session's roles came from (absolute), which
+    /// `caucus resume` loads again unless it is given another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles_file: Option<PathBuf>,
 }
 
 /// Errors reading or writing a [`SessionRecord`].
@@ -231,6 +235,7 @@ mod tests {
                 },
             ],
             role_counts: std::collections::HashMap::from([("backend".to_string(), 2)]),
+            roles_file: Some(PathBuf::from("/gate/roles.toml")),
         }
     }
 

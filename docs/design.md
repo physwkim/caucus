@@ -140,8 +140,8 @@ agent별 manifest는 `agents/`에 남지만, *roster*(어떤 role이 어떤 순�
 
 [`crate::session::Multiplexer`]는 패널 roster가 바뀔 때마다
 `.caucus/sessions/<session_id>/session.json`을 원자적으로 쓴다. 레코드에는
-세션 id·topic·repo 경로·생성 시각·레이아웃 모드, 그리고 패널별로 role·`agent_cli`·
-`model`·정렬 인덱스·worktree 브랜치·Claude 대화 id가 담긴다.
+세션 id·topic·repo 경로·생성 시각·레이아웃 모드·`--roles-file` 경로(§6, 있으면), 그리고 패널별로
+role·`agent_cli`·`model`·정렬 인덱스·worktree 브랜치·Claude 대화 id가 담긴다.
 
 `caucus resume <session_id>`는 그 레코드를 읽어 패널을 재생성한다 — worktree
 브랜치에 worktree를 다시 attach하고(`worktree::manager::attach`), Claude 대화는
@@ -404,6 +404,16 @@ role의 system prompt가 되어 template을 대체한다(없으면 spec의 templ
 어려운 작업은 `opus`로.
 
 `<repo>/.caucus/roles.toml`로 프로젝트별 오버라이드 가능. 같은 role 이름이면 프로젝트가 우선.
+
+**roles 파일 (`caucus --roles-file <file>`).** 주면 role은 embedded preset 위에 그 파일 하나에서
+온다 — `~/.caucus/roles.toml`과 `<repo>/.caucus/roles.toml`은 읽지 않는다(`settings.toml`·
+`hosts.toml`은 그대로 레이어링). 형식은 roles.toml과 같고(`main`·`closed` 포함), 레이어와 달리 파일이
+없으면 로드 오류다. 그 안의 상대 경로 `mcp_config`·`system_prompt_template`은 cwd나 repo가 아니라
+파일이 있는 디렉터리 기준으로 로드 때 절대 경로가 된다(`RolesConfig::load_file`). 단, 내장 template
+이름(`roles/worker.md` 등)은 그대로 내장이다. 파일 경로는 절대 경로로 `Config::roles_file`과 session
+record에 남고, `caucus resume`은 `--roles-file`을 다시 주지 않으면 그 파일을, 주면 새 파일을 쓴다.
+빔라인 게이트는 시작할 때 이 파일을 만들어 caucus를 그 위에서 띄운다. 기존 `--roles`는 기동 roster(role
+이름 목록)이고 이 옵션과 별개다.
 
 **main 패널 role.** roles.toml 최상위 `main = "<role>"`이 main worker 패널의 role을
 정한다(기본 `main`). 정의되지 않은 role이면 config 로드 에러다. 프로젝트 값이 전역 값을
@@ -1523,6 +1533,9 @@ caucus --roles architect,backend,reviewer
                                     # 기동 시 초기 패널 구성까지 (생략 시 main worker 패널만)
 caucus --topic "auth refactor"      # 세션 라벨 (caucus sessions 목록에 표시).
                                     # 생략 시 repo 디렉터리 이름이 기본값 (§3.1)
+caucus --roles-file <file> [resume <id>]
+                                    # role을 두 roles.toml 레이어 대신 이 파일에서 (§6).
+                                    # 세션에 저장돼 resume이 같은 파일을 쓴다
 
 caucus init [--install-hook]        # .caucus/ 생성. --install-hook 시
                                     # ~/.claude/hooks/caucus-turn-signal을 쓰고

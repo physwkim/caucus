@@ -36,6 +36,14 @@ pub struct Cli {
     #[arg(long, value_delimiter = ',')]
     pub roles: Vec<String>,
 
+    /// Take the roles from this file instead of `~/.caucus/roles.toml` and
+    /// `<repo>/.caucus/roles.toml`; relative paths in it name files beside
+    /// it. The session keeps the path, so `caucus resume` loads the same file
+    /// unless given another. Only meaningful when launching the TUI (fresh or
+    /// `resume`).
+    #[arg(long, value_name = "FILE")]
+    pub roles_file: Option<PathBuf>,
+
     /// Backend CLI for the main worker panel: `claude` (default) or `codex`.
     /// Sub-agent backends are chosen per `spawn_role`, not by this flag. Only
     /// meaningful when launching the TUI.
@@ -456,7 +464,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
     // `[settings] prefix` and the tmux-aware default (`input::effective_prefix`).
     let prefix = cli.prefix.map(|p| p.0);
     match cli.command {
-        None => run_tui(&cli.roles, cli.agent_cli, prefix, cli.topic),
+        None => run_tui(&cli.roles, cli.roles_file, cli.agent_cli, prefix, cli.topic),
         Some(Command::Init { install_hook }) => run_init(install_hook),
         Some(Command::Doctor) => run_doctor(),
         Some(Command::Signal(cmd)) => run_signal(cmd),
@@ -516,7 +524,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             params,
         }) => run_ctl(sock, session, id, caller, method, params),
         Some(Command::Sessions { format }) => run_sessions(format),
-        Some(Command::Resume { session_id }) => run_resume(&session_id, prefix),
+        Some(Command::Resume { session_id }) => run_resume(&session_id, cli.roles_file, prefix),
         Some(Command::Gc { older_than, prune }) => run_gc(older_than, prune),
     }
 }
@@ -639,12 +647,13 @@ fn repo_root() -> Result<PathBuf> {
 /// panicking.
 fn run_tui(
     roles: &[String],
+    roles_file: Option<PathBuf>,
     main_cli: Option<AgentCli>,
     prefix: Option<char>,
     topic: Option<String>,
 ) -> Result<ExitCode> {
     let repo = repo_root()?;
-    crate::tui::run(&repo, roles, main_cli, prefix, topic)?;
+    crate::tui::run(&repo, roles, roles_file.as_deref(), main_cli, prefix, topic)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -918,11 +927,15 @@ fn humanize_age(d: chrono::Duration) -> String {
 }
 
 /// `caucus resume <session_id>` — relaunch the TUI restoring a session.
-fn run_resume(session_id: &str, prefix: Option<char>) -> Result<ExitCode> {
+fn run_resume(
+    session_id: &str,
+    roles_file: Option<PathBuf>,
+    prefix: Option<char>,
+) -> Result<ExitCode> {
     let repo = repo_root()?;
     let id = SessionId::from_str(session_id)
         .with_context(|| format!("invalid session id '{session_id}'"))?;
-    crate::tui::run_resumed(&repo, id, prefix)?;
+    crate::tui::run_resumed(&repo, id, roles_file.as_deref(), prefix)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1290,6 +1303,26 @@ mod tests {
         assert_eq!(cli.roles, vec!["architect", "backend"]);
     }
 
+    /// `--roles-file` is a path, separate from the `--roles` roster, and is
+    /// given before `resume` like `--prefix`.
+    #[test]
+    fn roles_file_flag_takes_a_path_for_launch_and_resume() {
+        let cli = Cli::try_parse_from([
+            "caucus",
+            "--roles",
+            "bl-daq",
+            "--roles-file",
+            "gate/roles.toml",
+        ])
+        .unwrap();
+        assert_eq!(cli.roles, vec!["bl-daq"]);
+        assert_eq!(cli.roles_file, Some(PathBuf::from("gate/roles.toml")));
+        let cli = Cli::try_parse_from(["caucus", "--roles-file", "/g/r.toml", "resume", "01ABC"])
+            .unwrap();
+        assert_eq!(cli.roles_file, Some(PathBuf::from("/g/r.toml")));
+        assert!(matches!(cli.command, Some(Command::Resume { .. })));
+    }
+
     #[test]
     fn topic_flag_sets_the_session_label() {
         // Omitted → None (the repo directory name is applied downstream).
@@ -1397,6 +1430,7 @@ mod tests {
                 panel_id: None,
             }],
             role_counts: std::collections::HashMap::new(),
+            roles_file: None,
         };
         let root = repo
             .join(".caucus")

@@ -128,6 +128,33 @@ impl RolesConfig {
         }
     }
 
+    /// Read the roles file `caucus --roles-file` names, which stands in for
+    /// both `roles.toml` layers. Unlike a layer, it must exist. Its relative
+    /// `mcp_config` and `system_prompt_template` paths name files beside it,
+    /// so they are made absolute against its directory here; a template that
+    /// names a shipped default stays the shipped default.
+    pub fn load_file(path: &Path) -> Result<Self, RolesError> {
+        let text = std::fs::read_to_string(path).map_err(|source| RolesError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        let mut cfg: Self = toml::from_str(&text).map_err(|source| RolesError::Toml {
+            path: path.to_owned(),
+            source,
+        })?;
+        let base = path.parent().unwrap_or(Path::new("/"));
+        for entry in cfg.roles.values_mut() {
+            if let Some(mcp) = &entry.mcp_config {
+                entry.mcp_config = Some(base.join(mcp));
+            }
+            let template = &entry.system_prompt_template;
+            if !template.is_empty() && !crate::role::prompt::is_embedded(template) {
+                entry.system_prompt_template = base.join(template).to_string_lossy().into_owned();
+            }
+        }
+        Ok(cfg)
+    }
+
     /// Convert into [`RoleSpec`]s.
     ///
     /// The forbidden `Task` tool (`docs/design.md` §0 #13, Invariant I-7) is

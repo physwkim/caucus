@@ -44,6 +44,7 @@ impl Multiplexer {
             layout_mode: self.layout_mode,
             panels,
             role_counts: self.role_counts.clone(),
+            roles_file: self.config.roles_file.clone(),
         }
     }
 

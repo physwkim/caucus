@@ -10,6 +10,10 @@
 //!    precedence).
 //!
 //! `hosts.toml` (the sub-hosts) follows the same two layers ([`hosts`]).
+//!
+//! `caucus --roles-file <file>` replaces both `roles.toml` layers with that
+//! one file ([`Config::load_with_roles_file`]); settings and hosts still
+//! layer as above.
 
 pub mod hosts;
 pub mod roles;
@@ -54,6 +58,10 @@ pub struct Config {
     pub global_dir: Option<PathBuf>,
     /// `<repo>/.caucus/` — the project config directory.
     pub project_dir: PathBuf,
+    /// The `--roles-file` the roles came from, absolute; `None` when they
+    /// came from the `roles.toml` layers. The session record keeps it, so a
+    /// resume loads the same roles.
+    pub roles_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -62,14 +70,37 @@ impl Config {
     /// Layers (per file): embedded defaults < `~/.caucus/<file>` <
     /// `<repo>/.caucus/<file>`, for both `roles.toml` and `settings.toml`.
     pub fn load(repo: &Path) -> Result<Self, ConfigError> {
+        Self::load_with_roles_file(repo, None)
+    }
+
+    /// [`Config::load`], with the roles from `roles_file` (over the embedded
+    /// defaults) instead of the two `roles.toml` layers when it is given. A
+    /// relative `roles_file` is taken from the current directory.
+    pub fn load_with_roles_file(
+        repo: &Path,
+        roles_file: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
         let global_dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".caucus"));
         let project_dir = repo.join(".caucus");
 
         let mut merged = RolesConfig::from(embedded_defaults());
-        if let Some(dir) = &global_dir {
-            merged = merged.override_with(RolesConfig::load(&dir.join("roles.toml"))?);
+        let roles_file = roles_file
+            .map(|path| {
+                std::path::absolute(path).map_err(|source| RolesError::Io {
+                    path: path.to_owned(),
+                    source,
+                })
+            })
+            .transpose()?;
+        match &roles_file {
+            Some(file) => merged = merged.override_with(RolesConfig::load_file(file)?),
+            None => {
+                if let Some(dir) = &global_dir {
+                    merged = merged.override_with(RolesConfig::load(&dir.join("roles.toml"))?);
+                }
+                merged = merged.override_with(RolesConfig::load(&project_dir.join("roles.toml"))?);
+            }
         }
-        merged = merged.override_with(RolesConfig::load(&project_dir.join("roles.toml"))?);
 
         let settings = settings::load(global_dir.as_deref(), &project_dir)?;
         let hosts = hosts::load(global_dir.as_deref(), repo)?;
@@ -84,6 +115,7 @@ impl Config {
             hosts,
             global_dir,
             project_dir,
+            roles_file,
         })
     }
 }
@@ -263,7 +295,7 @@ impl From<Vec<RoleSpec>> for RolesConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile::TempDir;
 
@@ -283,6 +315,71 @@ mod tests {
                 "serious-reviewer",
             ]
         );
+    }
+
+    /// Write `<dir>/gate/roles.toml`, a closed beamline-style set whose paths
+    /// are relative to the file, and return its path.
+    pub(crate) fn write_roles_file(dir: &Path) -> PathBuf {
+        let gate = dir.join("gate");
+        std::fs::create_dir_all(&gate).unwrap();
+        let file = gate.join("roles.toml");
+        std::fs::write(
+            &file,
+            "main = \"bl-main\"\n\
+             closed = [\"bl-main\", \"bl-daq\"]\n\
+             [roles.bl-main]\n\
+             system_prompt_template = \"prompts/bl-main.md\"\n\
+             mcp_config = \"blgate.json\"\n\
+             reports_via = \"tool:task_update\"\n\
+             [roles.bl-daq]\n\
+             system_prompt_template = \"roles/worker.md\"\n\
+             mcp_config = \"/abs/daq.json\"\n",
+        )
+        .unwrap();
+        file
+    }
+
+    /// `--roles-file` stands in for the `roles.toml` layers: the project
+    /// file's roles are gone, the file's `main` and `closed` hold, and its
+    /// relative paths name files beside it, while an absolute path and a
+    /// shipped template stay as written.
+    #[test]
+    fn a_roles_file_replaces_the_roles_toml_layers() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".caucus")).unwrap();
+        std::fs::write(
+            tmp.path().join(".caucus").join("roles.toml"),
+            "[roles.project-only]\nsystem_prompt_template = \"roles/worker.md\"\n",
+        )
+        .unwrap();
+        let file = write_roles_file(tmp.path());
+        let config = Config::load_with_roles_file(tmp.path(), Some(&file)).unwrap();
+        assert_eq!(config.roles_file.as_deref(), Some(file.as_path()));
+        assert_eq!(config.roles.main_role(), "bl-main");
+        assert!(config.roles.get("project-only").is_err());
+        let main = config.roles.get("bl-main").unwrap();
+        let gate = tmp.path().join("gate");
+        assert_eq!(main.mcp_config, Some(gate.join("blgate.json")));
+        assert_eq!(
+            PathBuf::from(&main.system_prompt_template),
+            gate.join("prompts/bl-main.md")
+        );
+        let daq = config.roles.get("bl-daq").unwrap();
+        assert_eq!(daq.mcp_config, Some(PathBuf::from("/abs/daq.json")));
+        assert_eq!(daq.system_prompt_template, "roles/worker.md");
+
+        let layered = Config::load(tmp.path()).unwrap();
+        assert!(layered.roles.get("project-only").is_ok());
+        assert_eq!(layered.roles_file, None);
+    }
+
+    /// A roles file is not an optional layer: a missing one fails the load.
+    #[test]
+    fn a_missing_roles_file_fails_the_load() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("absent.toml");
+        let err = Config::load_with_roles_file(tmp.path(), Some(&file)).unwrap_err();
+        assert!(err.to_string().contains("absent.toml"), "{err}");
     }
 
     #[test]

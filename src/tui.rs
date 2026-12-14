@@ -326,13 +326,15 @@ impl Drop for TerminalGuard {
 pub fn run(
     repo: &std::path::Path,
     roles: &[String],
+    roles_file: Option<&std::path::Path>,
     main_cli: Option<AgentCli>,
     prefix: Option<char>,
     topic: Option<String>,
 ) -> Result<()> {
     init_logging(repo);
     require_tty()?;
-    let config = Config::load(repo).context("load caucus configuration")?;
+    let config =
+        Config::load_with_roles_file(repo, roles_file).context("load caucus configuration")?;
     // Explicit --prefix/CAUCUS_PREFIX > `[settings] prefix` > the tmux-aware
     // default. After `init_logging` so a dodge lands in caucus.log.
     let prefix = crate::input::effective_prefix(prefix, config.settings.prefix);
@@ -371,6 +373,7 @@ fn default_topic(repo: &std::path::Path) -> String {
 pub fn run_resumed(
     repo: &std::path::Path,
     session_id: crate::session::SessionId,
+    roles_file: Option<&std::path::Path>,
     prefix: Option<char>,
 ) -> Result<()> {
     // Resolve the record first — a missing/corrupt `session.json` fails with a
@@ -384,7 +387,7 @@ pub fn run_resumed(
     })?;
     init_logging(repo);
     require_tty()?;
-    let config = Config::load(repo).context("load caucus configuration")?;
+    let config = resumed_config(repo, &record, roles_file)?;
     // Same resolution chain as a fresh launch (`tui::run`).
     let prefix = crate::input::effective_prefix(prefix, config.settings.prefix);
     let session = Session::from_record(&record);
@@ -397,6 +400,18 @@ pub fn run_resumed(
         restore_roster(&mut mux, &record)?;
         event_loop(terminal, mux, signal, control).await
     })
+}
+
+/// The configuration a resume runs on: its roles from `roles_file` when the
+/// resume names one, else from the roles file the session was started on,
+/// else from the `roles.toml` layers.
+fn resumed_config(
+    repo: &std::path::Path,
+    record: &SessionRecord,
+    roles_file: Option<&std::path::Path>,
+) -> Result<Config> {
+    let roles_file = roles_file.or(record.roles_file.as_deref());
+    Config::load_with_roles_file(repo, roles_file).context("load caucus configuration")
 }
 
 /// Bail cleanly when stdout is not an interactive terminal.
@@ -1066,6 +1081,37 @@ fn status_line(mux: &Multiplexer) -> String {
 mod tests {
     use super::*;
     use crate::session::record::PanelRecord;
+
+    /// A resume loads the roles file its session started on, unless it is
+    /// given another, which it then runs on.
+    #[test]
+    fn a_resume_uses_the_sessions_roles_file_unless_given_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = crate::config::tests::write_roles_file(tmp.path());
+        let other = tmp.path().join("other.toml");
+        std::fs::write(&other, "[roles.solo]\nsystem_prompt_template = \"\"\n").unwrap();
+        let mut record = SessionRecord {
+            id: crate::session::SessionId::new(),
+            topic: "t".into(),
+            repo_path: tmp.path().to_path_buf(),
+            created_at: chrono::Utc::now(),
+            layout_mode: crate::render::LayoutMode::Tiled,
+            panels: Vec::new(),
+            role_counts: std::collections::HashMap::new(),
+            roles_file: Some(file.clone()),
+        };
+        let config = resumed_config(tmp.path(), &record, None).unwrap();
+        assert_eq!(config.roles_file.as_deref(), Some(file.as_path()));
+        assert_eq!(config.roles.main_role(), "bl-main");
+
+        let config = resumed_config(tmp.path(), &record, Some(&other)).unwrap();
+        assert_eq!(config.roles_file.as_deref(), Some(other.as_path()));
+        assert!(config.roles.get("solo").is_ok());
+
+        record.roles_file = None;
+        let config = resumed_config(tmp.path(), &record, None).unwrap();
+        assert_eq!(config.roles_file, None);
+    }
 
     fn panel_record(order_index: usize, is_main: bool) -> PanelRecord {
         PanelRecord {

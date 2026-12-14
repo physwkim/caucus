@@ -996,6 +996,26 @@ mod tests {
         assert!(mux.panels().is_empty());
     }
 
+    /// A role from a `--roles-file` names its MCP config beside that file,
+    /// not in the repo, and the session record keeps the file for a resume.
+    #[tokio::test]
+    async fn a_roles_file_role_resolves_its_mcp_config_beside_the_file() {
+        let tmp = TempDir::new().unwrap();
+        let file = crate::config::tests::write_roles_file(tmp.path());
+        let session = crate::session::Session::new("test", tmp.path().to_path_buf());
+        let config = crate::config::Config::load_with_roles_file(tmp.path(), Some(&file)).unwrap();
+        let (mut mux, _signal, _control) =
+            super::Multiplexer::new(session, config, area(), 'a', super::LaunchMode::Fresh)
+                .unwrap();
+        let err = mux.spawn_panel("bl-main", None, None, None).unwrap_err();
+        let expected = tmp.path().join("gate").join("blgate.json");
+        assert!(
+            format!("{err:#}").contains(&format!("{} not found", expected.display())),
+            "{err:#}"
+        );
+        assert_eq!(mux.build_record().roles_file, Some(file));
+    }
+
     /// A free-form (non-preset) role label resolves to the generic `worker`    /// A free-form (non-preset) role label resolves to the generic `worker`
     /// defaults under that label — so the main worker can name a role caucus
     /// has never heard of and pair it with an inline prompt.
