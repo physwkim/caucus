@@ -371,12 +371,6 @@ impl FocusRouter {
         self.confirm_open = open;
     }
 
-    /// Route a key event to an [`InputAction`].
-    ///
-    /// When the prefix is armed the key selects a [`CaucusCommand`]; an
-    /// unrecognised key after the prefix is dropped (the prefix is consumed
-    /// either way). Otherwise the key is encoded to terminal bytes and
-    /// forwarded to the focused panel.
     /// A wheel notch, up or down. The wheel is caucus's own and never
     /// reaches a panel, so it never takes a panel's input line: while the
     /// close prompt or the pager holds input it is that modal's `PageUp` /
@@ -409,6 +403,12 @@ impl FocusRouter {
         }
     }
 
+    /// Route a key event to an [`InputAction`].
+    ///
+    /// When the prefix is armed the key selects a [`CaucusCommand`]; an
+    /// unrecognised key after the prefix is dropped (the prefix is consumed
+    /// either way). Otherwise the key is encoded to terminal bytes and
+    /// forwarded to the focused panel.
     pub fn route(&mut self, key: KeyEvent) -> InputAction {
         // The close-panel confirm prompt is modal and takes precedence over
         // everything (including the prefix): `y` confirms, `n`/`Esc`/`Ctrl-C`
