@@ -175,11 +175,6 @@ pub struct Multiplexer {
     /// this tracks prompts caucus answered *for* it under its pre-authorized
     /// [`crate::mcp::protocol::SelectionPolicy`].
     auto_answered: HashMap<PanelId, u64>,
-    /// When the screen of a panel running a local command caucus submitted
-    /// last changed ([`lane::Command::Running`]): the evidence that ends the
-    /// command on a panel without hooks ([`Multiplexer::poll_lost_turns`]).
-    /// The command's mark is its lane's; this is only the clock.
-    local_command_clocks: HashMap<PanelId, input::Quiet>,
     /// Prompts caucus delivered to a panel whose own turn has not closed yet.
     ///
     /// A prompt submitted while the panel's turn is already open does not start
@@ -467,7 +462,6 @@ impl Multiplexer {
                 notified_blockers: HashMap::new(),
                 pending_notices: VecDeque::new(),
                 auto_answered: HashMap::new(),
-                local_command_clocks: HashMap::new(),
                 outstanding_prompts: HashMap::new(),
                 submit_hooked: HashSet::new(),
                 hooked_turns: HashMap::new(),

@@ -48,22 +48,6 @@ const SCREEN_IDLE_RECONCILE_HOLD: Duration = Duration::from_secs(1);
 /// this is herdr's `agent_prompt_stalled` window, not a model-latency budget.
 const PROMPT_EFFECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long the screen of a panel without hooks must hold still, while a
-/// hook-closed local command caucus submitted to it runs, before the
-/// command counts as ended ([`lane::Event::CommandQuiet`]). Longer than
-/// [`LOST_TURN_RECONCILE_QUIESCENCE`]: ending it early lets a slash command
-/// in while it runs.
-const LOCAL_COMMAND_QUIESCENCE: Duration = Duration::from_secs(60);
-
-/// The screen generation a running local command's panel last showed, and
-/// since when: `None` when the screen cannot count as still (its output does
-/// not reach caucus, or it asks something).
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Quiet {
-    generation: Option<u64>,
-    since: Instant,
-}
-
 /// What a `Working` panel's screen has shown during its current `Working`
 /// phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,6 +399,8 @@ impl Multiplexer {
     ) {
         use crate::signal::StopDirective;
 
+        self.hook_came(signal.panel_id, &[]);
+
         // A Stop fired while the session still has backgrounded work in flight
         // is a *pause*, not a completion — Claude Code says so on the payload
         // (`TurnSignal::background_tasks_in_flight`), and the round-settle gate
@@ -603,17 +589,21 @@ impl Multiplexer {
         }
     }
 
-    /// Ingest a lifecycle hook signal (`PostCompact` / `SessionStart`) — the
-    /// close for a *local* slash command (`/compact`, `/clear`), which runs no
-    /// agent turn and therefore never fires the Stop hook that is otherwise
-    /// the only `Working -> Idle` producer. Without this, a panel handed
-    /// `/compact` wedges in `working` forever and its round never settles.
+    /// Ingest a lifecycle hook signal (`PostCompact` / `SessionStart`). Like
+    /// every hook of the panel's claude it ends the local command caucus
+    /// submitted to it (`Multiplexer::hook_came`). It reports a *local*
+    /// slash command (`/compact`, `/clear`) done, which runs no agent turn
+    /// and fires no Stop: on a submit-hooked panel that is recorded
+    /// (`Multiplexer::close_local_command`), and on any other it closes
+    /// nothing — a turn opened there for a command typed by hand is closed by
+    /// its screen ([`Multiplexer::poll_lost_turns`]), like every turn no Stop
+    /// ends.
     ///
     /// Both compaction triggers report through the same `PostCompact` hook, and
     /// the payload's own `trigger` field — not caucus's reconstruction of it —
     /// is what tells them apart:
     /// * `manual` is the user (or `send_keys`) running `/compact`. There is no
-    ///   agent turn behind it, so its completion is the command phase's close.
+    ///   agent turn behind it, so its completion is the command's.
     /// * `auto` is Claude Code compacting because the context filled. That
     ///   happens *inside* the agent's query loop, between turns of a turn that
     ///   is still running, and ends nothing — closing on it would settle a
@@ -625,6 +615,7 @@ impl Multiplexer {
     /// `compact` a compaction also emits — already handled above) is an agent
     /// (re)launch, not a local-command completion — ignored.
     pub fn handle_lifecycle(&mut self, sig: LifecycleSignal) {
+        self.hook_came(sig.panel_id, &[]);
         match sig.kind {
             LifecycleKind::PostCompact {
                 trigger: CompactTrigger::Manual,
@@ -647,7 +638,7 @@ impl Multiplexer {
     /// The first puts the panel on its hooks: from then on its `\r`s count
     /// nothing, and what they counted is dropped. A submit holding a paste
     /// whose Enter is owed means another key submitted it, so that Enter is
-    /// settled ([`Multiplexer::settle_enter_submitted`]). Its sends are
+    /// settled ([`Multiplexer::hook_came`]). Its sends are
     /// submitted, a paste whose Enter was given up included, and the turn
     /// opens as theirs (again, if a Stop closed it before their `\r`); a
     /// submit with none caucus knows is someone else's prompt. Under a
@@ -674,7 +665,7 @@ impl Multiplexer {
         if first {
             self.outstanding_prompts.remove(&panel_id);
         }
-        self.settle_enter_submitted(panel_id, sends);
+        self.hook_came(panel_id, sends);
         let sent = self.sends.enter(panel_id, sends);
         let prior = self.hooked_turns.remove(&panel_id);
         let interrupted = working
@@ -736,44 +727,15 @@ impl Multiplexer {
         self.persist_record();
     }
 
-    /// Close the turn phase a local slash command occupied, and record
-    /// `LocalCommandCompleted` on the manifest so `derived_state` follows in
-    /// lockstep (Invariant I-2).
-    ///
-    /// **Only a turn this command itself opened may be closed.** caucus knows
-    /// which those are: when the submit path classified the command it opened
-    /// no turn and marked it on the panel's lane ([`lane::Lane::command`], still
-    /// marked once a still screen ended it). With the mark set this close
-    /// touches neither the capture turn nor the panel state — it consumes the
-    /// mark and records the fact. Ending a turn here
-    /// would end whatever turn is open *now*, which after a prompt arrived
-    /// mid-command is that prompt's turn: the panel would flip to `Idle` and
-    /// its watch would latch the *previous* turn's output as the new prompt's
-    /// answer (a false positive main then acts on).
-    ///
-    /// Without the marker the command was typed by hand — unclassifiable, so a
-    /// turn *was* opened for it and no Stop hook will ever fire to close it.
-    /// That is the one case where this is the turn's owner: end the capture
-    /// turn and flip a `Working` panel back to `Idle` (via
-    /// `lifecycle::transition`, Invariant I-5).
+    /// Record a local slash command's completion on a submit-hooked panel's
+    /// manifest (`LocalCommandCompleted`, so `derived_state` follows in
+    /// lockstep, Invariant I-2). It ends no turn: claude submits none for the
+    /// command, so none was opened for it. A panel without submit hooks
+    /// records nothing: the record ends a turn for its watch, and its turns
+    /// are its Stops' and its screen's.
     fn close_local_command(&mut self, panel_id: PanelId, command: &str) {
-        // A submit-hooked panel opened no turn for the command either way: claude
-        // submits none for it.
-        let opened_no_turn =
-            self.end_local_command(panel_id) || self.submit_hooked.contains(&panel_id);
-        // A hand-typed command was counted as a prompt on the way in
-        // (`note_prompt_delivered` cannot classify keystrokes), so this close is
-        // its boundary and must consume it — otherwise the count never returns
-        // to zero and the panel can never settle again.
-        let queued_prompt_pending = !opened_no_turn && self.consume_outstanding_prompt(panel_id);
-        let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
+        if !self.submit_hooked.contains(&panel_id) {
             return;
-        };
-        if !opened_no_turn && !queued_prompt_pending {
-            panel.end_turn();
-            if panel.state() == PanelState::Working {
-                let _ = lifecycle::transition(panel, PanelState::Idle);
-            }
         }
         if let Some(manifest) = self.manifests.get_mut(&panel_id)
             && let Err(err) =
@@ -812,7 +774,6 @@ impl Multiplexer {
     /// workers alike.
     pub fn poll_lost_turns(&mut self) {
         let now = Instant::now();
-        self.poll_local_commands(now);
         let working: Vec<(PanelId, Option<u64>)> = self
             .panels
             .iter()
@@ -857,58 +818,6 @@ impl Multiplexer {
         });
         for (id, loss) in due {
             self.reconcile_lost_turn(id, loss);
-        }
-    }
-
-    /// The hook closing a local command on `panel` came: whether it closes
-    /// one caucus submitted, running or ended by its screen. Its lane is the
-    /// mark's one owner ([`lane::Command`]).
-    fn end_local_command(&mut self, panel: PanelId) -> bool {
-        let ours = self
-            .lanes
-            .get(&panel)
-            .is_some_and(|lane| lane.command() != lane::Command::None);
-        if ours {
-            self.feed(panel, lane::Event::CommandHook);
-        }
-        ours
-    }
-
-    /// Tell a panel's lane its local command has shown a still screen for
-    /// [`LOCAL_COMMAND_QUIESCENCE`]: the end of it on a panel without hooks,
-    /// nothing on one with them ([`lane::Event::CommandQuiet`]).
-    fn poll_local_commands(&mut self, now: Instant) {
-        let running: Vec<PanelId> = self
-            .lanes
-            .iter()
-            .filter(|(_, lane)| lane.command() == lane::Command::Running)
-            .map(|(&panel, _)| panel)
-            .collect();
-        self.local_command_clocks
-            .retain(|panel, _| running.contains(panel));
-        for panel in running {
-            let generation = self
-                .panels
-                .iter()
-                .find(|p| p.id == panel)
-                .and_then(|p| p.live_generation());
-            let seen = generation.filter(|&g| {
-                self.panel_screen_cached(panel, g)
-                    .is_some_and(|scan| scan.blocked.is_none() && !scan.dialog)
-            });
-            let clock = self.local_command_clocks.entry(panel).or_insert(Quiet {
-                generation: seen,
-                since: now,
-            });
-            if seen.is_none() || clock.generation != seen {
-                *clock = Quiet {
-                    generation: seen,
-                    since: now,
-                };
-            } else if now.duration_since(clock.since) >= LOCAL_COMMAND_QUIESCENCE {
-                self.local_command_clocks.remove(&panel);
-                self.feed(panel, lane::Event::CommandQuiet);
-            }
         }
     }
 
@@ -1583,80 +1492,68 @@ mod tests {
         mux.shutdown();
     }
 
-    /// The wedge this whole change closes: a manual `/compact` — no Stop hook
-    /// ever fires for it — flips the panel `Working -> Idle` on its
-    /// `PostCompact(trigger=manual)`, recomputes the manifest's
-    /// `derived_state` in lockstep, and records the completion on the
-    /// timeline so a pending round can settle.
+    /// A lifecycle hook closes no turn on a panel whose hooks do not report
+    /// its submits, and records nothing: the turn a `/compact` or `/clear`
+    /// typed there by hand opened, and the prompt it was counted as, are the
+    /// screen's to close ([`Multiplexer::poll_lost_turns`]), as every turn no
+    /// Stop ends.
     #[tokio::test]
-    async fn lifecycle_manual_compact_closes_the_working_wedge() {
-        use crate::agent::derive_state::DerivedState;
+    async fn lifecycle_closes_no_turn_on_a_panel_without_submit_hooks() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let (id, agent_id) = working_panel_with_manifest(&mut mux);
-        assert_eq!(panel_state(&mux, id), PanelState::Working);
-
-        lifecycle(
-            &mut mux,
-            id,
+        for kind in [
             LifecycleKind::PostCompact {
                 trigger: CompactTrigger::Manual,
             },
-        );
-
-        assert_eq!(panel_state(&mux, id), PanelState::Idle);
+            LifecycleKind::SessionStart {
+                source: "clear".into(),
+            },
+        ] {
+            lifecycle(&mut mux, id, kind);
+        }
+        assert_eq!(panel_state(&mux, id), PanelState::Working);
+        assert_eq!(mux.outstanding_prompts.get(&id), Some(&1));
         let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
-        assert_eq!(
-            on_disk.derived_state(),
-            DerivedState::Idle,
-            "list_panels must report idle so a pending round can settle"
-        );
         assert!(
-            on_disk.lane_events().iter().any(|e| matches!(
-                &e.kind,
-                LaneEventKind::LocalCommandCompleted { command } if command == "/compact"
-            )),
-            "the completion is on the persisted timeline: {:?}",
+            !on_disk
+                .lane_events()
+                .iter()
+                .any(|e| matches!(&e.kind, LaneEventKind::LocalCommandCompleted { .. })),
+            "{:?}",
             on_disk.lane_events()
-        );
-        assert!(
-            mux.outstanding_prompts.is_empty(),
-            "this close is the hand-typed command's own boundary: it consumes \
-             the prompt it was counted as, or the panel could never settle again",
         );
         mux.shutdown();
     }
 
-    /// The other boundary of the same close: when *caucus* submitted the
-    /// `/compact` it classified it and opened no turn, so the close owns no
-    /// turn here. A prompt that arrived while the compaction was still running
-    /// did open one — closing it would end a turn the compaction never started
-    /// and flip the panel `Idle` while the prompt is still queued. The
-    /// completion fact still reaches the manifest either way.
+    /// On a submit-hooked panel a local command's lifecycle hook records its
+    /// completion, `/compact` by `PostCompact` and `/clear` by
+    /// `SessionStart(clear)`, and closes no turn: claude submitted none for
+    /// it. A prompt that arrived while the compaction ran keeps its turn,
+    /// and the command caucus submitted is over.
     #[tokio::test]
-    async fn lifecycle_manual_compact_leaves_a_later_prompts_turn_alone() {
+    async fn lifecycle_records_a_hooked_panels_command_and_closes_no_turn() {
         use crate::mcp::McpToolSurface;
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let (id, agent_id) = working_panel_with_manifest(&mut mux);
-        // Undo the helper's prompt: this panel is idle when the compact starts.
         {
             let panel = mux.panels.iter_mut().find(|p| p.id == id).unwrap();
             panel.end_turn();
             let _ = lifecycle::transition(panel, PanelState::Idle);
         }
+        mux.outstanding_prompts.remove(&id);
+        mux.submit_hooked.insert(id);
 
         McpToolSurface::send_keys(&mut mux, id, "/compact", true).unwrap();
+        mux.enters_due();
+        mux.poll_pending_submits();
+        assert!(mux.command_of(id).is_some());
         assert_eq!(
             panel_state(&mux, id),
             PanelState::Idle,
-            "a classified local command opens no turn"
+            "a local command opens no turn"
         );
-        mux.enters_due();
-        mux.poll_pending_submits();
-
-        // The brief lands while the compaction is still running: it opens a
-        // turn and flips the panel `Working`, but the agent has not run it.
         McpToolSurface::send_keys(&mut mux, id, "audit the TLS path", true).unwrap();
         assert_eq!(panel_state(&mux, id), PanelState::Working);
 
@@ -1667,25 +1564,29 @@ mod tests {
                 trigger: CompactTrigger::Manual,
             },
         );
-
+        lifecycle(
+            &mut mux,
+            id,
+            LifecycleKind::SessionStart {
+                source: "clear".into(),
+            },
+        );
         assert_eq!(
             panel_state(&mux, id),
             PanelState::Working,
             "the compact's completion is not the brief's turn boundary"
         );
+        assert!(mux.command_of(id).is_none());
         let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
-        assert!(
-            on_disk.lane_events().iter().any(|e| matches!(
-                &e.kind,
-                LaneEventKind::LocalCommandCompleted { command } if command == "/compact"
-            )),
-            "the completion fact is still recorded: {:?}",
-            on_disk.lane_events()
-        );
-
-        // The marker is spent: a *hand-typed* `/compact` later on this panel is
-        // unclassifiable, so that one's close does own the turn.
-        assert_eq!(mux.command_of(id), lane::Command::None);
+        let completed: Vec<_> = on_disk
+            .lane_events()
+            .iter()
+            .filter_map(|e| match &e.kind {
+                LaneEventKind::LocalCommandCompleted { command } => Some(command.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, ["/compact", "/clear"]);
         mux.shutdown();
     }
 
@@ -1726,35 +1627,6 @@ mod tests {
                 .iter()
                 .any(|e| matches!(&e.kind, LaneEventKind::LocalCommandCompleted { .. })),
             "no completion may reach the timeline: {:?}",
-            on_disk.lane_events()
-        );
-        mux.shutdown();
-    }
-
-    /// `/clear` runs no compaction at all, so it has no `PostCompact` — its
-    /// `SessionStart(source=clear)` is the close.
-    #[tokio::test]
-    async fn lifecycle_session_start_clear_closes_the_command() {
-        let tmp = TempDir::new().unwrap();
-        let mut mux = mux(&tmp);
-        let (id, agent_id) = working_panel_with_manifest(&mut mux);
-
-        lifecycle(
-            &mut mux,
-            id,
-            LifecycleKind::SessionStart {
-                source: "clear".into(),
-            },
-        );
-
-        assert_eq!(panel_state(&mux, id), PanelState::Idle);
-        let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
-        assert!(
-            on_disk.lane_events().iter().any(|e| matches!(
-                &e.kind,
-                LaneEventKind::LocalCommandCompleted { command } if command == "/clear"
-            )),
-            "{:?}",
             on_disk.lane_events()
         );
         mux.shutdown();
@@ -1829,18 +1701,10 @@ mod tests {
             }
         }
 
-        /// Where `panel`'s lane has the local command caucus submitted.
-        pub(crate) fn command_of(&self, panel: PanelId) -> lane::Command {
-            self.lanes
-                .get(&panel)
-                .map_or(lane::Command::None, lane::Lane::command)
-        }
-
-        /// Backdate `panel`'s local-command clock past its window, as if its
-        /// screen had held still since before now.
-        pub(crate) fn age_out_local_command(&mut self, panel: PanelId) {
-            let clock = self.local_command_clocks.get_mut(&panel).unwrap();
-            clock.since = Instant::now() - LOCAL_COMMAND_QUIESCENCE - Duration::from_secs(1);
+        /// When the local command caucus submitted to `panel` started, while
+        /// it runs.
+        pub(crate) fn command_of(&self, panel: PanelId) -> Option<Instant> {
+            self.lanes.get(&panel).and_then(lane::Lane::command)
         }
 
         /// Backdate `panel`'s running prompt-effect clock past its window.

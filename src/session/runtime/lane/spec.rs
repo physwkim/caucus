@@ -14,7 +14,8 @@ struct Model {
     enter: Option<MEnter>,
     line: MLine,
     pending: VecDeque<MItem>,
-    command: Command,
+    /// When the local command caucus submitted to a hooked claude started.
+    command: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +140,7 @@ fn kept_as_prompt(text: &str) -> bool {
 enum KeyIs {
     Enter,
     CtrlC,
+    Esc,
     Types,
     Nothing,
 }
@@ -148,7 +150,9 @@ fn key_is(bytes: &[u8]) -> KeyIs {
         KeyIs::CtrlC
     } else if bytes == b"\r" {
         KeyIs::Enter
-    } else if matches!(bytes, b"" | b"\x1b" | b"\x1b[5~") {
+    } else if bytes == b"\x1b" {
+        KeyIs::Esc
+    } else if matches!(bytes, b"" | b"\x1b[5~") {
         KeyIs::Nothing
     } else {
         KeyIs::Types
@@ -192,7 +196,7 @@ impl Model {
                 let slash_busy = view.claude
                     && send.enter
                     && is_slash(&send.text)
-                    && (!view.idle || self.command == Command::Running || view.chooser);
+                    && (!view.idle || self.command.is_some() || view.chooser);
                 let onto_ours = !send.text.is_empty()
                     && !view.chooser
                     && matches!(self.line, MLine::Ours { .. });
@@ -231,15 +235,22 @@ impl Model {
                 answers.push((id, Kind::Lost));
             }
             self.line = MLine::Empty;
+            self.command = None;
             return (writes, answers);
         }
+        self.command = self.command.filter(|since| now < *since + COMMAND_LIMIT);
         let clear = self.enter.is_none() && self.pending.is_empty();
         match event {
             Event::Send(send) if send.now_only && !clear => answers.push((send.id, Kind::Refused)),
             Event::Send(send) => self.pending.push_back(MItem::Send(send, now)),
-            Event::Key { id, bytes, .. } if view.chooser => {
-                self.key(Some(id), &bytes, What::Key, view, &mut writes, &mut answers)
-            }
+            Event::Key { id, bytes, .. } if view.chooser => self.key(
+                Some(id),
+                &bytes,
+                What::Key,
+                (now, view),
+                &mut writes,
+                &mut answers,
+            ),
             Event::Key { id, now_only, .. } if now_only && !clear => {
                 answers.push((id, Kind::Refused))
             }
@@ -265,9 +276,14 @@ impl Model {
                 marker: None,
                 done: vec![(id, Kind::Written)],
             }),
-            Event::User { bytes } => {
-                self.key(None, &bytes, What::User, view, &mut writes, &mut answers)
-            }
+            Event::User { bytes } => self.key(
+                None,
+                &bytes,
+                What::User,
+                (now, view),
+                &mut writes,
+                &mut answers,
+            ),
             Event::Paste { text } if !view.bracketed => {
                 let text = if view.claude {
                     crate::signal::escape_markers(&text).into_owned()
@@ -283,12 +299,33 @@ impl Model {
                     }
                     if !run.is_empty() {
                         let typed = std::mem::take(&mut run);
-                        self.key(None, &typed, What::Paste, view, &mut writes, &mut answers);
+                        self.key(
+                            None,
+                            &typed,
+                            What::Paste,
+                            (now, view),
+                            &mut writes,
+                            &mut answers,
+                        );
                     }
-                    self.key(None, b"\r", What::Paste, view, &mut writes, &mut answers);
+                    self.key(
+                        None,
+                        b"\r",
+                        What::Paste,
+                        (now, view),
+                        &mut writes,
+                        &mut answers,
+                    );
                 }
                 if !run.is_empty() {
-                    self.key(None, &run, What::Paste, view, &mut writes, &mut answers);
+                    self.key(
+                        None,
+                        &run,
+                        What::Paste,
+                        (now, view),
+                        &mut writes,
+                        &mut answers,
+                    );
                 }
             }
             Event::Paste { text } => {
@@ -305,19 +342,14 @@ impl Model {
                     done: Vec::new(),
                 });
             }
-            Event::Submitted { sends } => {
+            Event::Hook { submitted } => {
+                self.command = None;
                 if let Some(enter) = &self.enter
-                    && enter.marker.is_some_and(|m| sends.contains(&m))
+                    && enter.marker.is_some_and(|m| submitted.contains(&m))
                 {
                     answers.push((enter.id, Kind::Submitted));
                     self.enter = None;
                     self.line = MLine::Empty;
-                }
-            }
-            Event::CommandHook => self.command = Command::None,
-            Event::CommandQuiet => {
-                if !view.hooked && self.command == Command::Running {
-                    self.command = Command::Ended;
                 }
             }
             Event::Tick | Event::Broken { .. } | Event::Shutdown => {}
@@ -344,8 +376,8 @@ impl Model {
                 if !enter.chooser {
                     self.line = MLine::Empty;
                 }
-                if enter.local && !enter.chooser {
-                    self.command = Command::Running;
+                if enter.local && !enter.chooser && view.hooked {
+                    self.command = Some(now);
                 }
                 writes.push(MWrite {
                     input: Some(enter.id),
@@ -372,7 +404,7 @@ impl Model {
                 let Some(MItem::Key(id, bytes)) = self.pending.pop_front() else {
                     unreachable!("the head is a key");
                 };
-                self.key(Some(id), &bytes, What::Key, view, writes, answers);
+                self.key(Some(id), &bytes, What::Key, (now, view), writes, answers);
             }
             Action::Refuse | Action::TimeOut => {
                 let Some(MItem::Send(send, _)) = self.pending.pop_front() else {
@@ -408,7 +440,7 @@ impl Model {
                 });
                 return;
             }
-            let (counts, opens, took, mut done) = self.press_enter(view, send.kind);
+            let (counts, opens, took, mut done) = self.press_enter(now, view, send.kind);
             done.push((id, Kind::Submitted));
             writes.push(MWrite {
                 input: Some(id),
@@ -460,8 +492,8 @@ impl Model {
             if !view.chooser {
                 self.line = MLine::Empty;
             }
-            if local {
-                self.command = Command::Running;
+            if local && view.hooked {
+                self.command = Some(now);
             }
             write.done.push((id, Kind::Submitted));
         } else {
@@ -479,8 +511,8 @@ impl Model {
 
     /// A `\r` of `kind` that is not a send's own: what it counts, the turn
     /// it opens, the marked sends it takes, and what it settles. It runs the
-    /// hook-closed local command it submits.
-    fn press_enter(&mut self, view: &View, kind: Submission) -> Pressed {
+    /// hook-closed local command it submits to a hooked claude.
+    fn press_enter(&mut self, now: Instant, view: &View, kind: Submission) -> Pressed {
         let mut done = Vec::new();
         if view.chooser {
             if self.enter.as_ref().is_some_and(|e| e.chooser) {
@@ -517,8 +549,8 @@ impl Model {
                 }
             }
         }
-        if local {
-            self.command = Command::Running;
+        if local && view.hooked {
+            self.command = Some(now);
         }
         (counts, opens, took, done)
     }
@@ -542,6 +574,7 @@ impl Model {
             answers.push((enter.id, Kind::Interrupted));
         }
         self.line = MLine::Empty;
+        self.command = None;
     }
 
     fn key(
@@ -549,7 +582,7 @@ impl Model {
         id: Option<InputId>,
         bytes: &[u8],
         what: What,
-        view: &View,
+        (now, view): (Instant, &View),
         writes: &mut Vec<MWrite>,
         answers: &mut Vec<(InputId, Kind)>,
     ) {
@@ -558,9 +591,13 @@ impl Model {
                 self.ctrl_c(answers);
                 (false, None, Vec::new(), Vec::new())
             }
-            KeyIs::Enter => self.press_enter(view, Submission::Work),
+            KeyIs::Enter => self.press_enter(now, view, Submission::Work),
             KeyIs::Types => {
                 self.edit(view);
+                (false, None, Vec::new(), Vec::new())
+            }
+            KeyIs::Esc => {
+                self.command = None;
                 (false, None, Vec::new(), Vec::new())
             }
             KeyIs::Nothing => (false, None, Vec::new(), Vec::new()),
@@ -647,14 +684,10 @@ enum Gen {
     Paste {
         text: usize,
     },
-    /// A submit hook naming the owed send (0), naming an earlier paste,
-    /// late (1), naming another send (2), or naming none (3). Any may never
-    /// come.
+    /// A hook: a submit naming the owed send (0), naming an earlier paste,
+    /// late (1), or naming another send (2); or a hook naming none, a Stop
+    /// or a lifecycle hook (3). Any hook may never come.
     Hook(u8),
-    /// The hook that closes a local command.
-    CommandHook,
-    /// A local command's screen held still.
-    CommandQuiet,
     Tick,
 }
 
@@ -696,9 +729,7 @@ fn gen_event() -> impl Strategy<Value = Gen> {
         1 => Just(Gen::Pick),
         2 => (0..KEYS.len()).prop_map(|key| Gen::User { key }),
         2 => (0..PASTES.len()).prop_map(|text| Gen::Paste { text }),
-        1 => (0u8..4).prop_map(Gen::Hook),
-        1 => Just(Gen::CommandHook),
-        1 => Just(Gen::CommandQuiet),
+        2 => (0u8..4).prop_map(Gen::Hook),
         4 => Just(Gen::Tick),
     ]
 }
@@ -750,7 +781,7 @@ struct Seen<'a> {
     answers: &'a [(InputId, Answer)],
     accepted: Option<InputId>,
     /// The lane's local command before the step and after it.
-    command: (Command, Command),
+    command: (Option<Instant>, Option<Instant>),
 }
 
 /// The rules, checked from the writes and answers of each step.
@@ -821,23 +852,20 @@ impl Checker {
             accepted,
             command: (command_before, command_after),
         } = *seen;
-        // Only its hook ends a local command, or a still screen on a panel
-        // without hooks; both come before anything this step writes, and to a
-        // gone panel's lane nothing comes.
-        let ended = match event {
-            _ if view.presence != Presence::Live => command_before,
-            Event::CommandHook => Command::None,
-            Event::CommandQuiet if !view.hooked && command_before == Command::Running => {
-                Command::Ended
-            }
-            _ => command_before,
+        // A local command runs until a hook of its claude, a written Esc or
+        // Ctrl-C, its time limit, or its panel going.
+        let mut command = match event {
+            _ if view.presence != Presence::Live => None,
+            Event::Broken { .. } | Event::Shutdown => None,
+            Event::Hook { .. } | Event::Interrupt { .. } => None,
+            _ => command_before.filter(|since| now < *since + COMMAND_LIMIT),
         };
-        // Whether a write in this step submitted a hook-closed command caucus
-        // wrote, and whether any submitted at all yet.
-        let (mut submitted_command, mut submitted) = (false, false);
+        // Whether any write submitted the line yet in this step, and whether
+        // one submitted a hook-closed command caucus wrote to a hooked claude.
+        let (mut submitted, mut may_start) = (false, false);
         // A hook submitted the paste whose Enter is owed before anything this
         // step writes; text left in the input it does not clear.
-        if let Event::Submitted { sends } = event
+        if let Event::Hook { submitted: sends } = event
             && let Some(ours) = self.ours
             && self.owed == Some(ours)
             && self
@@ -866,7 +894,7 @@ impl Checker {
                 }
                 Kind::Interrupted => prop_assert!(self.pasted.contains_key(id)),
                 Kind::Submitted => {
-                    let by_hook = matches!(event, Event::Submitted { .. });
+                    let by_hook = matches!(event, Event::Hook { .. });
                     prop_assert!(by_hook, "{id} submitted outside a write or hook");
                 }
                 _ => {}
@@ -927,11 +955,13 @@ impl Checker {
             if submits(write, what) && !view.chooser {
                 // A send with text submits its own; any other `\r` the line's.
                 let line = if own_text { write.input } else { ours_before };
-                submitted_command |= line
+                let runs = line
                     .and_then(|id| self.inputs[&id].send.as_ref())
                     .is_some_and(|(text, _)| {
                         classify_local_slash_command(text) == Some(LocalCommandKind::HookClosed)
                     });
+                // Caucus tracks the command only where hooks end it.
+                may_start |= runs && view.hooked;
             }
             match what {
                 What::Text => {
@@ -944,7 +974,7 @@ impl Checker {
                             "slash command written to a busy claude"
                         );
                         prop_assert!(
-                            submitted || ended != Command::Running,
+                            submitted || command.is_none(),
                             "slash command written while a local command runs"
                         );
                     }
@@ -990,6 +1020,7 @@ impl Checker {
                 What::Interrupt => {
                     self.ours = None;
                     self.nonempty = false;
+                    command = None;
                 }
                 What::Pick => {}
                 What::Key | What::User | What::Paste => {
@@ -1005,7 +1036,9 @@ impl Checker {
                         KeyIs::CtrlC => {
                             self.ours = None;
                             self.nonempty = false;
+                            command = None;
                         }
+                        KeyIs::Esc => command = None,
                         KeyIs::Enter if !view.chooser => {
                             self.ours = None;
                             self.nonempty = false;
@@ -1024,15 +1057,18 @@ impl Checker {
             }
             submitted |= submits(write, what);
         }
-        if command_after != ended {
-            prop_assert!(
-                command_after == Command::Running && submitted_command,
-                "local command {:?} -> {:?} by {:?}",
-                command_before,
-                command_after,
-                event
-            );
-        }
+        let started = command_after == Some(now) && command_after != command;
+        prop_assert!(
+            command_after == command || started && may_start,
+            "local command {:?} -> {:?} by {:?}",
+            command_before,
+            command_after,
+            event
+        );
+        prop_assert!(
+            command_after.is_none_or(|since| now < since + COMMAND_LIMIT),
+            "a local command ran past its limit"
+        );
         if let Some(id) = accepted
             && self.inputs[&id].immediate
         {
@@ -1184,8 +1220,6 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
             Gen::Paste { text } => Event::Paste {
                 text: PASTES[*text].to_owned(),
             },
-            Gen::CommandHook => Event::CommandHook,
-            Gen::CommandQuiet => Event::CommandQuiet,
             Gen::Hook(which) => {
                 let marker = match which {
                     0 => model.enter.as_ref().and_then(|e| e.marker),
@@ -1197,8 +1231,8 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
                     2 => Some(SendId::new()),
                     _ => None,
                 };
-                Event::Submitted {
-                    sends: marker.into_iter().collect(),
+                Event::Hook {
+                    submitted: marker.into_iter().collect(),
                 }
             }
         };
@@ -1229,6 +1263,10 @@ fn run(claude: bool, paste_mode: bool, steps: &[GenStep]) -> Result<(), TestCase
         model_answers.sort();
         prop_assert_eq!(lane_answers, model_answers);
         prop_assert_eq!(lane.command(), model.command);
+        prop_assert!(
+            lane.command().is_none() || lane.waits(),
+            "a running local command is not ticked to its limit"
+        );
         let seen = Seen {
             event: &event,
             view: &view,

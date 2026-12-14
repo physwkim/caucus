@@ -792,14 +792,16 @@ impl Multiplexer {
         self.lanes.get(&panel).is_some_and(Lane::owes_enter)
     }
 
-    /// Whether `panel` holds a paste, by its marker in `sends`, whose Enter
-    /// is owed: a submit hook says another key submitted it.
-    pub(super) fn settle_enter_submitted(&mut self, panel: PanelId, sends: &[SendId]) {
+    /// A hook of `panel`'s claude came, a submit naming the marked sends
+    /// `submitted`: its lane learns the claude is past any local command
+    /// caucus submitted, and which owed paste another key submitted
+    /// ([`Event::Hook`]).
+    pub(super) fn hook_came(&mut self, panel: PanelId, submitted: &[SendId]) {
         if self.lanes.contains_key(&panel) {
             self.feed(
                 panel,
-                Event::Submitted {
-                    sends: sends.to_vec(),
+                Event::Hook {
+                    submitted: submitted.to_vec(),
                 },
             );
         }
@@ -2893,52 +2895,58 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A local command's end has one owner: its hook on a panel whose hooks
-    /// report its submits, a still screen on any other; and the hook coming
-    /// after a still screen ended it closes no prompt's turn.
-    #[tokio::test]
-    async fn a_hook_after_a_still_screen_ended_its_command_closes_nothing() {
+    fn compacted(mux: &mut Multiplexer, id: PanelId) {
         use crate::signal::{CompactTrigger, LifecycleKind, LifecycleSignal};
+        let kind = LifecycleKind::PostCompact {
+            trigger: CompactTrigger::Manual,
+        };
+        let signal = LifecycleSignal::now(mux.session.id, id, kind, serde_json::Value::Null);
+        mux.handle_lifecycle(signal);
+    }
+
+    /// Finding 1: on a hooked panel a `/compact` whose own hook never comes
+    /// ends at the next hook of its claude, here its Stop, and slash
+    /// commands are written to it again.
+    #[tokio::test]
+    async fn a_hooked_command_whose_hook_never_comes_ends_at_the_next_hook() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
-        let compacted = |mux: &mut Multiplexer, id: PanelId| {
-            let kind = LifecycleKind::PostCompact {
-                trigger: CompactTrigger::Manual,
-            };
-            let signal = LifecycleSignal::now(mux.session.id, id, kind, serde_json::Value::Null);
-            mux.handle_lifecycle(signal);
-        };
-        let compact = |mux: &mut Multiplexer, id: PanelId| {
-            let reply = send(mux, id, "/compact", true);
-            enters_due(mux);
-            mux.poll_pending_submits();
-            assert_eq!(mux.command_of(id), lane::Command::Running);
-            reply
-        };
-        let still = |mux: &mut Multiplexer, id: PanelId| {
-            pump_for(mux, Duration::from_millis(200));
-            mux.poll_lost_turns();
-            mux.age_out_local_command(id);
-            mux.poll_lost_turns();
-        };
-
-        let hooked = hooked_worker(&mut mux);
-        let _hooked_compact = compact(&mut mux, hooked);
-        still(&mut mux, hooked);
-        assert_eq!(mux.command_of(hooked), lane::Command::Running);
-        compacted(&mut mux, hooked);
-        assert_eq!(mux.command_of(hooked), lane::Command::None);
-
-        let plain = agent_panel(&mut mux);
-        bracket(&mut mux, plain);
-        let _plain_compact = compact(&mut mux, plain);
-        let mut refused_now = send(&mut mux, plain, "/clear", true);
+        let id = hooked_worker(&mut mux);
+        let mut compact = send(&mut mux, id, "/compact", true);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(compact.try_recv(), Ok(ControlResponse::Ok));
+        assert!(mux.command_of(id).is_some());
+        let mut refused = send(&mut mux, id, "/clear", true);
         assert!(matches!(
-            refused_now.try_recv(),
+            refused.try_recv(),
             Ok(ControlResponse::Refused { .. })
         ));
-        still(&mut mux, plain);
-        assert_eq!(mux.command_of(plain), lane::Command::Ended);
+
+        stopped(&mut mux, id, &[]);
+        assert!(mux.command_of(id).is_none());
+        let mut clear = send(&mut mux, id, "/clear", true);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(clear.try_recv(), Ok(ControlResponse::Ok));
+        mux.shutdown();
+    }
+
+    /// Findings 2 and 3: a panel whose hooks do not report its submits
+    /// keeps no mark of a local command caucus sent it, and its lifecycle
+    /// hook closes no turn: a late `PostCompact` leaves the turn of the
+    /// prompt sent after the command open.
+    #[tokio::test]
+    async fn a_lifecycle_hook_closes_no_turn_on_a_panel_without_submit_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let plain = agent_panel(&mut mux);
+        bracket(&mut mux, plain);
+        let _compact = send(&mut mux, plain, "/compact", true);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert!(!mux.lanes.contains_key(&plain), "no mark of it is kept");
+
         let _prompt = send(&mut mux, plain, "audit the TLS path", true);
         enters_due(&mut mux);
         mux.poll_pending_submits();
@@ -2947,9 +2955,8 @@ mod tests {
         assert_eq!(
             state_of(&mux, plain),
             PanelState::Working,
-            "the late hook closed the prompt's turn"
+            "the hook closed the prompt's turn"
         );
-        assert_eq!(mux.command_of(plain), lane::Command::None);
         mux.shutdown();
     }
 

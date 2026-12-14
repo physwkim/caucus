@@ -2846,9 +2846,8 @@ mod tests {
             "no prompt was delivered, so nothing may be counted",
         );
         assert!(
-            mux.command_of(worker) == lane::Command::None,
-            "a hookless command has no hook to consume a marker — recording one \
-             would later suppress a legitimate hand-typed /compact close",
+            mux.command_of(worker).is_none(),
+            "a hookless command has no hook to end it",
         );
 
         // Nothing to reconcile and nothing to deliver: main is left alone.
@@ -2863,24 +2862,25 @@ mod tests {
         mux.shutdown();
     }
 
-    /// The other side of the classifier: a **hook-closed** command still records
-    /// its marker, because `close_local_command` needs it to tell its own turn
-    /// from one a later prompt opened.
+    /// The other side of the classifier: a **hook-closed** command runs until
+    /// a hook of its claude where hooks report the panel's submits, and is not
+    /// tracked anywhere else; it is not a task either way.
     #[tokio::test]
-    async fn a_hook_closed_local_command_still_records_its_marker() {
+    async fn a_hook_closed_local_command_runs_only_where_hooks_end_it() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let main = push_cat_panel(&mut mux, "main", PanelState::Idle);
         mux.main_panel_id = Some(main);
-        let worker = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
+        let plain = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
+        let hooked = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
+        mux.submit_hooked.insert(hooked);
 
-        McpToolSurface::send_keys(&mut mux, worker, "/compact", true).unwrap();
+        McpToolSurface::send_keys(&mut mux, plain, "/compact", true).unwrap();
+        McpToolSurface::send_keys(&mut mux, hooked, "/compact", true).unwrap();
 
         assert!(mux.watches.is_empty(), "compaction is not a task either");
-        assert!(
-            mux.command_of(worker) == lane::Command::Running,
-            "the PostCompact hook that follows needs this marker",
-        );
+        assert!(mux.command_of(plain).is_none());
+        assert!(mux.command_of(hooked).is_some());
         mux.shutdown();
     }
 

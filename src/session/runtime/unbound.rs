@@ -1044,8 +1044,9 @@ mod tests {
 
     /// `claude -p /clear` run inside a panel starts a conversation from its
     /// own pid, which moves nothing. The panel's own `/clear` moves it to the
-    /// new conversation and closes the command as its `SessionStart` arrives,
-    /// with no `SessionEnd` before it and no transcript to read.
+    /// new conversation as its `SessionStart` arrives, with no `SessionEnd`
+    /// before it and no transcript to read. Without submit hooks the hook
+    /// closes no turn: the screen does.
     #[tokio::test]
     async fn only_the_panels_own_clear_moves_its_conversation() {
         let tmp = TempDir::new().unwrap();
@@ -1060,7 +1061,7 @@ mod tests {
         mux.ingest_signal(env_clear(&mux, id, own, "conv-b"), None, None);
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
         assert_eq!(mux.manifests[&id].resumable_session_id(), None);
-        assert_eq!(state_of(&mux, id), PanelState::Idle);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
         mux.shutdown();
     }
 

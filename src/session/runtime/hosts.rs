@@ -956,7 +956,11 @@ mod tests {
         assert_eq!(state(&mux, id), PanelState::Working);
         mux.ingest_signal(start(StartedBy::NoClaude, "conv-b"), None, Some("box"));
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
-        assert_eq!(state(&mux, id), PanelState::Idle);
+        assert_eq!(
+            state(&mux, id),
+            PanelState::Working,
+            "a hook closes no turn"
+        );
 
         mux.shutdown();
         mux.close_hosts().await;

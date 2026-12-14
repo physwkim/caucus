@@ -1009,20 +1009,18 @@ fallback 경로에서만 나는 지연이라 수용한다.
 
    커맨드는 **무엇이 닫아주느냐**로 두 종류다
    (`classify_local_slash_command`):
-   - `HOOK_CLOSED_LOCAL_COMMANDS`(`/compact`·`/clear`) — lifecycle hook이
-     뒤따르므로 그것을 제출한 `\r`이 lane에 **표시**한다(`Lane::command`가
-     `Running`). 그 표시만이 "지금 열려 있는 턴은 이 커맨드 것이 아니다"의
-     증거이고 `close_local_command`가 그걸 필요로 한다(1층). 표시의 끝은 패널
-     종류마다 owner가 하나다: 제출 hook 패널(§7.11)에서는 그 hook만, 그 밖의
-     패널에서는 화면이 `LOCAL_COMMAND_QUIESCENCE`(60초) 동안 멈춘 것
-     (`Event::CommandQuiet`, `Ended`). `Ended`는 묘비다: 그 뒤에 오는 hook은 묘비만
-     지우고 아무 턴도 닫지 않는다 — 그 사이 프롬프트가 연 턴은 그 프롬프트의
-     것이다. 한계: 제출 hook 패널에서 hook이 끝내 오지 않는 `/compact`(실패한
-     compact)는 다음 hook까지 그 패널의 슬래시 커맨드를 거절하게 둔다.
+   - `HOOK_CLOSED_LOCAL_COMMANDS`(`/compact`·`/clear`) — 턴을 열지 않는다.
+     패널은 두 모드 가운데 하나이고 섞지 않는다. **hook 모드**(제출 hook 패널,
+     §7.11)에서는 그것을 제출한 `\r`부터 lane이 커맨드를 돈다고 표시한다
+     (`Lane::command`, 시작 시각). 끝은 넷 가운데 먼저 오는 것이다: 그 claude의
+     아무 hook(자기 lifecycle hook, 제출, Stop — `Event::Hook`), 쓰인 Esc나
+     Ctrl-C, `COMMAND_LIMIT`(10분). 실패하거나 취소된 `/compact`처럼 자기 hook이
+     끝내 오지 않아도 표시는 남지 않는다. **화면 모드**(그 밖의 모든 패널,
+     lifecycle hook은 있어도 제출 hook이 없는 claude 포함)에서는 커맨드를
+     추적하지 않고, lifecycle hook은 턴을 닫지 않는다. 묘비는 어디에도 없다.
    - `HOOKLESS_LOCAL_COMMANDS`(`/model`·`/status`·`/cost`·`/help`·`/config`
-     ·`/agents`·`/mcp`·… ) — 아무 hook도 오지 않는다. 마커를 남기면 아무도
-     소비하지 않아 영구히 남고, 나중에 손으로 친 `/compact`의 정당한 close를
-     억제한다. 그래서 **마커를 남기지 않는다**.
+     ·`/agents`·`/mcp`·… ) — 아무 hook도 오지 않는다. 표시를 남기면 끝낼
+     hook이 없으니 **표시를 남기지 않는다**.
 
    목록은 의도적으로 보수적이다. 두 실패 방향이 비대칭이기 때문이다 —
    **빠뜨리면** 3층 재조정이 늦게나마 복구하지만, **잘못 넣으면**(실제로 턴을
@@ -1237,10 +1235,9 @@ codex 패널은 어떤 제출로도 옮겨지지 않는다. 그때부터:
   (`View::composing`, 패널마다) 그 위에 붙고, paste와 Enter 사이에 친 글은 함께
   제출된다. 기다릴 수 없는 send(`now_only`)는 그동안 거부한다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
   때만 쓰고, 차례가 왔을 때 바쁘면 쥐지 않고 거부한다 — 뒤의 send를 막지 않는다.
-  hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 그것을 제출한 Enter(`Note::Submit`의
-  `local`)부터 그 hook이 올 때까지, 또는 화면이 다시 쉬는 프롬프트를 보일 때까지
-  돈다 — 잃은 턴과 같은 증거다(돌다가 쉬는 프롬프트로 1초, 아무것도 돌지 않고 5초,
-  또는 20초 동안 화면이 그대로). hook 없는 것은 그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 셋뿐이다: 시작하지 않은 agent(
+  hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 hook 모드 패널에서만, 그것을
+  제출한 Enter부터 그 claude의 다음 hook, 쓰인 Esc·Ctrl-C, `COMMAND_LIMIT`(10분)
+  가운데 먼저 오는 것까지 돈다. hook 없는 것은 그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 셋뿐이다: 시작하지 않은 agent(
   `Spawning`, 또는 bracketed paste가 꺼진 claude에 Enter로 제출하는 줄)에 보낸 send는
   받아들인 때부터 `START_LIMIT`(10분)이 지나면 쓰지 않고 답하고, 사용자가 치는 패널에
   보낸 send는 그 grace가 지나기를 기다리고, 빚진 Enter는 아래 조건부 send 규칙대로
@@ -2112,21 +2109,21 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   (열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이 사라진다).
   제출 hook으로 옮긴 패널(§7.11)은 이 카운터를 쓰지 않는다: 잔량은 Stop이 아직
   보고하지 않은 caucus send다(`sends`의 `Entered` 기록).
-- **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅(`close_local_command`)은
-  **caucus가 분류해 턴을 열지 않은 경우**(lane의 `Command`가 `Running`이나 `Ended`) 턴도 패널 상태도
-  건드리지 않는다. 그러지 않으면 compact 진행 중 도착해 CLI 큐에 대기 중인 프롬프트의 턴을
-  compact 완료가 닫아버리고, watch는 그 프롬프트가 하지도 않은 작업의 **직전 턴 출력**을
-  latch해 main에 배달한다(실제 발생한 오탐). 마커가 없는 패널은 사람이 직접 친 경우로,
-  분류가 불가능해 턴이 열려 있고 Stop 훅도 오지 않으므로 이 훅이 유일한 owner다. 제출 hook
-  패널(§7.11)은 직접 친 커맨드에도 턴을 열지 않으므로 close가 아무것도 건드리지 않는다.
+- **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅
+  (`close_local_command`)은 턴도 패널 상태도 건드리지 않는다. 제출 hook 패널(§7.11)에서는
+  claude가 그 커맨드를 제출하지 않아 열린 턴이 없으므로 완료(`LocalCommandCompleted`)만
+  기록한다. 그 밖의 패널에서는 아무것도 하지 않는다: 손으로 친 커맨드가 연 턴은 Stop이
+  끝내지 않는 다른 턴처럼 화면이 닫는다(`poll_lost_turns`). 훅이 턴을 닫으면 compact 진행 중
+  도착해 CLI 큐에 대기 중인 프롬프트의 턴을 compact 완료가 닫아버리고, watch는 그 프롬프트가
+  하지도 않은 작업의 **직전 턴 출력**을 latch해 main에 배달한다(실제 발생한 오탐).
 - **Enforcement**: `WorkerWatch.settled` / `.captured`는 private 필드이고 `poll_worker_watch`만
   쓴다. `watch_ready`는 latch(`settled`)와 정체 경보 시계(`stall`)만 읽고 `self.panels`의 상태로
   재판정하지 않는다(gone 판정 제외). `stall`은 `poll_worker_watch`(패널 grid generation이 바뀌면
   재무장), `after_handoff`(경보를 넘기면 `Alarmed`), `queue_tasks`의 `fallback_secs`(창 재설정)만
   쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. lane의
-  `Command`는 `step`만 바꾼다: hook이 닫는 로컬 커맨드를 제출한 `\r`을 쓸 때 `Running`,
-  `Event::CommandHook`(`close_local_command`의 `end_local_command`)에 `None`, 제출 hook이 없는
-  패널의 `Event::CommandQuiet`(`poll_local_commands`, 60초 정지)에 `Ended`.
+  로컬 커맨드 표시는 `step`만 바꾼다: hook 모드 패널에 hook이 닫는 로컬 커맨드를 제출한
+  `\r`을 쓸 때 켜고, `Event::Hook`(그 claude의 아무 hook — `Multiplexer::hook_came`), 쓰인
+  Esc·Ctrl-C, `COMMAND_LIMIT`, 패널을 잃은 것에 끈다.
   `submit_hooked` 패널의 `\r`은 `apply_write`에서 아무것도 세지 않는다. `outstanding_prompts`의 증가는
   `note_prompt_outstanding`(`apply_write`의 `Note::Submit`과 hook-reply 형제에서만), 감소는 `consume_outstanding_prompt` 단
   하나씩이고, 비우는 것은 `reconcile_lost_turn`(유실 턴 재조정)뿐이며, 두 맵 모두

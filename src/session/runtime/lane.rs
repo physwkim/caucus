@@ -3,7 +3,7 @@
 //! Every input to a panel enters its [`Lane`] as an [`Event`]: a send
 //! (`send_keys`, `broadcast`, a task envelope, a round delivery), a
 //! `send_key`, `ctrl_c` or `select_option`, the user's keys and paste, a
-//! submit hook naming caucus's sends, and the tick that moves time on.
+//! hook of the panel's claude, and the tick that moves time on.
 //! [`step`] is the one transition: `step(lane, event, now, view)` returns the
 //! next lane, the [`Write`]s to make and the [`Answer`]s to give, from the
 //! lane, the event, the time and a [`View`] of the panel the runtime takes
@@ -36,7 +36,7 @@
 //! the line holds as it was written: its own send's, or that of the paste
 //! whose Enter it is when nothing was typed into the line since. Text left
 //! in the input, edited or not, is submitted under its marker only by the
-//! submit hook that names it ([`Event::Submitted`]).
+//! submit hook that names it ([`Event::Hook`]).
 //!
 //! **One answer.** Every input with an id MUST be answered exactly once:
 //! [`Answer::Submitted`], `Written`, `Unsubmitted`, `Refused`, `TimedOut`,
@@ -57,13 +57,13 @@
 //! **Slash commands.** A claude slash command MUST be written only to an
 //! idle claude that is running no local command and shows no chooser. When
 //! its turn comes and the claude is busy it is refused, never held, so it
-//! never holds up the sends behind it. A hook-closed local command
-//! (`/compact`, `/clear`) runs from the `\r` that submits it until one owner
-//! ends it: its hook on a panel whose hooks report its submits
-//! ([`View::hooked`]), a still screen ([`Event::CommandQuiet`]) on any other.
-//! Its hook coming after a still screen ended it closes nothing
-//! ([`Command::Ended`]). A hookless command runs while its picker or dialog
-//! is on screen.
+//! never holds up the sends behind it. On a panel whose hooks report its
+//! submits ([`View::hooked`]), a hook-closed local command (`/compact`,
+//! `/clear`) caucus submits runs from the `\r` that submits it until the
+//! first of: a hook of its claude ([`Event::Hook`]: its own, a submit, a
+//! Stop), a written Esc or Ctrl-C, or [`COMMAND_LIMIT`]. On any other panel
+//! caucus does not track it. A hookless command runs while its picker or
+//! dialog is on screen.
 //!
 //! **Prompt count.** A write counts a prompt ([`Note::Submit`]) only when it
 //! is a `\r` that submits a line known not to be empty, with no chooser on
@@ -77,7 +77,8 @@
 //! [`START_LIMIT`] after it was accepted. Once the agent has started, only
 //! an owed Enter waits: it is due [`submit_delay_for`] after its paste, and
 //! one held by a chooser or its condition is given up [`ENTER_HOLD_LIMIT`]
-//! after it was due, its text left unsubmitted. Nothing else has a clock.
+//! after it was due, its text left unsubmitted. A local command runs at most
+//! [`COMMAND_LIMIT`]. Nothing else has a clock.
 
 use super::input::Submission;
 use super::mcp::{LocalCommandKind, classify_local_slash_command};
@@ -89,6 +90,10 @@ use std::time::{Duration, Instant};
 
 /// Names an accepted input, for its one answer.
 pub(crate) type InputId = u64;
+
+/// The longest a local command caucus submitted runs: its hook may never
+/// come (it failed, or the user cancelled it), and nothing else may.
+pub(crate) const COMMAND_LIMIT: Duration = Duration::from_secs(600);
 
 /// How long a send waits for its agent to start.
 pub(crate) const START_LIMIT: Duration = Duration::from_secs(600);
@@ -171,7 +176,7 @@ pub(crate) struct View {
     pub(crate) claude: bool,
     /// The panel is `idle`.
     pub(crate) idle: bool,
-    /// Its hooks report its submits: only a hook ends its local command.
+    /// Its hooks report its submits, turns and local commands.
     pub(crate) hooked: bool,
     /// The user typed into it within the compose grace: sends wait.
     pub(crate) composing: bool,
@@ -260,15 +265,12 @@ pub(crate) enum Event {
     Paste {
         text: String,
     },
-    /// A submit hook named these marked sends.
-    Submitted {
-        sends: Vec<SendId>,
+    /// A hook of the panel's claude came: a submit naming the marked sends
+    /// it took (`submitted`), a Stop, or a lifecycle hook. Its claude is
+    /// past any local command caucus submitted.
+    Hook {
+        submitted: Vec<SendId>,
     },
-    /// The hook that closes a local command (`/compact`, `/clear`) came.
-    CommandHook,
-    /// The screen held still, since a local command was submitted, long
-    /// enough to say it is not running.
-    CommandQuiet,
     Tick,
     /// A write to the panel failed.
     Broken {
@@ -373,18 +375,9 @@ pub(crate) struct Lane {
     line: Line,
     /// Accepted inputs not yet written, in the order they came.
     queue: VecDeque<Queued>,
-    command: Command,
-}
-
-/// A hook-closed local command caucus submitted.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Command {
-    #[default]
-    None,
-    /// Submitted and not ended: slash commands wait for it.
-    Running,
-    /// Ended by a still screen: its hook, if it comes yet, closes nothing.
-    Ended,
+    /// When the hook-closed local command caucus submitted to a hooked
+    /// claude started, while it runs.
+    command: Option<Instant>,
 }
 
 /// What the input line holds.
@@ -475,8 +468,10 @@ enum KeyEffect {
     Interrupt,
     /// Puts something in the line: text, a deletion, a recalled line.
     Edit,
-    /// Moves, scrolls or escapes without changing the line.
+    /// Moves or scrolls without changing the line.
     Move,
+    /// Esc: changes no line, and cancels what claude runs.
+    Escape,
 }
 
 /// Whether a key the user types submits the input line.
@@ -508,7 +503,8 @@ fn key_effect(bytes: &[u8]) -> KeyEffect {
     }
     match bytes {
         b"\r" => KeyEffect::Submit,
-        [] | [0x1b] => KeyEffect::Move,
+        [0x1b] => KeyEffect::Escape,
+        [] => KeyEffect::Move,
         // Up and Down recall history into the line; other sequences move.
         [0x1b, b'[' | b'O', .., last] => match last {
             b'A' | b'B' => KeyEffect::Edit,
@@ -565,6 +561,7 @@ pub(crate) fn step(
         lane.lose_all(&reason, &mut out);
         return (lane, out.writes, out.answers);
     }
+    lane.command.take_if(|since| now >= *since + COMMAND_LIMIT);
     match event {
         Event::Send(send) => {
             if send.now_only && !lane.clear_ahead() {
@@ -579,7 +576,7 @@ pub(crate) fn step(
             now_only,
         } => {
             if view.chooser {
-                lane.write_key(Some(id), bytes, view, &mut out);
+                lane.write_key(Some(id), bytes, now, view, &mut out);
             } else if now_only && !lane.clear_ahead() {
                 out.answer(id, view.refused("is still taking earlier input"));
             } else {
@@ -603,15 +600,9 @@ pub(crate) fn step(
                 vec![(id, Answer::Written)],
             );
         }
-        Event::User { bytes } => lane.write_key(None, bytes, view, &mut out),
-        Event::Paste { text } => lane.user_paste(&text, view, &mut out),
-        Event::Submitted { sends } => lane.submitted(&sends, &mut out),
-        Event::CommandHook => lane.command = Command::None,
-        Event::CommandQuiet => {
-            if !view.hooked && lane.command == Command::Running {
-                lane.command = Command::Ended;
-            }
-        }
+        Event::User { bytes } => lane.write_key(None, bytes, now, view, &mut out),
+        Event::Paste { text } => lane.user_paste(&text, now, view, &mut out),
+        Event::Hook { submitted } => lane.hook(&submitted, &mut out),
         Event::Tick | Event::Broken { .. } | Event::Shutdown => {}
     }
     lane.advance(now, view, &mut out);
@@ -624,17 +615,13 @@ impl Lane {
         self.owed.is_none()
             && self.line == Line::Empty
             && self.queue.is_empty()
-            && self.command == Command::None
+            && self.command.is_none()
     }
 
-    /// Where the local command caucus submitted stands.
-    pub(crate) fn command(&self) -> Command {
-        self.command
-    }
-
-    /// Something waits on time or on the panel: a tick may write it.
+    /// Something waits on time or on the panel: a tick may write it or end
+    /// it.
     pub(crate) fn waits(&self) -> bool {
-        self.owed.is_some() || !self.queue.is_empty()
+        self.owed.is_some() || !self.queue.is_empty() || self.command.is_some()
     }
 
     /// An Enter is owed.
@@ -659,6 +646,7 @@ impl Lane {
             out.answer(queued.id(), Answer::Lost(reason.to_owned()));
         }
         self.line = Line::Empty;
+        self.command = None;
     }
 
     /// Write what is owed, in order, as far as the panel takes it now.
@@ -671,7 +659,7 @@ impl Lane {
                 match owed.held(view) {
                     None => {
                         let owed = self.owed.take().expect("checked Some");
-                        self.write_enter(owed, out);
+                        self.write_enter(owed, now, view, out);
                     }
                     Some(why) if now >= owed.due + ENTER_HOLD_LIMIT => {
                         let owed = self.owed.take().expect("checked Some");
@@ -685,7 +673,7 @@ impl Lane {
                 return;
             };
             match head {
-                Queued::Key { id, bytes } => self.write_key(Some(id), bytes, view, out),
+                Queued::Key { id, bytes } => self.write_key(Some(id), bytes, now, view, out),
                 Queued::Send { send, since } => match self.decide(&send, since, now, view) {
                     Decision::Wait => {
                         self.queue.push_front(Queued::Send { send, since });
@@ -727,14 +715,19 @@ impl Lane {
         if send.envelope && !view.envelope_ready {
             return Decision::Refuse("is not ready for a task envelope".into());
         }
-        if view.claude
-            && send.enter
-            && slash_line(&send.text)
-            && !(view.idle && self.command != Command::Running && !view.chooser)
-        {
-            return Decision::Refuse(
-                "is busy, and a slash command is written only to an idle claude".into(),
-            );
+        if view.claude && send.enter && slash_line(&send.text) {
+            if self.command.is_some() {
+                return Decision::Refuse(
+                    "is running the local command caucus submitted, and a slash command is \
+                     written only to an idle claude"
+                        .into(),
+                );
+            }
+            if !view.idle || view.chooser {
+                return Decision::Refuse(
+                    "is busy, and a slash command is written only to an idle claude".into(),
+                );
+            }
         }
         if !send.text.is_empty() && !view.chooser && matches!(self.line, Line::Left(_)) {
             return Decision::Refuse(
@@ -765,7 +758,7 @@ impl Lane {
         if text.is_empty() {
             if enter {
                 let mut done = Vec::new();
-                let notes = self.submit_line(kind, view, &mut done);
+                let notes = self.submit_line(kind, now, view, &mut done);
                 done.push((id, Answer::Submitted));
                 out.write(b"\r".to_vec(), Some(id), notes, done);
             } else {
@@ -830,13 +823,12 @@ impl Lane {
         } else if enter {
             // Typed, its `\r` with it: no paste mode to swallow it.
             let counts = !on_chooser && (prompt || self.line != Line::Empty);
-            let sends: Vec<SendId> = marker.into_iter().collect();
             if !on_chooser {
                 self.line = Line::Empty;
             }
             let mut bytes = line.into_bytes();
             bytes.push(b'\r');
-            let submit = self.submit(local, counts, None, sends);
+            let submit = self.submit(local, counts, None, marker, now, view);
             out.write(
                 bytes,
                 Some(id),
@@ -856,13 +848,19 @@ impl Lane {
         }
     }
 
-    fn write_enter(&mut self, owed: Owed, out: &mut Out) {
+    fn write_enter(&mut self, owed: Owed, now: Instant, view: &View, out: &mut Out) {
         let counts = !owed.on_chooser && (owed.prompt || self.line != Line::Empty);
-        let sends: Vec<SendId> = owed.send.filter(|_| owed.intact).into_iter().collect();
         if !owed.on_chooser {
             self.line = Line::Empty;
         }
-        let submit = self.submit(owed.local && !owed.on_chooser, counts, None, sends);
+        let submit = self.submit(
+            owed.local && !owed.on_chooser,
+            counts,
+            None,
+            owed.send.filter(|_| owed.intact),
+            now,
+            view,
+        );
         out.write(
             b"\r".to_vec(),
             Some(owed.id),
@@ -895,6 +893,7 @@ impl Lane {
     fn submit_line(
         &mut self,
         kind: Submission,
+        now: Instant,
         view: &View,
         done: &mut Vec<(InputId, Answer)>,
     ) -> Vec<Note> {
@@ -904,11 +903,11 @@ impl Lane {
             }
             return vec![Note::Answer];
         }
-        let (mut counts, mut sends, mut opened, mut local) = (false, Vec::new(), false, false);
+        let (mut counts, mut send, mut opened, mut local) = (false, None, false, false);
         if let Some(owed) = self.owed.take_if(|owed| !owed.on_chooser) {
             done.push((owed.id, Answer::Submitted));
             (counts, opened, local) = (owed.prompt, true, owed.local);
-            sends.extend(owed.send.filter(|_| owed.intact));
+            send = owed.send.filter(|_| owed.intact);
         }
         let mut opens = None;
         match std::mem::take(&mut self.line) {
@@ -923,44 +922,58 @@ impl Lane {
                 opens = (left.prompt && !opened).then_some(left.kind);
             }
         }
-        let nothing = !counts && sends.is_empty() && opens.is_none();
-        let note = self.submit(local, counts, opens, sends);
+        let nothing = !counts && send.is_none() && opens.is_none();
+        let note = self.submit(local, counts, opens, send, now, view);
         if nothing {
             return Vec::new();
         }
         vec![note]
     }
 
-    /// The note of a `\r` that submits the line, which runs the local
-    /// command it is when `local`.
+    /// The note of a `\r` that submits the line, taking the marked text
+    /// `send`; it runs the local command the line is when `local`, which a
+    /// hooked claude's hooks end.
     fn submit(
         &mut self,
         local: bool,
         counts: bool,
         opens: Option<Submission>,
-        sends: Vec<SendId>,
+        send: Option<SendId>,
+        now: Instant,
+        view: &View,
     ) -> Note {
-        if local {
-            self.command = Command::Running;
+        if local && view.hooked {
+            self.command = Some(now);
         }
         Note::Submit {
             counts,
             opens,
-            sends,
+            sends: send.into_iter().collect(),
         }
     }
 
     /// Write a key, `id` naming a `send_key` (the user's have none).
-    fn write_key(&mut self, id: Option<InputId>, bytes: Vec<u8>, view: &View, out: &mut Out) {
+    fn write_key(
+        &mut self,
+        id: Option<InputId>,
+        bytes: Vec<u8>,
+        now: Instant,
+        view: &View,
+        out: &mut Out,
+    ) {
         let mut done = Vec::new();
         let notes = match key_effect(&bytes) {
             KeyEffect::Interrupt => {
                 self.interrupt(view, out);
                 Vec::new()
             }
-            KeyEffect::Submit => self.submit_line(Submission::Work, view, &mut done),
+            KeyEffect::Submit => self.submit_line(Submission::Work, now, view, &mut done),
             KeyEffect::Edit => {
                 self.user_edits(view);
+                Vec::new()
+            }
+            KeyEffect::Escape => {
+                self.command = None;
                 Vec::new()
             }
             KeyEffect::Move => Vec::new(),
@@ -971,7 +984,7 @@ impl Lane {
         out.write(bytes, id, notes, done);
     }
 
-    fn user_paste(&mut self, text: &str, view: &View, out: &mut Out) {
+    fn user_paste(&mut self, text: &str, now: Instant, view: &View, out: &mut Out) {
         let text = if view.claude {
             crate::signal::escape_markers(text)
         } else {
@@ -979,7 +992,7 @@ impl Lane {
         };
         if !view.bracketed {
             for key in keys(text.as_bytes()) {
-                self.write_key(None, key.to_vec(), view, out);
+                self.write_key(None, key.to_vec(), now, view, out);
             }
             return;
         }
@@ -1004,8 +1017,8 @@ impl Lane {
         }
     }
 
-    /// Ctrl-C reaches the panel: it clears the line, and an owed Enter
-    /// would submit nothing.
+    /// Ctrl-C reaches the panel: it clears the line, an owed Enter would
+    /// submit nothing, and claude stops what it runs.
     fn interrupt(&mut self, view: &View, out: &mut Out) {
         if let Some(owed) = self.owed.take() {
             out.answer(
@@ -1018,14 +1031,17 @@ impl Lane {
             );
         }
         self.line = Line::Empty;
+        self.command = None;
     }
 
-    /// A submit hook named `sends`: the paste whose Enter is owed was
-    /// submitted by another key if its marker is there.
-    fn submitted(&mut self, sends: &[SendId], out: &mut Out) {
+    /// A hook of the panel's claude came: the local command caucus submitted
+    /// is over, and a submit naming the marker of the paste whose Enter is
+    /// owed took that paste, by another key.
+    fn hook(&mut self, submitted: &[SendId], out: &mut Out) {
+        self.command = None;
         if let Some(owed) = self
             .owed
-            .take_if(|owed| owed.send.is_some_and(|s| sends.contains(&s)))
+            .take_if(|owed| owed.send.is_some_and(|s| submitted.contains(&s)))
         {
             out.answer(owed.id, Answer::Submitted);
             self.line = Line::Empty;
@@ -1035,6 +1051,11 @@ impl Lane {
 
 #[cfg(test)]
 impl Lane {
+    /// When the local command caucus submitted started, while it runs.
+    pub(crate) fn command(&self) -> Option<Instant> {
+        self.command
+    }
+
     /// Make an owed Enter due `by` ago.
     pub(crate) fn owed_due_ago(&mut self, by: Duration) {
         if let Some(owed) = &mut self.owed {
@@ -1140,6 +1161,41 @@ mod tests {
             }
         }
 
+        /// The marked sends the writes name as submitted.
+        fn took(writes: &[Write]) -> Vec<SendId> {
+            writes
+                .iter()
+                .flat_map(|w| &w.notes)
+                .flat_map(|note| match note {
+                    Note::Submit { sends, .. } => sends.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
+
+        fn marker_of(writes: &[Write]) -> Option<SendId> {
+            writes
+                .iter()
+                .flat_map(|w| &w.notes)
+                .find_map(|note| match note {
+                    Note::Line { send, .. } => *send,
+                    _ => None,
+                })
+        }
+
+        /// `/compact` submitted to a hooked claude, its Enter written at `at`.
+        fn running(at: Instant, v: &View) -> Lane {
+            let (lane, _, _) = go(
+                Lane::default(),
+                Event::Send(send(1, "/compact", true)),
+                at - submit_delay_for(0),
+                v,
+            );
+            let (lane, _, _) = go(lane, Event::Tick, at, v);
+            assert_eq!(lane.command(), Some(at));
+            lane
+        }
+
         fn send(id: InputId, text: &str, enter: bool) -> Send {
             Send {
                 id,
@@ -1162,28 +1218,6 @@ mod tests {
             let (lane, writes, mut answers) = step(lane, event, now, view);
             answers.extend(writes.iter().flat_map(|w| w.done.clone()));
             (lane, writes, answers)
-        }
-
-        /// The marked sends the writes name as submitted.
-        fn took(writes: &[Write]) -> Vec<SendId> {
-            writes
-                .iter()
-                .flat_map(|w| &w.notes)
-                .flat_map(|note| match note {
-                    Note::Submit { sends, .. } => sends.clone(),
-                    _ => Vec::new(),
-                })
-                .collect()
-        }
-
-        fn marker_of(writes: &[Write]) -> Option<SendId> {
-            writes
-                .iter()
-                .flat_map(|w| &w.notes)
-                .find_map(|note| match note {
-                    Note::Line { send, .. } => *send,
-                    _ => None,
-                })
         }
 
         fn counts(write: &Write) -> bool {
@@ -1319,15 +1353,9 @@ mod tests {
         /// `/clear` is not written into `/compact`.
         #[test]
         fn a_local_command_is_refused_while_another_runs() {
-            let (t0, v) = (Instant::now(), view());
-            let (lane, _, _) = go(
-                Lane::default(),
-                Event::Send(send(1, "/compact", true)),
-                t0,
-                &v,
-            );
-            let (lane, _, _) = go(lane, Event::Tick, t0 + submit_delay_for(0), &v);
-            assert_eq!(lane.command(), Command::Running);
+            let (t0, mut v) = (Instant::now(), view());
+            v.hooked = true;
+            let lane = running(t0, &v);
             let (_, writes, answers) = go(lane, Event::Send(send(2, "/clear", true)), t0, &v);
             assert!(writes.is_empty());
             assert!(matches!(answers[..], [(2, Answer::Refused { .. })]));
@@ -1378,29 +1406,30 @@ mod tests {
             assert!(answers.is_empty(), "{answers:?}");
         }
 
-        /// A local command is marked running by the Enter that submits it:
-        /// not by its paste, nor when its Enter is given up, and by the
-        /// Enter that later submits the text left.
+        /// A local command runs from the Enter that submits it to a hooked
+        /// claude: not from its paste, nor when its Enter is given up, and
+        /// from the Enter that later submits the text left.
         #[test]
         fn a_local_command_is_marked_by_the_enter_that_submits_it() {
             let (t0, mut v) = (Instant::now(), view());
+            v.hooked = true;
             let (lane, _, _) = go(
                 Lane::default(),
                 Event::Send(send(1, "/compact", true)),
                 t0,
                 &v,
             );
-            assert_eq!(lane.command(), Command::None, "marked at its paste");
+            assert_eq!(lane.command(), None, "marked at its paste");
             v.chooser = true;
             let late = t0 + submit_delay_for(0) + ENTER_HOLD_LIMIT;
             let (lane, _, answers) = go(lane, Event::Tick, late, &v);
             assert!(matches!(answers[..], [(1, Answer::Unsubmitted(_))]));
-            assert_eq!(lane.command(), Command::None, "marked, its Enter given up");
+            assert_eq!(lane.command(), None, "marked, its Enter given up");
             v.chooser = false;
             let (lane, _, _) = go(lane, Event::Send(send(2, "", true)), late, &v);
             assert_eq!(
                 lane.command(),
-                Command::Running,
+                Some(late),
                 "not marked by the Enter that submits it"
             );
         }
@@ -1431,37 +1460,63 @@ mod tests {
             assert!(lane.is_empty());
         }
 
-        /// A local command has one owner of its end: the hook on a panel
-        /// whose hooks report its submits, a still screen on any other, and a
-        /// hook after that still screen finds it ended, not running.
+        /// Finding 1: a hooked claude's local command whose own hook never
+        /// comes still ends, by a later hook of its claude, a written Esc or
+        /// Ctrl-C, or its time limit, and slash commands go through again.
         #[test]
-        fn a_local_command_has_one_owner_of_its_end() {
+        fn a_hooked_command_without_its_hook_still_ends() {
             let (t0, mut v) = (Instant::now(), view());
-            let run = |v: &View| {
-                let (lane, _, _) = go(
-                    Lane::default(),
-                    Event::Send(send(1, "/compact", true)),
-                    t0,
-                    v,
-                );
-                let (lane, _, _) = go(lane, Event::Tick, t0 + submit_delay_for(0), v);
-                assert_eq!(lane.command(), Command::Running);
-                lane
-            };
             v.hooked = true;
-            let (lane, _, _) = go(run(&v), Event::CommandQuiet, t0, &v);
-            assert_eq!(lane.command(), Command::Running, "a hooked panel's screen");
-            let (lane, _, _) = go(lane, Event::CommandHook, t0, &v);
-            assert_eq!(lane.command(), Command::None);
+            let hook = Event::Hook {
+                submitted: Vec::new(),
+            };
+            let esc = Event::User { bytes: vec![0x1b] };
+            let ctrl_c = Event::Key {
+                id: 9,
+                bytes: vec![0x03],
+                now_only: false,
+            };
+            for end in [hook, esc, ctrl_c, Event::Interrupt { id: 9 }] {
+                let (lane, _, _) = go(running(t0, &v), end.clone(), t0, &v);
+                assert_eq!(lane.command(), None, "{end:?}");
+                assert!(lane.is_empty(), "{end:?}");
+            }
+            let lane = running(t0, &v);
+            assert!(lane.waits(), "ticked toward its limit");
+            let (lane, _, _) = go(
+                lane,
+                Event::Tick,
+                t0 + COMMAND_LIMIT - Duration::from_millis(1),
+                &v,
+            );
+            assert_eq!(lane.command(), Some(t0));
+            let (lane, writes, _) = go(
+                lane,
+                Event::Send(send(2, "/clear", true)),
+                t0 + COMMAND_LIMIT,
+                &v,
+            );
+            assert_eq!(writes.len(), 1, "written once the limit passed");
+            assert_eq!(lane.command(), None);
+        }
 
-            v.hooked = false;
-            let (lane, _, _) = go(run(&v), Event::CommandQuiet, t0, &v);
-            assert_eq!(lane.command(), Command::Ended);
-            let (lane, writes, _) = go(lane, Event::Send(send(2, "/clear", true)), t0, &v);
-            assert_eq!(writes.len(), 1, "a slash command waits on an ended one");
-            assert_eq!(lane.command(), Command::Ended);
-            let (lane, _, _) = go(lane, Event::CommandHook, t0, &v);
-            assert_eq!(lane.command(), Command::None);
+        /// Findings 2 and 3: on a panel whose hooks do not report its
+        /// submits caucus tracks no local command, so no mark of one is left
+        /// for a late hook to end or a later command's close to be swallowed
+        /// by.
+        #[test]
+        fn a_command_to_a_panel_without_submit_hooks_leaves_no_mark() {
+            let (t0, v) = (Instant::now(), view());
+            let (lane, _, _) = go(
+                Lane::default(),
+                Event::Send(send(1, "/compact", true)),
+                t0,
+                &v,
+            );
+            let (lane, writes, _) = go(lane, Event::Tick, t0 + submit_delay_for(0), &v);
+            assert_eq!(writes.len(), 1, "its Enter");
+            assert_eq!(lane.command(), None);
+            assert!(lane.is_empty(), "the lane holds nothing of it");
         }
 
         /// Finding 4: a leftover the user replaced by recalling history or
