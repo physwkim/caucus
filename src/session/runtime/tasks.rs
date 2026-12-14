@@ -2231,6 +2231,29 @@ mod tests {
             mux.shutdown();
         }
 
+        /// An instruction written into its panel is not typed again when its
+        /// task file cannot be written: the delivery is kept in memory.
+        #[tokio::test]
+        async fn an_unrecorded_delivery_is_not_typed_again() {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            let dir = mux.session.root_dir.join(crate::a2a::store::TASKS_DIR);
+            let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m));
+            mode(0o555).unwrap();
+            for _ in 0..4 {
+                mux.poll_task_delivery();
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            mode(0o755).unwrap();
+            // `cat` shows a typed line twice: the tty's echo and its copy.
+            let instruction = format!("[task {task} from user] do it");
+            assert_eq!(screen(&mut mux, worker).matches(&instruction).count(), 2);
+            mux.shutdown();
+        }
+
         /// A notice whose send failed, not only one refused, goes back to the
         /// front of its queue to be sent again.
         #[tokio::test]

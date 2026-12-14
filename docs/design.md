@@ -2021,7 +2021,9 @@ Task마다 `<session_root>/tasks/<task id>.json` 하나: A2A Task에 caucus 필�
 store가 만든 앞선 모든 Task보다 하나 크다: ms 단위인 `created_at`과 무작위 id로는 같은 ms에 만든 두
 Task의 순서를 가르지 못하므로, 지시·리마인더·보고는 이 번호로 순서를 정한다. 바꿀 때마다 임시 파일 +
 rename으로 먼저 쓰고 성공한 뒤에만 메모리를 바꾼다 — 쓰기가 실패하면 그 호출은 `failed`로 답하고
-상태는 그대로다. `caucus resume`은 이 디렉터리를 읽어 Task를 되살린다.
+상태는 그대로다. 예외는 이미 일어난 일의 표시(전달, 보고, 리마인더)다: 쓰기가 실패해도 메모리는 받아서
+같은 프로세스에서 같은 envelope을 다시 치지 않고, 파일은 그 Task의 다음 쓰기에서 따라잡는다(그 전에
+죽으면 한 번 더 갈 뿐이다). `caucus resume`은 이 디렉터리를 읽어 Task를 되살린다.
 
 패널 id는 resume과 `restart_panel`에서 바뀐다. session record의 패널 항목에 이전 패널 id를 남기고,
 resume은 패널을 다시 띄운 뒤 Task의 `tenant`·`delegator`를 새 id로 옮긴다. `restart_panel`도 같다.

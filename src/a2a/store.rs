@@ -688,14 +688,28 @@ impl TaskStore {
     /// Write `entry`, then make it the task's value. On a failed write the
     /// store is unchanged.
     fn commit(&mut self, entry: Entry) -> std::io::Result<()> {
-        let id = entry.common().id;
-        let path = self.path(id);
-        let tmp = path.with_extension("json.tmp");
-        let json = serde_json::to_vec_pretty(&TaskFile::of(&entry))?;
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &path)?;
-        self.tasks.insert(id, entry);
+        self.write_file(&entry)?;
+        self.tasks.insert(entry.common().id, entry);
         Ok(())
+    }
+
+    /// Record that something already happened to a task — an envelope was
+    /// written, a reminder sent. Memory takes it even when the file write
+    /// fails, so the deed is not done again in this process; the file
+    /// catches up on the task's next write, and a crash before that only
+    /// repeats it once.
+    fn commit_mark(&mut self, entry: Entry) -> std::io::Result<()> {
+        let written = self.write_file(&entry);
+        self.tasks.insert(entry.common().id, entry);
+        written
+    }
+
+    fn write_file(&self, entry: &Entry) -> std::io::Result<()> {
+        let path = self.path(entry.common().id);
+        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_vec_pretty(&TaskFile::of(entry))?;
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)
     }
 
     fn lookup(&self, raw: &str) -> Result<&Entry, TaskError> {
@@ -1130,7 +1144,7 @@ impl TaskStore {
         }
         let mut next = open.clone();
         next.delivered = upto;
-        self.commit(Entry::Open(next))
+        self.commit_mark(Entry::Open(next))
     }
 
     /// Open tasks assigned to `panel` that are owed a reminder: still
@@ -1165,7 +1179,7 @@ impl TaskStore {
         };
         let mut next = open.clone();
         next.reminded = next.delivered;
-        self.commit(Entry::Open(next))
+        self.commit_mark(Entry::Open(next))
     }
 
     /// Tasks a panel delegated whose latest status is settled and not yet
@@ -1211,7 +1225,7 @@ impl TaskStore {
         }
         let mut next = entry.clone();
         next.common_mut().reported = seq;
-        self.commit(next)
+        self.commit_mark(next)
     }
 
     /// Whether `panel` holds a task that has not settled: work it was
