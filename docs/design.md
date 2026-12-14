@@ -2173,7 +2173,10 @@ reply 공용), question notice, blocked-prompt notice, stranded nudge, resume no
 거부되고 다음 tick에 다시 시도한다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
 입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
 메시지)와 정착 보고는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림(취소, 리마인더)은
-메모리에만 있다 — 재시작으로 잃은 알림은 Task 자체가 다시 말해 준다. 한 패널에는 지시, 정착 보고,
+메모리에만 있다 — 세션 재시작으로 잃은 알림은 Task 자체가 다시 말해 준다. 알림은 패널이 envelope을
+받을 수 없는 동안 기다리고, `restart_panel`·resume으로 Task가 새 id로 옮겨 가면 함께 옮겨 간다(타이핑
+중이던 알림도). 새 대화로 뜬 패널에는 버린다 — 알림이 말하는 Task를 본 적이 없다. 영영 사라진 패널의
+알림도 버린다(`close_tasks_of`). 한 패널에는 지시, 정착 보고,
 알림 순으로 보낸다. 취소 알림은 맡은 패널이 그 Task를 받은 적이 있을 때만 간다.
 
 envelope은 패널 watch(§4)를 무장하지 않는다. 그 일의 결과는 Task로 돌아오므로, 같은 턴의 화면

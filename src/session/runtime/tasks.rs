@@ -56,8 +56,11 @@ struct CarriedReports {
 /// cancel to the assignee, a reminder), which live here. One envelope per
 /// panel is in flight at a time, in order.
 pub(super) struct TaskOutbox {
-    /// Notices owed each panel, oldest first. Not persisted: a notice lost
-    /// to a restart is told again by the task itself.
+    /// Notices owed each panel, oldest first, kept while it cannot take
+    /// envelopes and moved with its tasks to a new id (`rebind_tasks`).
+    /// Dropped with a panel gone for good, or for a fresh conversation, which
+    /// never saw the tasks they are about. Not persisted: a notice lost to a
+    /// session restart is told again by the task itself.
     notices: HashMap<PanelId, VecDeque<String>>,
     /// The envelope being typed into each panel and its send's answer.
     in_flight: HashMap<PanelId, InFlight>,
@@ -414,11 +417,10 @@ impl Multiplexer {
 
         let waiting: Vec<PanelId> = self.outbox.notices.keys().copied().collect();
         for panel in waiting {
-            if !self.takes_envelopes(panel) {
-                self.outbox.notices.remove(&panel);
-                continue;
-            }
-            if self.outbox.in_flight.contains_key(&panel) || !self.envelope_ready(panel) {
+            if !self.takes_envelopes(panel)
+                || self.outbox.in_flight.contains_key(&panel)
+                || !self.envelope_ready(panel)
+            {
                 continue;
             }
             let Some(text) = self
@@ -916,7 +918,20 @@ impl Multiplexer {
             // The envelope being typed into the old panel is about that
             // panel: its answer must not mark a task the new one now holds,
             // which is owed the envelope again.
-            self.outbox.in_flight.remove(&old);
+            let typing = self.outbox.in_flight.remove(&old);
+            let mut notices = self.outbox.notices.remove(&old).unwrap_or_default();
+            if resumed {
+                if let Some(InFlight {
+                    sent: Sent::Notice(text),
+                    ..
+                }) = typing
+                {
+                    notices.push_front(text);
+                }
+                let queue = self.outbox.notices.entry(new).or_default();
+                notices.extend(queue.drain(..));
+                *queue = notices;
+            }
             self.outbox_recheck();
         }
     }
@@ -940,6 +955,8 @@ impl Multiplexer {
             })
             .map(|info| info.id)
             .collect();
+        self.outbox.notices.remove(&panel);
+        self.outbox.in_flight.remove(&panel);
         let deltas = self.tasks.close_tasks_of(panel, fate, Utc::now());
         if !deltas.is_empty() {
             warn!(%panel, tasks = deltas.len(), %fate, "closed the open tasks of a gone panel");
@@ -1968,6 +1985,40 @@ mod tests {
                 screen(&mut mux, fresh).contains(&format!("[task {task} from user] do it")),
                 "typed again into the new panel"
             );
+            mux.shutdown();
+        }
+
+        /// A notice waits while its panel cannot take envelopes, moves with
+        /// its tasks to a resumed panel, is dropped for a fresh one, and is
+        /// dropped with a panel gone for good.
+        #[tokio::test]
+        async fn a_notice_follows_its_panel() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let panel = mux.panels.iter_mut().find(|p| p.id == worker).unwrap();
+            crate::panel::lifecycle::transition(panel, PanelState::Exited).unwrap();
+            mux.outbox
+                .notice(worker, "[task 1 from user] canceled".into());
+            mux.poll_task_delivery();
+            assert_eq!(mux.outbox.notices[&worker].len(), 1, "kept while exited");
+
+            let resumed = agent(&mut mux, "worker");
+            mux.rebind_tasks(Some(worker), resumed, true);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(screen(&mut mux, resumed).contains("[task 1 from user] canceled"));
+
+            mux.outbox
+                .notice(resumed, "[task 2 from user] canceled".into());
+            let fresh = agent(&mut mux, "worker");
+            mux.rebind_tasks(Some(resumed), fresh, false);
+            assert!(!mux.outbox.notices.contains_key(&fresh), "fresh: dropped");
+
+            mux.outbox
+                .notice(fresh, "[task 3 from user] canceled".into());
+            mux.close_tasks_of(fresh, "was killed");
+            assert!(!mux.outbox.notices.contains_key(&fresh), "gone: dropped");
             mux.shutdown();
         }
 
