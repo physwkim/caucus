@@ -144,7 +144,7 @@ pub enum PtyError {
     WriterFull,
 }
 
-/// When the writes that hold a `\r` reached a PTY, on this machine's
+/// When the writes that hold a `\r` began to reach a PTY, on this machine's
 /// monotonic clock ([`crate::signal::mono_ns`]): the machine a panel runs on
 /// tells by them whether a hook fired after an Enter, comparing times only
 /// of its own.
@@ -317,13 +317,15 @@ impl LocalPty {
             .name("caucus-pty-writer".to_string())
             .spawn(move || {
                 while let Ok((chunk, end)) = writer_rx.recv() {
-                    if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
-                        break;
-                    }
+                    // Logged before it is written, so no hook it causes can
+                    // fire, nor anyone ask, before the log holds it.
                     if chunk.contains(&b'\r')
                         && let Ok(mut log) = log.lock()
                     {
                         log.record(end, crate::signal::mono_ns());
+                    }
+                    if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
+                        break;
                     }
                 }
             })
@@ -678,6 +680,41 @@ mod tests {
         assert_eq!(log.before(50), None, "older than the log keeps");
     }
     use std::time::{Duration, Instant};
+
+    /// An Enter is in the log as soon as its write begins: one held up by a
+    /// child that reads nothing yet is there all the while.
+    #[test]
+    fn an_enter_is_logged_before_its_write() {
+        let size = 1 << 20;
+        let mut cmd = PtyCommand::new("/bin/sh");
+        cmd.args = vec![
+            "-c".into(),
+            format!(
+                "stty raw -echo; echo ready; sleep 1; head -c {} >/dev/null; echo drained",
+                size + 1
+            )
+            .into(),
+        ];
+        let mut pty = Pty::spawn(&cmd, 80, 24).unwrap();
+        drain_until(&mut pty, "ready");
+        let mut chunk = vec![b'a'; size];
+        chunk.push(b'\r');
+        pty.write(&chunk).unwrap();
+        let end = chunk.len() as u64;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let logged = loop {
+            if pty.entered_before(crate::signal::mono_ns()) == Some(end) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drain_until(&mut pty, "drained");
+        pty.kill().unwrap();
+        assert!(logged, "not logged while its write waits");
+    }
 
     #[test]
     fn pty_command_constructor() {

@@ -673,7 +673,7 @@ attachment의 marker 줄에서. 하나도 없거나 읽지 못했으면 필드�
 `fired_ns`: hook이 발화한 때, 그 머신의 monotonic clock(`signal::mono_ns`) 나노초 —
 `caucus signal post`가 무엇을 읽기 전에 찍는다. 그 머신에서만 비교하고, 시각을 다른
 머신으로 옮기지 않는다. 패널이 도는 머신의 PTY writer는 `\r`을 실은 쓰기마다 그 쓰기가
-끝난 입력 offset(spawn부터 센 바이트)과 쓴 시각을 같은 clock으로 찍어 두고
+끝난 입력 offset(spawn부터 센 바이트)과 쓰기 직전의 시각을 같은 clock으로 찍어 두고
 (`pty::EnterLog`), 신호가 오면 그 머신이 `fired_ns` 전에 쓴 마지막 Enter의 offset을
 답한다(`entered`). 로컬 패널은 main이 `ingest_signal`에서, 서브호스트 패널은 그 daemon이
 신호를 받을 때 정해 `DaemonFrame::Signal.entered`(링크 프로토콜 9)로 보낸다. main은
