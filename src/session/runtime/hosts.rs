@@ -1332,6 +1332,7 @@ mod tests {
             claude_session_id: Some("conv-1".into()),
             host: Some("box".into()),
             agent_id: Some(AgentId::new()),
+            panel_id: None,
         };
         mux.link_hosts(
             vec![socket_host("box", tmp.path().join("absent.sock"))],

@@ -794,10 +794,15 @@ impl TaskStore {
         Ok(delta)
     }
 
-    /// Fail every open task assigned to `panel`, which was killed: its
-    /// delegator must not wait for it forever. A task whose write fails stays
-    /// open and is logged.
-    pub fn fail_assigned_to(&mut self, panel: PanelId, now: DateTime<Utc>) -> Vec<Delta> {
+    /// Fail every open task assigned to `panel`, which is gone for good
+    /// (`why`): its delegator must not wait for it forever. A task whose
+    /// write fails stays open and is logged.
+    pub fn fail_assigned_to(
+        &mut self,
+        panel: PanelId,
+        why: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<Delta> {
         let now = wire_time(now);
         let open: Vec<OpenTask> = self
             .tasks
@@ -815,9 +820,7 @@ impl TaskStore {
                 context_id: Some(task.common.context_id.clone()),
                 task_id: Some(task.common.id.to_string()),
                 role: Role::Agent,
-                parts: vec![Part::text(format!(
-                    "caucus: the assignee panel {panel} was killed"
-                ))],
+                parts: vec![Part::text(format!("caucus: {why}"))],
                 metadata: None,
                 extensions: Vec::new(),
                 reference_task_ids: Vec::new(),
@@ -1500,7 +1503,9 @@ mod tests {
         let open = f.create();
         let closed = f.create();
         f.report(&closed, Report::Completed).unwrap();
-        let deltas = f.store.fail_assigned_to(f.worker, Utc::now());
+        let deltas =
+            f.store
+                .fail_assigned_to(f.worker, "the assignee panel was killed", Utc::now());
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].by, Actor::Caucus);
         assert_eq!(f.state(&open), TaskState::Failed);

@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use crate::a2a::store::TaskStore;
 use crate::agent::manifest::AgentManifest;
 use crate::config::Config;
 use crate::input::FocusRouter;
@@ -40,6 +41,7 @@ mod rounds;
 mod scroll;
 mod spawn;
 mod spawn_async;
+mod tasks;
 mod unbound;
 mod wait;
 
@@ -320,6 +322,10 @@ pub struct Multiplexer {
     /// The `subscribe_events` feed: the `list_panels` rows last published and
     /// their `seq` ([`Multiplexer::publish_panel_events`]).
     events: EventFeed,
+    /// Every A2A task of the session — their single owner and writer
+    /// (Invariant I-11). Changed only through [`Multiplexer::apply_task_delta`]'s
+    /// callers, which hand it each [`crate::a2a::store::Delta`].
+    tasks: TaskStore,
     /// Links to the `hosts.toml` sub-hosts ([`Multiplexer::connect_hosts`]).
     hosts: hosts::Hosts,
 }
@@ -404,6 +410,8 @@ impl Multiplexer {
         std::fs::create_dir_all(session.root_dir.join("agents"))
             .with_context(|| format!("create {}", session.root_dir.display()))?;
         std::fs::create_dir_all(session.root_dir.join("panels"))?;
+        let tasks = TaskStore::open(&session.root_dir)
+            .with_context(|| format!("open the task store under {}", session.root_dir.display()))?;
 
         let sock_path = socket_path(&session);
         let signal_server = SignalServer::bind(&sock_path)
@@ -469,6 +477,7 @@ impl Multiplexer {
                 unbound_unclaimed: HashSet::new(),
                 clearing: HashSet::new(),
                 events,
+                tasks,
                 hosts: hosts::Hosts::new(),
             },
             signal_server,

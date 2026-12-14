@@ -1959,7 +1959,7 @@ SUBMITTED ──► WORKING ⇄ INPUT_REQUIRED / AUTH_REQUIRED          (맡은 
 열린 상태 ──► COMPLETED / FAILED / REJECTED                     (맡은 패널이 보고)
 INPUT_REQUIRED ──► WORKING                                      (맡긴 쪽·사용자의 답장)
 열린 상태 ──► CANCELED                                          (맡긴 쪽·사용자)
-열린 상태 ──► FAILED                                            (caucus: 맡은 패널이 kill됨)
+열린 상태 ──► FAILED                                 (caucus: 맡은 패널이 kill되거나 되살지 못함)
 ```
 
 | 주체 | 연산 | 결과 |
@@ -1968,7 +1968,7 @@ INPUT_REQUIRED ──► WORKING                                      (맡긴 �
 | 맡은 패널 | `task_update` | 열린 상태에서 WORKING·INPUT_REQUIRED·AUTH_REQUIRED·COMPLETED·FAILED·REJECTED로. 같은 열린 상태를 다시 보고하면 진행 메시지다 |
 | 맡긴 쪽·사용자 | 이어지는 메시지 (`SendMessage`, `taskId`) | INPUT_REQUIRED는 WORKING으로. 다른 열린 상태는 그대로 두고 메시지만 전달 |
 | 맡긴 쪽·사용자 | `CancelTask` | CANCELED |
-| caucus | 맡은 패널을 kill | FAILED, 상태 메시지 "assignee panel was killed" |
+| caucus | 맡은 패널이 kill됨, restart·resume에서 되살지 못함 | FAILED, 상태 메시지 `caucus: <이유>` |
 
 끝난 상태는 최종이고, 불법 전이는 API 모양이 막는다(I-11의 `Open`/`Closed`, `Report`).
 
@@ -1987,7 +1987,8 @@ rename으로 먼저 쓰고 성공한 뒤에만 메모리를 바꾼다 — 쓰기
 
 패널 id는 resume과 `restart_panel`에서 바뀐다. session record의 패널 항목에 이전 패널 id를 남기고,
 resume은 패널을 다시 띄운 뒤 Task의 `tenant`·`delegator`를 새 id로 옮긴다. `restart_panel`도 같다.
-kill된 패널에 맡겨진 열린 Task는 FAILED가 된다 — 맡긴 쪽이 영원히 기다리지 않게. 패널이 `Exited`가
+kill된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에 맡겨진 열린 Task는 FAILED가 된다 — 맡긴
+쪽이 영원히 기다리지 않게. 세션 종료(shutdown)는 Task를 그대로 둔다. 패널이 `Exited`가
 된 것만으로는 바꾸지 않는다: `restart_panel`이 되살릴 수 있다.
 
 ### 13.4 바인딩: 제어 소켓 위의 A2A
@@ -2090,7 +2091,7 @@ Task가 바뀌면 그 순간 `subscribe_events` 피드에 한 줄이 나간다. 
 ← {…"update":{"artifactUpdate":{"taskId":"…","contextId":"…","artifact":{…},"lastChunk":true}}}
 ```
 
-`update`는 A2A `StreamResponse`이고 `by`는 그 변화를 일으킨 주체다(`caucus`는 kill 처리). 디스크에
+`update`는 A2A `StreamResponse`이고 `by`는 그 변화를 일으킨 주체다(`caucus`는 kill·되살리기 실패 처리). 디스크에
 쓰인 변화만 나간다. 구독 전 변화는 재생하지 않는다: 다시 붙는 구독자는 먼저 구독하고 그다음
 `ListTasks{statusTimestampAfter}`로 놓친 Task를 읽는다.
 

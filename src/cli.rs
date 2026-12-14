@@ -1197,6 +1197,7 @@ mod tests {
                 claude_session_id: Some("conv-1".into()),
                 host: None,
                 agent_id: None,
+                panel_id: None,
             }],
             role_counts: std::collections::HashMap::new(),
         };

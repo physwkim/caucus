@@ -8,6 +8,9 @@
 //! [`PanelEvent::PanelRemoved`]. Events are latest-value, so a client that
 //! applies them in `seq` order over its snapshot holds the current rows.
 //!
+//! Task changes ride the same feed as [`PanelEvent::Task`], one event per
+//! change rather than latest-value (`docs/design.md` §13.6).
+//!
 //! Every event takes the next `seq`. The broadcast ring keeps the last
 //! [`EVENT_RING`] events; a subscriber that falls further behind cannot be
 //! caught up and is cut off with `events_lost`, after which it subscribes
@@ -17,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use super::PanelSummary;
+use crate::a2a::model::StreamResponse;
+use crate::a2a::store::Actor;
 use crate::session::id::PanelId;
 
 /// Events a subscriber may fall behind by before it is cut off.
@@ -30,13 +35,22 @@ pub enum PanelEvent {
     PanelUpdated { seq: u64, panel: Box<PanelSummary> },
     /// The panel is gone from the rows.
     PanelRemoved { seq: u64, panel_id: PanelId },
+    /// One change to a task assigned to `tenant`, made by `by`.
+    Task {
+        seq: u64,
+        tenant: PanelId,
+        by: Actor,
+        update: Box<StreamResponse>,
+    },
 }
 
 impl PanelEvent {
     /// This event's position in the feed.
     pub fn seq(&self) -> u64 {
         match self {
-            Self::PanelUpdated { seq, .. } | Self::PanelRemoved { seq, .. } => *seq,
+            Self::PanelUpdated { seq, .. }
+            | Self::PanelRemoved { seq, .. }
+            | Self::Task { seq, .. } => *seq,
         }
     }
 }
@@ -117,6 +131,20 @@ impl EventFeed {
             });
         }
         self.rows = rows;
+    }
+
+    /// Publish one task change, one event per stream item, whether or not
+    /// anyone is subscribed (the `seq` still advances).
+    pub fn publish_task(&mut self, tenant: PanelId, by: Actor, updates: &[StreamResponse]) {
+        for update in updates {
+            self.seq += 1;
+            self.send(PanelEvent::Task {
+                seq: self.seq,
+                tenant,
+                by,
+                update: Box::new(update.clone()),
+            });
+        }
     }
 
     /// The `seq` of the last event and the rows as of that event.
@@ -234,5 +262,40 @@ mod tests {
         let back: PanelEvent =
             serde_json::from_value(serde_json::to_value(&updated).unwrap()).unwrap();
         assert_eq!(back, updated);
+    }
+
+    /// A task change is one `task` event per stream item, numbered in the
+    /// panel rows' sequence, with `by` as a plain string.
+    #[test]
+    fn task_events_share_the_sequence() {
+        use crate::a2a::model::{Part, Role};
+        let mut feed = EventFeed::new();
+        let mut rx = feed.subscriber().subscribe();
+        let a = PanelId::new();
+        feed.publish(vec![row(a, "idle")]);
+        let message = |text: &str| {
+            StreamResponse::Message(Box::new(crate::a2a::model::Message {
+                message_id: text.into(),
+                context_id: None,
+                task_id: Some("t".into()),
+                role: Role::User,
+                parts: vec![Part::text(text)],
+                metadata: None,
+                extensions: Vec::new(),
+                reference_task_ids: Vec::new(),
+            }))
+        };
+        feed.publish_task(a, Actor::User, &[message("one"), message("two")]);
+        let events: Vec<PanelEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(
+            events.iter().map(PanelEvent::seq).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        let value = serde_json::to_value(&events[1]).unwrap();
+        assert_eq!(value["type"], "task");
+        assert_eq!(value["tenant"], a.to_string());
+        assert_eq!(value["by"], "user");
+        assert_eq!(value["update"]["message"]["messageId"], "one");
+        assert_eq!(feed.snapshot().0, 3);
     }
 }

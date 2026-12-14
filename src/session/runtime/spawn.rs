@@ -451,6 +451,7 @@ impl Multiplexer {
         }
         let detached = self.detach_panel(panel_id)?;
         self.retire_worktree(&detached);
+        self.fail_tasks_of(panel_id, "the assignee panel was killed");
         Ok(())
     }
 
@@ -595,9 +596,11 @@ impl Multiplexer {
                 // as a kill — directory reclaimed, branch + commits kept), then
                 // surface the spawn failure.
                 self.retire_worktree(&orphan);
+                self.fail_tasks_of(panel_id, "the assignee panel could not be restarted");
                 return Err(err);
             }
         };
+        self.rebind_tasks(Some(panel_id), new_id);
         // The worktree goes on under a new agent; the turns the old one left
         // unrecorded are still its own.
         if let (Some(host), Some(branch)) = (orphan.host, orphan.worktree_branch) {

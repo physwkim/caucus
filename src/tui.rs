@@ -473,6 +473,7 @@ fn spawn_fresh_roster(
 /// a sub-host comes back once its host connects. The layout mode is restored
 /// last.
 fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
+    const NOT_RESTORED: &str = "the assignee panel could not be restored on resume";
     let bin = caucus_bin();
     let mut panels = record.panels.clone();
     panels.sort_by_key(|p| p.order_index);
@@ -524,6 +525,9 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
                                     role = %panel.role, error = %format!("{e2}"),
                                     "could not create a fresh worktree — skipping this panel to preserve isolation"
                                 );
+                                if let Some(old) = panel.panel_id {
+                                    mux.fail_tasks_of(old, NOT_RESTORED);
+                                }
                                 continue;
                             }
                         }
@@ -555,11 +559,18 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
                 None,
             )
         };
-        if let Err(err) = result {
-            warn!(
-                role = %panel.role, error = %format!("{err:#}"),
-                "skipping panel on resume"
-            );
+        match result {
+            // The panel's id is new: its tasks follow it.
+            Ok(new) => mux.rebind_tasks(panel.panel_id, new),
+            Err(err) => {
+                warn!(
+                    role = %panel.role, error = %format!("{err:#}"),
+                    "skipping panel on resume"
+                );
+                if let Some(old) = panel.panel_id {
+                    mux.fail_tasks_of(old, NOT_RESTORED);
+                }
+            }
         }
     }
 
@@ -1061,6 +1072,7 @@ mod tests {
             claude_session_id: None,
             host: None,
             agent_id: None,
+            panel_id: None,
         }
     }
 

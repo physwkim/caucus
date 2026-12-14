@@ -6,7 +6,7 @@ use tracing::warn;
 
 impl Multiplexer {
     /// Build a [`SessionRecord`](crate::session::record::SessionRecord) from the live panels + manifests.
-    fn build_record(&self) -> crate::session::record::SessionRecord {
+    pub(super) fn build_record(&self) -> crate::session::record::SessionRecord {
         use crate::session::record::{PanelRecord, SessionRecord};
         let mut panels: Vec<PanelRecord> = self
             .panels
@@ -25,6 +25,7 @@ impl Multiplexer {
                         .and_then(|m| m.resumable_session_id().map(str::to_string)),
                     host: panel.pty.host().map(str::to_string),
                     agent_id: Some(panel.agent_id),
+                    panel_id: Some(panel.id),
                 }
             })
             .collect();

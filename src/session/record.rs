@@ -18,7 +18,7 @@ use tracing::warn;
 use crate::render::LayoutMode;
 use crate::role::spec::AgentCli;
 
-use super::id::{AgentId, SessionId};
+use super::id::{AgentId, PanelId, SessionId};
 
 /// File name of the session record under a session root.
 pub const SESSION_RECORD_FILE: &str = "session.json";
@@ -56,6 +56,11 @@ pub struct PanelRecord {
     /// through it, to re-adopt the panel if its host still runs it.
     #[serde(default)]
     pub agent_id: Option<AgentId>,
+    /// The panel's id when the record was written. Panel ids are fresh on
+    /// every launch, so resume moves the panel's tasks from this id to the
+    /// new one (`docs/design.md` §13.3).
+    #[serde(default)]
+    pub panel_id: Option<PanelId>,
 }
 
 impl PanelRecord {
@@ -210,6 +215,7 @@ mod tests {
                     claude_session_id: Some("conv-abc".into()),
                     host: None,
                     agent_id: None,
+                    panel_id: None,
                 },
                 PanelRecord {
                     role: "backend".into(),
@@ -221,6 +227,7 @@ mod tests {
                     claude_session_id: None,
                     host: Some("build-1".into()),
                     agent_id: Some(AgentId::new()),
+                    panel_id: None,
                 },
             ],
             role_counts: std::collections::HashMap::from([("backend".to_string(), 2)]),
