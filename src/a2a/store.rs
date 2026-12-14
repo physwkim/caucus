@@ -228,9 +228,19 @@ struct Common {
     /// The `status_seq` of the last status the delegator was told of.
     /// caucus bookkeeping, not task state: written on closed tasks too.
     reported: u64,
+    /// One more than every task this store created before it: the creation
+    /// order `created_at` cannot give within a millisecond. 0 on a task from
+    /// before it was kept, which sorts first, as it is older.
+    created_seq: u64,
 }
 
 impl Common {
+    /// Creation order: `created_seq`, then `created_at` and the id for tasks
+    /// from before `created_seq` was kept.
+    fn creation_order(&self) -> (u64, DateTime<Utc>, TaskId) {
+        (self.created_seq, self.created_at, self.id)
+    }
+
     /// Re-address the task after its panel came back under a new id (resume,
     /// restart). Touches the panel ids only — never the A2A task.
     fn rebind(&mut self, old: PanelId, new: PanelId) -> bool {
@@ -500,6 +510,8 @@ struct TaskFile {
     status_seq: u64,
     #[serde(default)]
     reported: u64,
+    #[serde(default)]
+    created_seq: u64,
 }
 
 impl TaskFile {
@@ -518,6 +530,7 @@ impl TaskFile {
             reminded,
             status_seq: c.status_seq,
             reported: c.reported,
+            created_seq: c.created_seq,
         }
     }
 
@@ -539,6 +552,7 @@ impl TaskFile {
             artifacts: self.task.artifacts.unwrap_or_default(),
             status_seq: self.status_seq,
             reported: self.reported,
+            created_seq: self.created_seq,
         };
         let open = |state| {
             Ok(Entry::Open(OpenTask {
@@ -573,6 +587,8 @@ impl TaskFile {
 pub struct TaskStore {
     dir: PathBuf,
     tasks: HashMap<TaskId, Entry>,
+    /// The `created_seq` the next task gets.
+    next_created: u64,
 }
 
 impl TaskStore {
@@ -599,7 +615,17 @@ impl TaskStore {
                 Err(err) => warn!(path = %path.display(), %err, "skipping unreadable task file"),
             }
         }
-        Ok(Self { dir, tasks })
+        let next_created = tasks
+            .values()
+            .map(|e| e.common().created_seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        Ok(Self {
+            dir,
+            tasks,
+            next_created,
+        })
     }
 
     fn path(&self, id: TaskId) -> PathBuf {
@@ -670,11 +696,13 @@ impl TaskStore {
                 artifacts: Vec::new(),
                 status_seq: 0,
                 reported: 0,
+                created_seq: self.next_created,
             },
             state: OpenState::Submitted,
             delivered: 0,
             reminded: 0,
         });
+        self.next_created += 1;
         let task = entry.info().task;
         self.commit(entry)?;
         Ok(Delta {
@@ -995,7 +1023,7 @@ impl TaskStore {
                 Entry::Closed(_) => None,
             })
             .collect();
-        open.sort_by_key(|t| (t.common.created_at, t.common.id));
+        open.sort_by_key(|t| t.common.creation_order());
         let mut out = Vec::new();
         for t in open {
             for (i, message) in t.common.instructions().enumerate().skip(t.delivered) {
@@ -1046,7 +1074,7 @@ impl TaskStore {
                 _ => None,
             })
             .collect();
-        owed.sort_by_key(|t| (t.common.created_at, t.common.id));
+        owed.sort_by_key(|t| t.common.creation_order());
         owed.into_iter().map(|t| t.common.id).collect()
     }
 
@@ -1065,7 +1093,7 @@ impl TaskStore {
     /// reported to that panel, oldest status first. The user's tasks are
     /// told by the event feed, so they are never owed.
     pub fn owed_reports(&self) -> Vec<TaskInfo> {
-        let mut owed: Vec<TaskInfo> = self
+        let mut owed: Vec<&Entry> = self
             .tasks
             .values()
             .filter(|e| {
@@ -1074,10 +1102,9 @@ impl TaskStore {
                     && e.state().is_settled()
                     && c.reported != c.status_seq
             })
-            .map(Entry::info)
             .collect();
-        owed.sort_by_key(|t| (t.status_at, t.id));
-        owed
+        owed.sort_by_key(|e| (e.common().status_at, e.common().creation_order()));
+        owed.into_iter().map(Entry::info).collect()
     }
 
     /// Open tasks `delegator` delegated that have not settled — still in
@@ -1846,6 +1873,33 @@ mod tests {
         f.report(&id, Report::Working).unwrap();
         assert!(f.store.has_running_assigned_to(f.worker));
         assert!(f.store.has_running_delegated_by(f.main));
+    }
+
+    /// Tasks created in one millisecond are sent in the order they were
+    /// created, whatever their random ids, and keep it across a reopen.
+    #[test]
+    fn tasks_of_one_millisecond_keep_their_creation_order() {
+        let mut f = fixture();
+        let now = Utc::now();
+        let created: Vec<TaskId> = (0..20)
+            .map(|_| {
+                f.store
+                    .create(f.worker, Principal::Panel(f.main), msg("do it"), now)
+                    .unwrap()
+                    .task_id
+            })
+            .collect();
+        let order = |store: &TaskStore| -> Vec<TaskId> {
+            store.undelivered().iter().map(|u| u.task_id).collect()
+        };
+        assert_eq!(order(&f.store), created);
+        let mut again = TaskStore::open(f._tmp.path()).unwrap();
+        assert_eq!(order(&again), created, "reopened");
+        let next = again
+            .create(f.worker, Principal::Panel(f.main), msg("later"), now)
+            .unwrap()
+            .task_id;
+        assert_eq!(order(&again).last(), Some(&next), "after every older one");
     }
 
     /// A cancel is owed to the delegator as a report only when someone else

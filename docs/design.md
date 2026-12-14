@@ -2017,7 +2017,9 @@ INPUT_REQUIRED ──► WORKING                                      (맡긴 �
 ### 13.3 저장
 
 Task마다 `<session_root>/tasks/<task id>.json` 하나: A2A Task에 caucus 필드(`tenant` = 맡은 패널,
-`delegator` = 패널 id 또는 `user`, 전달·리마인더 표시)를 더한 것이다. 바꿀 때마다 임시 파일 +
+`delegator` = 패널 id 또는 `user`, 전달·리마인더 표시, 생성 번호 `createdSeq`)를 더한 것이다. 생성 번호는
+store가 만든 앞선 모든 Task보다 하나 크다: ms 단위인 `created_at`과 무작위 id로는 같은 ms에 만든 두
+Task의 순서를 가르지 못하므로, 지시·리마인더·보고는 이 번호로 순서를 정한다. 바꿀 때마다 임시 파일 +
 rename으로 먼저 쓰고 성공한 뒤에만 메모리를 바꾼다 — 쓰기가 실패하면 그 호출은 `failed`로 답하고
 상태는 그대로다. `caucus resume`은 이 디렉터리를 읽어 Task를 되살린다.
 
