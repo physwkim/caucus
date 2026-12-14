@@ -1444,6 +1444,48 @@ mod tests {
         daemon.stop().await;
     }
 
+    /// On resume, a sub-host claude panel whose host connects without
+    /// caucus's hooks is not started, failed or dropped: it waits, still in
+    /// the session record, as for its host.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sub_host_claude_waits_for_its_hosts_hooks_on_resume() {
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let there = host_tmp.path().join("checkout");
+        init_repo(tmp.path());
+        init_repo(&there);
+        let paths = crate::host::HostPaths {
+            claude_dir: Some(host_tmp.path().join("bare-claude-config")),
+            ..test_paths(&host_tmp)
+        };
+        let mut daemon = TestDaemon::start(&paths).await;
+        let mut gone = mux(&tmp);
+        gone.connect_host(HostConfig {
+            dir: there,
+            ..socket_host("box", paths.control_sock.clone())
+        });
+        until("box to connect", || gone.remote_target("box").is_ok()).await;
+        let host = gone.hosts.links[0].host.clone();
+        push_remote_lane(&mut gone, "box", None);
+        gone.shutdown();
+        gone.close_hosts().await;
+
+        let (mut back, record) = resume(gone, &tmp);
+        back.link_hosts(vec![host], vec![record.panels[0].clone()]);
+        until("box to connect", || back.remote_target("box").is_ok()).await;
+        for _ in 0..3 {
+            back.poll_host_restores();
+        }
+        assert_eq!(back.hosts.restores.len(), 1);
+        assert!(back.panels.is_empty());
+        let recorded = SessionRecord::read(&back.session.root_dir).unwrap();
+        assert_eq!(recorded.panels.len(), 1);
+
+        back.shutdown();
+        back.close_hosts().await;
+        daemon.stop().await;
+    }
+
     /// A sub-host panel whose host is not back by shutdown stays in the
     /// session record for the next resume; one whose host left `hosts.toml`
     /// does not.

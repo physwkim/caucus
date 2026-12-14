@@ -90,6 +90,8 @@ impl Orphan {
 pub(crate) struct Relaunch {
     pub(crate) agent_cli: Option<AgentCli>,
     pub(crate) model: Option<String>,
+    /// It runs claude, which starts only where caucus's hooks are installed.
+    pub(crate) claude: bool,
     /// The conversation it continues. Only claude resumes one: on any other
     /// backend the panel starts fresh, and is owed what it was sent.
     pub(crate) resume: Option<String>,
@@ -284,22 +286,10 @@ impl Multiplexer {
 
         // A claude runs in Hook mode for life: its hooks must report its
         // submits, turns and local commands from its first byte.
-        if agent_cli.unwrap_or(spec.agent_cli) == AgentCli::Claude {
-            let hooks = match &remote {
-                None => self
-                    .claude_dir
-                    .as_deref()
-                    .ok_or_else(|| "$HOME is not set".to_owned())
-                    .and_then(crate::hook::check_installed),
-                Some(target) => target
-                    .info
-                    .claude_hooks
-                    .clone()
-                    .map_err(|why| format!("on host {}: {why}", target.info.hostname)),
-            };
-            if let Err(why) = hooks {
-                anyhow::bail!("cannot start claude for role '{role}': {why}");
-            }
+        if agent_cli.unwrap_or(spec.agent_cli) == AgentCli::Claude
+            && let Err(why) = self.claude_hooks(remote.as_ref())
+        {
+            anyhow::bail!("cannot start claude for role '{role}': {why}");
         }
 
         let count = self.role_counts.entry(role.to_string()).or_insert(0);
@@ -743,10 +733,51 @@ impl Multiplexer {
             (Some(agent_cli), model)
         };
         let backend = agent_cli.or_else(|| self.config.roles.get(role).ok().map(|s| s.agent_cli));
+        let claude = backend == Some(AgentCli::Claude);
         Relaunch {
             agent_cli,
             model,
-            resume: conversation.filter(|_| backend == Some(AgentCli::Claude)),
+            claude,
+            resume: conversation.filter(|_| claude),
+        }
+    }
+
+    /// Whether caucus's hooks are installed where a claude would start: on
+    /// this machine, or on `remote` as its daemon reported.
+    pub(super) fn claude_hooks(
+        &self,
+        remote: Option<&super::hosts::RemoteTarget>,
+    ) -> Result<(), String> {
+        match remote {
+            None => self
+                .claude_dir
+                .as_deref()
+                .ok_or_else(|| "$HOME is not set".to_owned())
+                .and_then(crate::hook::check_installed),
+            Some(target) => target
+                .info
+                .claude_hooks
+                .clone()
+                .map_err(|why| format!("on host {}: {why}", target.info.hostname)),
+        }
+    }
+
+    /// On a resume, before anything is restored: whether every claude
+    /// `record` brings back on this machine can start. A sub-host's are
+    /// checked when its host connects ([`Multiplexer::poll_host_restores`]).
+    pub(crate) fn check_resume_hooks(
+        &self,
+        record: &crate::session::record::SessionRecord,
+    ) -> Result<(), String> {
+        let claude = record
+            .panels
+            .iter()
+            .filter(|p| p.host.is_none())
+            .any(|p| self.relaunch_plan(&p.role, p.agent_cli, None, None).claude);
+        if claude {
+            self.claude_hooks(None)
+        } else {
+            Ok(())
         }
     }
 

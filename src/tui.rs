@@ -502,6 +502,11 @@ fn spawn_fresh_roster(
 /// last.
 fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
     const NOT_RESTORED: &str = "could not be restored on resume";
+    // Checked once, before anything is restored: a missing hook refuses the
+    // resume rather than failing its claude panels one by one.
+    if let Err(why) = mux.check_resume_hooks(record) {
+        bail!("cannot resume session {}: {why}", record.id);
+    }
     let bin = caucus_bin();
     mux.undo_unconfirmed_rebinds(record);
     let mut panels = record.panels.clone();
@@ -1107,6 +1112,46 @@ fn status_line(mux: &Multiplexer) -> String {
 mod tests {
     use super::*;
     use crate::session::record::PanelRecord;
+
+    /// A resume that would start a claude where caucus's hooks are missing
+    /// is refused with how to install them, before anything is restored:
+    /// no panel is started and the session record is left as it was.
+    #[tokio::test]
+    async fn a_resume_without_claude_hooks_restores_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut mux = crate::session::runtime::test_support::mux(&tmp);
+        crate::session::runtime::test_support::without_claude_hooks(&mut mux, &tmp);
+        let panel = |role: &str, agent_cli, order_index| PanelRecord {
+            role: role.into(),
+            agent_cli,
+            model: None,
+            order_index,
+            is_main: order_index == 0,
+            worktree_branch: None,
+            claude_session_id: None,
+            host: None,
+            agent_id: None,
+            panel_id: Some(crate::session::id::PanelId::new()),
+        };
+        let record = SessionRecord {
+            id: crate::session::SessionId::new(),
+            topic: "t".into(),
+            repo_path: tmp.path().to_path_buf(),
+            created_at: chrono::Utc::now(),
+            layout_mode: crate::render::LayoutMode::Tiled,
+            panels: vec![
+                panel("main", crate::role::spec::AgentCli::Codex, 0),
+                panel("worker", crate::role::spec::AgentCli::Claude, 1),
+            ],
+            role_counts: std::collections::HashMap::new(),
+            roles_file: None,
+            control_sock: None,
+        };
+        let err = restore_roster(&mut mux, &record).unwrap_err().to_string();
+        assert!(err.contains("caucus init --install-hook"), "{err}");
+        assert!(mux.panels().is_empty());
+        mux.shutdown();
+    }
 
     /// A resume loads the roles file its session started on, unless it is
     /// given another, which it then runs on.

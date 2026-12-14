@@ -32,6 +32,8 @@ pub(super) struct HostRestore {
     /// What the session record keeps for it meanwhile.
     pub(super) record: PanelRecord,
     stage: Stage,
+    /// It waits for its host's caucus hooks, and that was told.
+    hookless: bool,
 }
 
 enum Stage {
@@ -66,6 +68,7 @@ impl Multiplexer {
             old,
             record,
             stage: Stage::Linking,
+            hookless: false,
         });
     }
 
@@ -139,6 +142,19 @@ impl Multiplexer {
                     Some(restore)
                 }
             };
+        }
+        // Before the panel is touched: a claude starts only where its hooks
+        // are, and meanwhile it waits as for its host, its tasks kept.
+        let record = &restore.record;
+        let plan = self.relaunch_plan(&record.role, record.agent_cli, None, None);
+        if plan.claude
+            && let Err(why) = &info.claude_hooks
+        {
+            if !restore.hookless {
+                warn!(host = %restore.host, role = %record.role, %why, "sub-host claude panel waits for caucus's hooks on its host");
+                restore.hookless = true;
+            }
+            return Some(restore);
         }
         // The host may still hold the panel's exited remains.
         if let Some(old) = &old {

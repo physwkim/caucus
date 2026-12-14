@@ -25,6 +25,12 @@ pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
     mux
 }
 
+/// Point `mux`'s claude panels at a Claude Code config without caucus's
+/// hooks.
+pub(crate) fn without_claude_hooks(mux: &mut Multiplexer, tmp: &TempDir) {
+    mux.claude_dir = Some(tmp.path().join("bare-claude-config"));
+}
+
 /// `panel`'s agent turned bracketed paste on, as a claude does once its
 /// input is up: caucus writes it no text before.
 pub(crate) fn input_up(mux: &mut Multiplexer, panel: PanelId) {

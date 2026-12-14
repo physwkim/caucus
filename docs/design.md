@@ -1213,7 +1213,10 @@ caucus가 띄운 claude는 첫 바이트부터 caucus의 hook을 돌리므로 Ho
 claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고(`hook::check_installed` —
 스크립트가 실행 가능하고 `settings.json`이 hook 이벤트마다 현재 명령을 돌리는지;
 서브호스트는 welcome의 `claude_hooks`로 알린다), 없으면 spawn을 거부한다
-(`caucus init --install-hook`). hook을 `--settings`로 넘기지 않으므로 설치된 hook과
+(`caucus init --install-hook`). `caucus resume`은 아무것도 복원하기 전에 이 확인을 한 번
+하고(`check_resume_hooks`), 실패하면 그 안내와 함께 resume을 거부한다 — 패널을 하나씩
+실패시키거나 hook 때문에 Task를 닫지 않는다. 서브호스트의 claude 패널은 그 호스트에 hook이
+설치된 채 연결될 때까지, 호스트를 기다리듯 Task를 지닌 채 기다린다. hook을 `--settings`로 넘기지 않으므로 설치된 hook과
 겹쳐 한 이벤트가 두 번 오는 일이 없다. codex와 다른 CLI는 Screen 모드다: 어떤
 hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,
 턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상
