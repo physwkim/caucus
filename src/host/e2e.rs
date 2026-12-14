@@ -496,14 +496,15 @@ async fn a_reconnect_replays_exactly_the_output_missed_while_the_link_was_down()
     );
     link.wait_connected(WAIT).await.unwrap();
 
+    let (severed, printed) = (tmp.path().join("severed"), tmp.path().join("printed"));
+    let script = format!(
+        "echo start; while [ ! -e '{}' ]; do sleep 0.01; done; echo during; : > '{}'; \
+         read x; echo got-$x",
+        severed.display(),
+        printed.display()
+    );
     let mut pty = link
-        .spawn(
-            PanelId::new(),
-            &sh("echo start; sleep 1; echo during; read x; echo got-$x"),
-            80,
-            24,
-            false,
-        )
+        .spawn(PanelId::new(), &sh(&script), 80, 24, false)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "start").await;
@@ -511,7 +512,15 @@ async fn a_reconnect_replays_exactly_the_output_missed_while_the_link_was_down()
     relay.sever();
     wait_status(&link, |s| matches!(s, LinkStatus::Connecting { .. })).await;
     // `during` is printed while nothing is connected.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::write(&severed, b"").unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !printed.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the panel never printed `during`"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!out.contains("during"));
     relay.reopen();
     link.wait_connected(WAIT).await.unwrap();

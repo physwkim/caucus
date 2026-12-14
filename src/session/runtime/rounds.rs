@@ -2373,7 +2373,6 @@ impl Multiplexer {
 mod tests {
     use super::*;
     use crate::panel::lifecycle::Panel;
-    use crate::pty::{Pty, PtyCommand};
     use crate::session::id::AgentId;
     use crate::session::runtime::test_support::*;
     use crate::signal::TurnSignal;
@@ -2445,7 +2444,7 @@ mod tests {
     fn push_cat_panel(mux: &mut Multiplexer, role: &str, state: PanelState) -> PanelId {
         let id = PanelId::new();
         let inner = area().inner();
-        let pty = Pty::spawn(&PtyCommand::new("/bin/cat"), inner.width, inner.height).unwrap();
+        let pty = crate::bench_support::cat_pty(inner.width, inner.height);
         mux.panels.push(Panel {
             id,
             role: role.to_string(),

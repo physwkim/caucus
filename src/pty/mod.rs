@@ -587,18 +587,12 @@ mod tests {
         assert_eq!(pty.size(), (80, 24));
     }
 
-    /// Block (with a deadline) until the reader thread has surfaced output.
-    fn drain_until_nonempty(pty: &mut Pty, deadline: Duration) -> Vec<u8> {
-        let start = Instant::now();
+    /// Read the child's output until it holds `needle`, or a deadline passes.
+    fn drain_until(pty: &mut Pty, needle: &str) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut out = Vec::new();
-        while start.elapsed() < deadline {
+        while !String::from_utf8_lossy(&out).contains(needle) && Instant::now() < deadline {
             out.extend(pty.read().unwrap());
-            if !out.is_empty() {
-                // Give the child a beat to flush any trailing bytes.
-                std::thread::sleep(Duration::from_millis(20));
-                out.extend(pty.read().unwrap());
-                break;
-            }
             std::thread::sleep(Duration::from_millis(10));
         }
         out
@@ -610,7 +604,7 @@ mod tests {
         cmd.args = vec!["-c".into(), "printf hi".into()];
         let mut pty = Pty::spawn(&cmd, 80, 24).unwrap();
 
-        let out = drain_until_nonempty(&mut pty, Duration::from_secs(5));
+        let out = drain_until(&mut pty, "hi");
         let text = String::from_utf8_lossy(&out);
         assert!(
             text.contains("hi"),
@@ -655,7 +649,7 @@ mod tests {
             .insert("CAUCUS_PANEL_ID".to_string(), "panel-7".to_string());
         let mut pty = Pty::spawn(&cmd, 80, 24).unwrap();
 
-        let out = drain_until_nonempty(&mut pty, Duration::from_secs(5));
+        let out = drain_until(&mut pty, "panel-7");
         let text = String::from_utf8_lossy(&out);
         assert!(
             text.contains("panel-7"),
@@ -690,7 +684,7 @@ mod tests {
         ];
         let mut pty = Pty::spawn(&cmd, 80, 24).unwrap();
 
-        let out = drain_until_nonempty(&mut pty, Duration::from_secs(5));
+        let out = drain_until(&mut pty, "xterm-256color,unset,unset,unset,unset");
         let text = String::from_utf8_lossy(&out);
         assert!(
             text.contains("xterm-256color,unset,unset,unset,unset"),
@@ -715,7 +709,7 @@ mod tests {
         cmd.env.insert("TERM".to_string(), "dumb".to_string());
         let mut pty = Pty::spawn(&cmd, 80, 24).unwrap();
 
-        let out = drain_until_nonempty(&mut pty, Duration::from_secs(5));
+        let out = drain_until(&mut pty, "dumb");
         let text = String::from_utf8_lossy(&out);
         assert!(
             text.contains("dumb"),
@@ -733,7 +727,7 @@ mod tests {
         let mut pty = Pty::spawn(&cmd, 80, 24).unwrap();
 
         pty.write(b"caucus-roundtrip\n").unwrap();
-        let out = drain_until_nonempty(&mut pty, Duration::from_secs(5));
+        let out = drain_until(&mut pty, "caucus-roundtrip");
         let text = String::from_utf8_lossy(&out);
         assert!(
             text.contains("caucus-roundtrip"),
@@ -854,23 +848,35 @@ mod tests {
         let mut cmd = PtyCommand::new("/bin/sh");
         cmd.args = vec![
             "-c".into(),
-            "(trap '' HUP; exec sleep 31337) & echo started".into(),
+            "(trap '' HUP; exec sleep 31337) & echo started; wait".into(),
         ];
         let mut pty = Pty::spawn(&cmd, 80, 24).unwrap();
-        std::thread::sleep(Duration::from_millis(200)); // let the descendant install its trap
+        let sleeping = || {
+            let found = std::process::Command::new("pgrep")
+                .args(["-f", "^sleep 31337$"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&found.stdout).trim().to_owned()
+        };
+        // Its `sleep` running means the descendant ignores SIGHUP: the
+        // disposition survives the exec.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sleeping().is_empty() {
+            assert!(Instant::now() < deadline, "the descendant never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let start = Instant::now();
         pty.kill().unwrap();
         let elapsed = start.elapsed();
 
-        // Let the group SIGKILL land before we look for survivors.
-        std::thread::sleep(Duration::from_millis(300));
-        let found = std::process::Command::new("pgrep")
-            .args(["-f", "sleep 31337"])
-            .output()
-            .unwrap();
-        let survivors = String::from_utf8_lossy(&found.stdout);
-        let survivors = survivors.trim();
+        // The group SIGKILL lands in its own time.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut survivors = sleeping();
+        while !survivors.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            survivors = sleeping();
+        }
         // Best-effort cleanup so a failed assertion never leaks the process on.
         for pid in survivors.split_whitespace() {
             let _ = std::process::Command::new("kill")
@@ -902,7 +908,7 @@ mod tests {
             marker.clone().into(),
         ];
         let mut pty = Pty::spawn(&cmd, 80, 24).unwrap();
-        let out = drain_until_nonempty(&mut pty, Duration::from_secs(5));
+        let out = drain_until(&mut pty, "ready");
         assert!(String::from_utf8_lossy(&out).contains("ready"), "{out:?}");
 
         pty.kill().unwrap();

@@ -2690,12 +2690,11 @@ mod tests {
     /// Insert a hermetic `/bin/cat` panel so paste tests do not depend on a
     /// real agent CLI being installed.
     fn push_cat_panel(mux: &mut Multiplexer, state: PanelState) -> PanelId {
-        use crate::pty::{Pty, PtyCommand};
         use crate::session::id::AgentId;
         use crate::term::{Grid, OutputCapture};
         let id = PanelId::new();
         let inner = area().inner();
-        let pty = Pty::spawn(&PtyCommand::new("/bin/cat"), inner.width, inner.height).unwrap();
+        let pty = crate::bench_support::cat_pty(inner.width, inner.height);
         mux.panels.push(lifecycle::Panel {
             id,
             role: "reviewer".to_string(),

@@ -196,14 +196,17 @@ mod tests {
             cmd.args = vec![
                 "-c".into(),
                 "trap ': > \"$0.start\"; sleep 1; : > \"$0\"; exit 0' HUP; \
-                 while :; do sleep 0.05; done"
+                 : > \"$0.ready\"; while :; do sleep 0.05; done"
                     .into(),
                 marker.clone().into(),
             ];
             push_panel(&mut mux, "worker", &cmd);
         }
-        // Let each shell install its trap.
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !markers.iter().all(|m| m.with_extension("ready").exists()) {
+            assert!(std::time::Instant::now() < deadline, "a trap never set");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
 
         mux.shutdown();
 

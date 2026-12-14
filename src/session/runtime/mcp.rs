@@ -816,6 +816,41 @@ impl Multiplexer {
         self.open_turn(panel_id, Submission::Work);
     }
 
+    /// Pump until `done` holds, or a deadline far beyond any healthy wait
+    /// passes: whether it came to hold.
+    pub(super) fn pump_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.pump_all();
+            if done(self) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Type a mark of its own into `panel` and pump until its echo shows: a
+    /// tty echoes in order, so all written to it before has echoed. A screen
+    /// asserted not to show something is read after this.
+    pub(super) fn echo_sync(&mut self, panel: PanelId) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mark = format!("[sync {n}]");
+        let p = self.panels.iter_mut().find(|p| p.id == panel).unwrap();
+        p.write_input(mark.as_bytes()).unwrap();
+        let rows = |mux: &Self| {
+            let grid = mux.panels.iter().find(|p| p.id == panel).unwrap().grid();
+            (0..grid.size().1)
+                .map(|row| grid.row_text(row))
+                .collect::<String>()
+        };
+        let echoed = self.pump_until(|mux| rows(mux).contains(&mark));
+        assert!(echoed, "{mark} never echoed: {}", rows(self));
+    }
+
     /// Make every owed Enter due now, as if its hold had passed.
     pub(super) fn enters_due(&mut self) {
         for lane in self.lanes.values_mut() {
@@ -1031,14 +1066,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let id = push_cat_panel(&mut mux, PanelState::Spawning);
-        let pump_until =
-            |mux: &mut Multiplexer, wait: Duration, done: &dyn Fn(&Multiplexer) -> bool| {
-                let deadline = Instant::now() + wait;
-                while !done(mux) && Instant::now() < deadline {
-                    mux.pump_all();
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            };
         let screen = |mux: &Multiplexer| {
             let grid = mux.panels.iter().find(|p| p.id == id).unwrap().grid();
             (0..grid.size().1)
@@ -1057,9 +1084,8 @@ mod tests {
             None,
             "no turn opens before its text is written"
         );
-        pump_until(&mut mux, Duration::from_millis(300), &|_| false);
         mux.poll_pending_submits();
-        pump_until(&mut mux, Duration::from_millis(100), &|_| false);
+        mux.echo_sync(id);
         assert!(!screen(&mux).contains("first"), "{}", screen(&mux));
 
         mux.panels
@@ -1068,15 +1094,17 @@ mod tests {
             .unwrap()
             .write_input(b"\x1b[?2004h\n")
             .unwrap();
-        pump_until(&mut mux, Duration::from_secs(5), &bracketed);
+        assert!(mux.pump_until(|mux| bracketed(mux)), "bracketed paste");
         mux.poll_pending_submits();
         assert!(mux.submit_pending(id), "the paste's Enter is deferred");
         assert_eq!(mux.prompt_effect_armed(id), Some(false));
         enters_due(&mut mux);
         mux.poll_pending_submits();
-        pump_until(&mut mux, Duration::from_secs(5), &|mux| {
-            screen(mux).contains("second")
-        });
+        assert!(
+            mux.pump_until(|mux| screen(mux).contains("second")),
+            "{}",
+            screen(&mux)
+        );
         let screen = screen(&mux);
         let (first, second) = (screen.find("first"), screen.find("second"));
         assert!(first.is_some() && first < second, "{screen}");
@@ -1224,12 +1252,11 @@ mod tests {
         mux: &mut Multiplexer,
         state: crate::panel::lifecycle::PanelState,
     ) -> PanelId {
-        use crate::pty::{Pty, PtyCommand};
         use crate::session::id::AgentId;
         use crate::term::{Grid, OutputCapture};
         let id = PanelId::new();
         let inner = area().inner();
-        let pty = Pty::spawn(&PtyCommand::new("/bin/cat"), inner.width, inner.height).unwrap();
+        let pty = crate::bench_support::cat_pty(inner.width, inner.height);
         mux.panels.push(crate::panel::lifecycle::Panel {
             id,
             role: "reviewer".to_string(),
@@ -1410,8 +1437,8 @@ mod tests {
             ("awaiting_selection", "reviewer")
         );
 
-        pump_for(&mut mux, Duration::from_millis(200));
-        assert!(!screen(&mux, id).contains("by "), "{}", screen(&mux, id));
+        let shown = settled(&mut mux, id);
+        assert!(!shown.contains("by "), "{shown}");
         assert!(!mux.submit_pending(id));
         mux.shutdown();
     }
@@ -1490,7 +1517,7 @@ mod tests {
 
     /// A held Enter holds for [`lane::ENTER_HOLD_LIMIT`]: then it is given up,
     /// its caller told, and its text stays in the panel's input unsubmitted
-    /// (`cat` shows it once, as typed, never read back as a line).
+    /// (`cat` shows it once).
     #[tokio::test]
     async fn a_held_enter_is_given_up_when_its_time_is_up() {
         let tmp = TempDir::new().unwrap();
@@ -1521,7 +1548,7 @@ mod tests {
         }
         assert!(!mux.submit_pending(id));
 
-        let shown = echoed(&mut mux, id);
+        let shown = settled(&mut mux, id);
         assert_eq!(
             crate::signal::send_ids(&shown).len(),
             1,
@@ -1766,9 +1793,17 @@ mod tests {
         send
     }
 
-    /// `id`'s screen once what was written to it has echoed.
-    fn echoed(mux: &mut Multiplexer, id: PanelId) -> String {
-        pump_for(mux, Duration::from_millis(200));
+    /// `id`'s screen once it meets `want`.
+    fn shown(mux: &mut Multiplexer, id: PanelId, want: impl Fn(&str) -> bool) -> String {
+        let met = mux.pump_until(|mux| want(&screen(mux, id)));
+        let text = screen(mux, id);
+        assert!(met, "the screen never showed it:\n{text}");
+        text
+    }
+
+    /// `id`'s screen once all written to it has echoed.
+    fn settled(mux: &mut Multiplexer, id: PanelId) -> String {
+        mux.echo_sync(id);
         screen(mux, id)
     }
 
@@ -1812,7 +1847,7 @@ mod tests {
         let [send] = owed(&mux, claude)[..] else {
             panic!("one marked paste");
         };
-        let shown = echoed(&mut mux, claude);
+        let shown = settled(&mut mux, claude);
         assert_eq!(crate::signal::send_ids(&shown), [send], "{shown}");
         assert!(shown.contains("review the diff"));
         enters_due(&mut mux);
@@ -1832,7 +1867,7 @@ mod tests {
         McpToolSurface::send_keys(&mut mux, codex, "review the diff", true).unwrap();
         assert!(mux.submit_pending(codex));
         assert!(owed(&mux, codex).is_empty());
-        assert!(crate::signal::send_ids(&echoed(&mut mux, codex)).is_empty());
+        assert!(crate::signal::send_ids(&settled(&mut mux, codex)).is_empty());
         mux.shutdown();
     }
 
@@ -1847,17 +1882,17 @@ mod tests {
         let _held = send(&mut mux, claude, "hold me", true);
         assert_eq!(held(&mux, claude), 1);
         assert!(owed(&mux, claude).is_empty());
-        assert!(!echoed(&mut mux, claude).contains("hold me"));
+        assert!(!settled(&mut mux, claude).contains("hold me"));
 
         bracket(&mut mux, claude);
         mux.poll_pending_submits();
         assert_eq!(owed(&mux, claude).len(), 1, "pasted, its Enter owed");
-        assert!(echoed(&mut mux, claude).contains("hold me"));
+        shown(&mut mux, claude, |s| s.contains("hold me"));
 
         let codex = codex_panel(&mut mux);
         McpToolSurface::send_keys(&mut mux, codex, "inline", true).unwrap();
         assert!(!mux.submit_pending(codex));
-        assert!(echoed(&mut mux, codex).contains("inline"));
+        shown(&mut mux, codex, |s| s.contains("inline"));
         mux.shutdown();
     }
 
@@ -1888,7 +1923,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(!echoed(&mut mux, id).contains("never"));
+        assert!(!settled(&mut mux, id).contains("never"));
         mux.shutdown();
     }
 
@@ -1983,7 +2018,7 @@ mod tests {
         let [one] = owed(&mux, id)[..] else {
             panic!("only the first is pasted");
         };
-        assert!(!echoed(&mut mux, id).contains("two"));
+        assert!(!settled(&mut mux, id).contains("two"));
 
         enters_due(&mut mux);
         mux.poll_pending_submits();
@@ -1991,7 +2026,7 @@ mod tests {
             panic!("the second pasted under its own Enter");
         };
         assert_ne!(one, two);
-        assert!(echoed(&mut mux, id).contains("two"));
+        shown(&mut mux, id, |s| s.contains("two"));
         mux.shutdown();
     }
 
@@ -2235,7 +2270,7 @@ mod tests {
         mux.screen_scan_cache.remove(&id);
         enters_due(&mut mux);
         mux.poll_pending_submits();
-        assert!(crate::signal::send_ids(&echoed(&mut mux, id)).is_empty());
+        assert!(crate::signal::send_ids(&settled(&mut mux, id)).is_empty());
         stopped(&mut mux, id, &[]);
         assert_eq!(state_of(&mux, id), PanelState::Idle);
         mux.shutdown();
@@ -2252,7 +2287,7 @@ mod tests {
         assert!(owed(&mux, id).is_empty(), "no marker");
         enters_due(&mut mux);
         mux.poll_pending_submits();
-        assert!(crate::signal::send_ids(&echoed(&mut mux, id)).is_empty());
+        assert!(crate::signal::send_ids(&settled(&mut mux, id)).is_empty());
 
         submitted(&mut mux, id, "p1", &[]);
         assert_eq!(state_of(&mux, id), PanelState::Working);
@@ -2274,11 +2309,11 @@ mod tests {
         let (state, _, message) = refused(busy.try_recv().unwrap());
         assert_eq!(state, "working");
         assert!(message.contains("slash command"), "{message}");
-        assert!(!echoed(&mut mux, id).contains("/compact"));
+        assert!(!settled(&mut mux, id).contains("/compact"));
 
         stopped(&mut mux, id, &[]);
         let _idle = send(&mut mux, id, "/compact", true);
-        assert!(echoed(&mut mux, id).contains("/compact"));
+        shown(&mut mux, id, |s| s.contains("/compact"));
         mux.shutdown();
     }
 
@@ -2377,8 +2412,9 @@ mod tests {
         let [second] = owed(&mux, id)[..] else {
             panic!("the second marked under its own Enter");
         };
-        let shown = crate::signal::send_ids(&echoed(&mut mux, id));
-        assert!(shown.contains(&second), "{shown:?}");
+        shown(&mut mux, id, |s| {
+            crate::signal::send_ids(s).contains(&second)
+        });
         mux.shutdown();
     }
 
@@ -2392,17 +2428,19 @@ mod tests {
         let _first = send(&mut mux, id, "first", true);
         mux.focus.set_focus(Some(id));
         mux.handle_paste("second");
-        let shown = echoed(&mut mux, id);
+        let alone = settled(&mut mux, id);
         assert!(
-            shown.contains("second") && !shown.contains("first"),
-            "{shown}"
+            alone.contains("second") && !alone.contains("first"),
+            "{alone}"
         );
 
         bracket(&mut mux, id);
         mux.poll_pending_submits();
-        let shown = echoed(&mut mux, id);
-        let (first, second) = (shown.find("first"), shown.find("second"));
-        assert!(second.is_some() && second < first, "{shown}");
+        let both = shown(&mut mux, id, |s| {
+            s.contains("first") && s.contains("second")
+        });
+        let (first, second) = (both.find("first"), both.find("second"));
+        assert!(second.is_some() && second < first, "{both}");
         mux.shutdown();
     }
 
@@ -2417,7 +2455,7 @@ mod tests {
         let mut first = send(&mut mux, id, "first", true);
         mux.focus.set_focus(Some(id));
         mux.handle_paste("second");
-        assert!(echoed(&mut mux, id).contains("second"));
+        shown(&mut mux, id, |s| s.contains("second"));
         assert!(mux.submit_pending(id));
 
         enters_due(&mut mux);
@@ -2437,7 +2475,7 @@ mod tests {
         mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Spawning;
         mux.focus.set_focus(Some(id));
         mux.handle_paste("typed by hand");
-        assert!(echoed(&mut mux, id).contains("typed by hand"));
+        shown(&mut mux, id, |s| s.contains("typed by hand"));
         mux.shutdown();
     }
 
@@ -2461,7 +2499,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(!echoed(&mut mux, id).contains("instruction"));
+        assert!(!settled(&mut mux, id).contains("instruction"));
         mux.shutdown();
     }
 
@@ -2480,7 +2518,7 @@ mod tests {
 
         bracket(&mut mux, id);
         mux.poll_pending_submits();
-        let shown = echoed(&mut mux, id);
+        let shown = settled(&mut mux, id);
         assert!(
             shown.contains("later") && !shown.contains("earlier"),
             "{shown}"
@@ -2502,7 +2540,7 @@ mod tests {
             &format!("you wrote:\n[caucus send {quoted}]"),
             Submission::Work,
         );
-        let shown = crate::signal::send_ids(&echoed(&mut mux, id));
+        let shown = crate::signal::send_ids(&settled(&mut mux, id));
         assert!(
             shown.contains(&send) && !shown.contains(&quoted),
             "{shown:?}"
@@ -2623,7 +2661,7 @@ mod tests {
         ));
         let (_, _, message) = refused(second.try_recv().unwrap());
         assert!(message.contains("did not submit"), "{message}");
-        assert!(!echoed(&mut mux, id).contains("second"));
+        assert!(!settled(&mut mux, id).contains("second"));
 
         let mut enter = send(&mut mux, id, "", true);
         assert_eq!(enter.try_recv(), Ok(ControlResponse::Ok));
@@ -2779,8 +2817,8 @@ mod tests {
         fail_later(&mut mux);
         mux.poll_notices();
         assert!(mux.pending_notices.is_empty(), "{:?}", mux.pending_notices);
-        assert!(echoed(&mut mux, lead).contains("did not go through"));
-        assert!(!screen(&mux, main).contains("did not go through"));
+        shown(&mut mux, lead, |s| s.contains("did not go through"));
+        assert!(!settled(&mut mux, main).contains("did not go through"));
 
         let by_user = booting(&mut mux);
         let _ = broadcast_now(&mut mux, &[by_user], "the agenda", None);
@@ -2796,7 +2834,7 @@ mod tests {
         assert_eq!(mux.pending_notices.len(), 1);
         mux.poll_notices();
         assert!(mux.pending_notices.is_empty(), "{:?}", mux.pending_notices);
-        assert!(!echoed(&mut mux, main).contains("did not go through"));
+        assert!(!settled(&mut mux, main).contains("did not go through"));
         mux.shutdown();
     }
 
