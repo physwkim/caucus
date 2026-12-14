@@ -91,6 +91,13 @@ impl TaskOutbox {
     fn notice(&mut self, panel: PanelId, notice: Notice) {
         self.notices.entry(panel).or_default().push_back(notice);
     }
+
+    /// Whether a reminder on `task` waits for `panel` or is being typed.
+    fn reminding(&self, panel: PanelId, task: TaskId) -> bool {
+        let of = |n: &Notice| matches!(n, Notice::Reminder { task: t, .. } if *t == task);
+        self.notices.get(&panel).is_some_and(|q| q.iter().any(of))
+            || matches!(&self.in_flight.get(&panel), Some(InFlight { sent: Sent::Notice(n), .. }) if of(n))
+    }
 }
 
 /// A notice owed a panel about a task it was handed.
@@ -98,9 +105,11 @@ impl TaskOutbox {
 pub(super) enum Notice {
     /// Told as written: a cancel, a refused report.
     Told(String),
-    /// Report `task`, left unreported when a turn ended. Written when sent,
-    /// and dropped if by then the task has settled or moved to another panel.
-    Reminder(TaskId),
+    /// Report `task`, left unreported when a turn ended with `upto`
+    /// instructions delivered. Written when sent, and dropped if by then the
+    /// task has settled or moved to another panel; recorded only once typed,
+    /// so a reminder lost with the process is owed again.
+    Reminder { task: TaskId, upto: usize },
 }
 
 struct InFlight {
@@ -337,7 +346,18 @@ impl Multiplexer {
                     }
                     self.outbox.reports_pending = true;
                 }
-                (Some(ControlResponse::Ok), Sent::Notice(_)) => {}
+                (Some(ControlResponse::Ok), Sent::Notice(Notice::Reminder { task, upto })) => {
+                    if let Err(err) = self.tasks.mark_reminded(task, upto) {
+                        warn!(%task, %err, "task reminder not written to its file");
+                    }
+                    self.record_lane_event(
+                        panel,
+                        LaneEventKind::TaskReminded {
+                            task: task.to_string(),
+                        },
+                    );
+                }
+                (Some(ControlResponse::Ok), Sent::Notice(Notice::Told(_))) => {}
                 (answer, Sent::Notice(notice)) => {
                     if !matches!(answer, Some(ControlResponse::Refused { .. })) {
                         warn!(%panel, ?answer, "task notice not written; trying again");
@@ -453,7 +473,7 @@ impl Multiplexer {
     pub(super) fn notice_text(&self, panel: PanelId, notice: &Notice) -> Option<String> {
         match notice {
             Notice::Told(text) => Some(text.clone()),
-            Notice::Reminder(task) => {
+            Notice::Reminder { task, .. } => {
                 let info = self.tasks.get(&task.to_string())?;
                 if info.tenant != panel || info.state.is_settled() {
                     return None;
@@ -621,17 +641,13 @@ impl Multiplexer {
             return;
         }
         for task in self.tasks.owed_reminder(panel) {
-            if let Err(err) = self.tasks.mark_reminded(task) {
-                warn!(%task, %err, "task reminder not recorded; not sent");
+            let Some(info) = self.tasks.get(&task.to_string()) else {
                 continue;
+            };
+            if !self.outbox.reminding(panel, task) {
+                let upto = info.delivered;
+                self.outbox.notice(panel, Notice::Reminder { task, upto });
             }
-            self.outbox.notice(panel, Notice::Reminder(task));
-            self.record_lane_event(
-                panel,
-                LaneEventKind::TaskReminded {
-                    task: task.to_string(),
-                },
-            );
         }
     }
 
@@ -2791,7 +2807,9 @@ mod tests {
         }
 
         /// A turn that ends with a delivered task still unreported is
-        /// reminded once and recorded; a settled task is not reminded.
+        /// reminded once, recorded only once typed — a reminder still queued
+        /// is owed again after a crash, and queued only once meanwhile — and
+        /// a settled task is not reminded.
         #[tokio::test]
         async fn an_unreported_task_is_reminded_once() {
             let tmp = TempDir::new().unwrap();
@@ -2801,16 +2819,24 @@ mod tests {
             mux.poll_task_delivery();
             mux.poll_task_delivery();
             stop(&mut mux, worker);
-            assert_eq!(reminders(&mux, worker), 1);
+            stop(&mut mux, worker);
+            assert_eq!(mux.outbox.notices[&worker].len(), 1, "queued once");
             let queued = mux.outbox.notices[&worker].front().unwrap();
             let notice = mux.notice_text(worker, queued).unwrap();
             assert!(
                 notice.starts_with(&format!("[task {task} from caucus] reminder")),
                 "{notice}"
             );
+            assert_eq!(reminders(&mux, worker), 0, "not typed yet");
+            let root = mux.session.root_dir.clone();
+            let after_crash = crate::a2a::store::TaskStore::open(&root).unwrap();
+            assert_eq!(after_crash.owed_reminder(worker), vec![task], "still owed");
             mux.poll_task_delivery();
             mux.poll_task_delivery();
+            assert_eq!(reminders(&mux, worker), 1, "typed");
             stop(&mut mux, worker);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
             assert_eq!(reminders(&mux, worker), 1, "once per instruction");
 
             let settled = delegate_as(&mut mux, Principal::User, worker, "ask me");
@@ -2829,6 +2855,8 @@ mod tests {
                 .unwrap();
             mux.apply_task_delta(delta);
             stop(&mut mux, worker);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
             assert_eq!(
                 reminders(&mux, worker),
                 1,
@@ -2878,6 +2906,8 @@ mod tests {
             mux.poll_task_delivery();
             mux.poll_task_delivery();
             stop(&mut mux, lead);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
             assert_eq!(reminders(&mux, lead), 0, "waiting on its helper");
             report(
                 &mut mux,
@@ -2888,6 +2918,10 @@ mod tests {
                 vec![],
             );
             stop(&mut mux, lead);
+            // The helper's report is typed first, then the reminder.
+            for _ in 0..4 {
+                mux.poll_task_delivery();
+            }
             assert_eq!(reminders(&mux, lead), 1, "the helper waits on it");
             mux.shutdown();
         }

@@ -2190,8 +2190,9 @@ reply 공용), question notice, blocked-prompt notice, stranded nudge, resume no
 `\[`로 쓴다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
 거부되고 다음 tick에 다시 시도한다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
 입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
-메시지)와 정착 보고는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림(취소, 리마인더)은
-메모리에만 있다 — 세션 재시작으로 잃은 알림은 Task 자체가 다시 말해 준다. send가 쓰이지 않은 알림은
+메시지)와 정착 보고, 리마인더는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림 큐(취소,
+리마인더)는 메모리에만 있다 — 세션 재시작으로 잃은 취소는 Task 자체가 다시 말해 주고(닫힌 Task에 대한
+보고는 거부된다), 잃은 리마인더는 기록되지 않았으므로 다음 Stop에 다시 간다. send가 쓰이지 않은 알림은
 (거부든 오류든) 큐 맨 앞으로 돌아가 다시 간다. 알림은 패널이 envelope을
 받을 수 없는 동안 기다리고, `restart_panel`·resume으로 Task가 새 id로 옮겨 가면 함께 옮겨 간다(타이핑
 중이던 알림도). 새 대화로 뜬 패널에는 버린다 — 알림이 말하는 Task를 본 적이 없다. 영영 사라진 패널의
@@ -2235,7 +2236,8 @@ UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
 
 **리마인더.** 패널의 턴이 Stop 신호로 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
 Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 끝낸 것이다 — 리마인더 envelope 하나를
-보내고 `task_reminded`를 기록한다. Task마다 지시(새 Task 또는 이어지는 메시지) 하나에 한 번뿐이다.
+보낸다. Task마다 지시(새 Task 또는 이어지는 메시지) 하나에 한 번뿐이다: 큐에 기다리는 동안 다시 넣지
+않고, send가 쓰인 뒤에 Task 파일의 리마인더 표시와 `task_reminded`를 기록한다.
 리마인더의 글은 보낼 때 쓴다: 큐에서 기다리는 사이 Task가 정착했거나 다른 패널로 옮겨 갔으면 보내지
 않고 버린다(`Notice::Reminder`) — 이미 닫힌 Task를 보고하라고 하지 않게.
 자기가 맡긴 Task가 아직 정착하지 않은(SUBMITTED·WORKING) 패널은 그것을 기다리는 중이므로 리마인더를 받지 않는다(맡긴 Task가 입력·승인을 물으면 그쪽이 이 패널을 기다리는 것이므로 리마인더를 막지 않는다). caucus는 결과를

@@ -1171,14 +1171,17 @@ impl TaskStore {
         owed.into_iter().map(|t| t.common.id).collect()
     }
 
-    /// Record that caucus reminded `task`'s assignee for its latest
-    /// instruction.
-    pub fn mark_reminded(&mut self, task: TaskId) -> std::io::Result<()> {
+    /// Record that caucus reminded `task`'s assignee for its first `upto`
+    /// instructions. The mark only moves forward.
+    pub fn mark_reminded(&mut self, task: TaskId, upto: usize) -> std::io::Result<()> {
         let Some(Entry::Open(open)) = self.tasks.get(&task) else {
             return Ok(());
         };
+        if open.reminded >= upto {
+            return Ok(());
+        }
         let mut next = open.clone();
-        next.reminded = next.delivered;
+        next.reminded = upto;
         self.commit_mark(Entry::Open(next))
     }
 
@@ -1753,7 +1756,7 @@ mod tests {
         let task = f.create();
         let tid: TaskId = task.parse().unwrap();
         f.store.mark_delivered(tid, 1).unwrap();
-        f.store.mark_reminded(tid).unwrap();
+        f.store.mark_reminded(tid, 1).unwrap();
         let resumed = PanelId::new();
         f.store.rebind(f.worker, resumed, true);
         assert!(f.store.undelivered().is_empty(), "resumed: already seen");
@@ -1887,7 +1890,7 @@ mod tests {
         assert_eq!(owed.len(), 1);
         f.store.mark_delivered(tid, owed[0].upto).unwrap();
         assert_eq!(f.store.owed_reminder(f.worker), vec![tid]);
-        f.store.mark_reminded(tid).unwrap();
+        f.store.mark_reminded(tid, owed[0].upto).unwrap();
         assert!(
             f.store.owed_reminder(f.worker).is_empty(),
             "once per instruction"
