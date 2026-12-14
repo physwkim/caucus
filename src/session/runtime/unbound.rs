@@ -1200,6 +1200,39 @@ mod tests {
         mux.shutdown();
     }
 
+    /// A codex notify ends no turn, but what it says is the turn's report:
+    /// its last message is what a watch on the panel reads.
+    #[tokio::test]
+    async fn a_codex_notify_records_its_last_message() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = push_cat_panel(&mut mux, "worker", PanelState::Working);
+        let mf = AgentManifest::new(
+            mux.session.id,
+            id,
+            "worker",
+            "worker-1",
+            AgentCli::Codex,
+            None,
+        );
+        mux.manifests.insert(id, mf);
+        let mark = mux.manifests[&id].mark();
+
+        let notify = serde_json::json!({ "type": "agent-turn-complete" });
+        let mut stop = env_stop(&mux, id, None, notify);
+        if let SignalEvent::Turn(s) = &mut stop {
+            s.last_message = Some("3 findings".into());
+        }
+        mux.ingest_signal(stop, None, None);
+
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        assert_eq!(
+            mux.manifests[&id].last_message_since(mark),
+            Some("3 findings")
+        );
+        mux.shutdown();
+    }
+
     /// A panel whose claude runs under a wrapper that does not exec it: its
     /// hooks, read as a hook reads them, settle the panel, and those of a
     /// claude it started do not, however the panel launched it.

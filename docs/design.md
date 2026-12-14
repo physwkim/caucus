@@ -1217,7 +1217,8 @@ claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고
 겹쳐 한 이벤트가 두 번 오는 일이 없다. codex와 다른 CLI는 Screen 모드다: 어떤
 hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,
 턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상
-경로다). Hook 모드 패널에서는 패널 자신의 claude로 증명되지 않은(§7.10의 `Unproven`)
+경로다). Stop이 말하는 것 — `last_message`, 그 턴의 커밋, 맡은 Task의 리마인더 — 은
+Hook 모드처럼 기록한다(`record_turn_signal`). Hook 모드 패널에서는 패널 자신의 claude로 증명되지 않은(§7.10의 `Unproven`)
 제출도 그 Stop처럼 패널의 것으로 세고, `Nested`의 것은 버린다. Hook 모드에서:
 
 - **send는 스스로를 밝힌다**: claude가 `user` 기록에 프롬프트로 남길 줄이면,
@@ -1321,8 +1322,8 @@ Stop(§7.8)이 Hook 모드 패널로 해석되면 그 Stop도 transcript에서 �
 
 **알려진 한계**
 
-- codex는 Screen 모드다: 턴은 화면이 닫고, notify의 `last_message`는 쓰지 않는다
-  (보고는 화면 capture다). codex 0.175에는 `UserPromptSubmit`/`Stop` hook이 있지만
+- codex는 Screen 모드다: 턴은 화면이 닫고, notify는 `last_message`와 커밋,
+  리마인더만 남긴다. codex 0.175에는 `UserPromptSubmit`/`Stop` hook이 있지만
   `codex exec`에서 `-c hooks.*`로는 발화하지 않아 검증하지 못했다.
 - caucus의 hook이 설치되지 않은 호스트에서는 claude를 띄우지 않는다.
 - 손으로 친 `!cmd` 셸 줄은 제출 신호가 없어 hook 패널에서 `Working`으로 잡히지
@@ -1541,7 +1542,7 @@ snake_case와 동일, 테스트로 고정)을 단일 소스로 쓴다.
 **완료 신호는 패널의 모드가 정한다**(§7.11). Hook 모드 claude는 `Stop` hook이다.
 Screen 모드 codex는 화면이다: `poll_lost_turns`가 쉬는 프롬프트를 보고 턴을
 닫는다. codex에 주입하는 `-c notify=[...]`(`caucus signal codex-notify`, §8.1)의
-`TurnSignal{Stop}`은 턴을 바꾸지 않는다. grid 관찰이 상태에 영향을 주는 또 하나의
+`TurnSignal{Stop}`은 턴을 바꾸지 않고, 그 `last_message`·커밋·리마인더만 기록한다. grid 관찰이 상태에 영향을 주는 또 하나의
 경로는 `overlay_blocked_state`(chooser / `[y/n]` — turn signal이 아예 안 오는
 구간)이고, 이는 `derive_agent_state` 바깥에서 읽는 시점에 덮어씌운다.
 
