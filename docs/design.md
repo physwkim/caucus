@@ -2468,9 +2468,10 @@ reply 공용), question notice, broadcast 실패 notice, blocked-prompt notice, 
 `[task … report from …]` 줄을 지어내도 main에는 `\[task `로 보인다. 읽는 쪽에게 같은 머리로 보이는
 변형도 escape한다: `[` 뒤에 공백(탭·NBSP 포함)이 얼마든 오고 대소문자 상관없이 `task`가 오면 그 `[`를
 `\[`로 쓴다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
-거부되고 다음 tick에 다시 시도한다. 사용자가 `\r` 전에 그 줄을 가져가 제출되지 않은 envelope
-(`Unsubmitted`)도 거부처럼 다음 tick에 다시 친다 — caucus 텍스트는 입력창에 남지 않으므로
-두 번 쳐지는 것은 사용자가 그 줄을 직접 제출했을 때뿐이다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
+거부되고 다음 tick에 다시 시도한다. 사용자가 `\r` 전에 그 줄을 가져가 제출되지 않은 지시
+envelope(`Unsubmitted`)은 다시 치지 않는다 — 그 줄은 사용자 것이 되어 사용자가 직접 제출할 수 있으므로,
+다시 치면 두 번 전달될 수 있다. caucus가 그 Task를 "the user took its line; not delivered"로
+실패시키고(`TaskStore::fail_undelivered`), 맡긴 패널은 그 실패 보고를 받는다. main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
 입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
 메시지)와 정착 보고, 리마인더는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림 큐(취소,
 리마인더)는 메모리에만 있다 — 세션 재시작으로 잃은 취소는 Task 자체가 다시 말해 주고(닫힌 Task에 대한

@@ -149,6 +149,9 @@ fn envelope(task: TaskId, sender: &str, body: &str) -> String {
     framed(format_args!("[task {task} from {}]", visible(sender)), body)
 }
 
+/// Why caucus fails a task whose envelope's line the user took.
+const TAKEN_LINE: &str = "the user took its line; not delivered";
+
 /// An envelope answered so is typed again without a warning: the panel was
 /// not ready for it, or the user took its line before its Enter.
 fn retried(answer: &Option<ControlResponse>) -> bool {
@@ -334,8 +337,9 @@ impl Multiplexer {
     /// and settle the ones whose send has answered. Called once per
     /// event-loop tick. An instruction counts as delivered only once its
     /// send is submitted; one refused (the panel was on a chooser, or main
-    /// was not deliverable) or not submitted (the user took its line) is
-    /// typed again on a later tick.
+    /// was not deliverable) is typed again on a later tick. One not
+    /// submitted (the user took its line) is never typed again: the user
+    /// may submit it themselves, so its task fails as not delivered.
     pub fn poll_task_delivery(&mut self) {
         self.settle_reply_reports();
         let answered: Vec<PanelId> = self.outbox.in_flight.keys().copied().collect();
@@ -355,6 +359,19 @@ impl Multiplexer {
                 (Some(ControlResponse::Ok), Sent::Instruction { task, upto }) => {
                     if let Err(err) = self.tasks.mark_delivered(task, upto) {
                         warn!(%task, %err, "task delivery not recorded; it will be sent again");
+                    }
+                }
+                (Some(ControlResponse::Unsubmitted { .. }), Sent::Instruction { task, .. }) => {
+                    match self.tasks.fail_undelivered(task, TAKEN_LINE, Utc::now()) {
+                        Ok(Some(delta)) => {
+                            warn!(%panel, %task, "the user took a task envelope's line; task failed");
+                            self.apply_task_delta(delta);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(%task, %err, "task not failed; its envelope will be sent again");
+                            self.outbox.instructions_pending = true;
+                        }
                     }
                 }
                 (Some(ControlResponse::Ok), Sent::Report { task, seq }) => {
@@ -2103,11 +2120,11 @@ mod tests {
             mux.shutdown();
         }
 
-        /// An envelope whose line the user takes before its Enter is not
-        /// delivered: the outbox types it again once the user's typing is
-        /// over, and only the Enter of that second paste delivers it.
+        /// An envelope whose line the user takes before its Enter is never
+        /// typed again, as the user may submit it: its task fails as not
+        /// delivered, and its delegator is owed that Failed report.
         #[tokio::test]
-        async fn an_envelope_the_user_takes_is_typed_again() {
+        async fn an_envelope_the_user_takes_fails_its_task() {
             let tmp = TempDir::new().unwrap();
             let mut mux = mux(&tmp);
             let log = tmp.path().join("input.bin");
@@ -2122,25 +2139,45 @@ mod tests {
             );
             mux.manifests.insert(worker, manifest);
 
-            delegate_as(&mut mux, Principal::User, worker, "do it");
+            let delegator = PanelId::new();
+            let task = delegate_as(&mut mux, Principal::Panel(delegator), worker, "do it");
             mux.poll_task_delivery();
             assert!(mux.submit_pending(worker));
             user_types(&mut mux, worker);
             assert!(!mux.submit_pending(worker));
             deliver(&mut mux);
-            deliver(&mut mux);
-            assert_eq!(mux.tasks.undelivered().len(), 1, "not delivered");
+
+            let info = mux.tasks.info(task).unwrap();
+            assert_eq!(info.state, TaskState::Failed);
+            assert!(mux.tasks.undelivered().is_empty(), "never typed again");
+            assert!(
+                mux.tasks
+                    .owed_reports()
+                    .iter()
+                    .any(|owed| owed.task == task && owed.delegator == Principal::Panel(delegator)),
+                "the delegator is owed the Failed report"
+            );
+            assert!(
+                task_report(&info.task).contains(TAKEN_LINE),
+                "{}",
+                task_report(&info.task)
+            );
 
             mux.compose_since.clear();
             for _ in 0..4 {
                 deliver(&mut mux);
             }
-            assert!(mux.tasks.undelivered().is_empty(), "delivered");
-            let got = logged(&mut mux, worker, &log);
-            let sends = crate::signal::send_ids(&got);
-            assert_eq!(sends.len(), 2, "pasted twice: {got:?}");
-            assert_eq!(got.matches('\r').count(), 1, "one Enter: {got:?}");
-            assert!(got.ends_with(&format!("[caucus send {}]\u{1b}[201~\r", sends[1])));
+            // The user's next key lands after anything the outbox typed.
+            user_types(&mut mux, worker);
+            let read = || String::from_utf8(std::fs::read(&log).unwrap_or_default()).unwrap();
+            assert!(mux.pump_until(|_| read().ends_with("xx")), "{:?}", read());
+            let typed = read();
+            assert_eq!(
+                crate::signal::send_ids(&typed).len(),
+                1,
+                "pasted once: {typed:?}"
+            );
+            assert!(!typed.contains('\r'), "no Enter: {typed:?}");
             mux.shutdown();
         }
 

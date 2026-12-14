@@ -1047,17 +1047,7 @@ impl TaskStore {
                     format!("caucus: the delegating panel {fate}"),
                 )
             };
-            let message = Message {
-                message_id: Uuid::new_v4().to_string(),
-                context_id: Some(task.common.context_id.clone()),
-                task_id: Some(task.common.id.to_string()),
-                role: Role::Agent,
-                parts: vec![Part::text(text)],
-                metadata: None,
-                extensions: Vec::new(),
-                reference_task_ids: Vec::new(),
-            };
-            let mut closed = task.close(state, Some(message), now);
+            let mut closed = closed_by_caucus(task, state, text, now);
             if closed.common.delegator == gone {
                 closed.common.reported = closed.common.status_seq;
             }
@@ -1079,6 +1069,34 @@ impl TaskStore {
             }
         }
         deltas
+    }
+
+    /// Fail the open task `task` by caucus, saying `why`: an instruction of
+    /// it went undelivered and is not sent again. `None` once it is closed.
+    pub fn fail_undelivered(
+        &mut self,
+        task: TaskId,
+        why: &str,
+        now: DateTime<Utc>,
+    ) -> std::io::Result<Option<Delta>> {
+        let Some(Entry::Open(open)) = self.tasks.get(&task) else {
+            return Ok(None);
+        };
+        let before: TaskState = open.state.into();
+        let text = format!("caucus: {why}");
+        let closed = closed_by_caucus(open.clone(), TerminalState::Failed, text, wire_time(now));
+        let entry = Entry::Closed(closed);
+        let delta = Delta {
+            task_id: entry.common().id,
+            tenant: entry.common().tenant,
+            delegator: entry.common().delegator,
+            by: Actor::Caucus,
+            before: Some(before),
+            after: entry.state(),
+            updates: vec![status_update(&entry)],
+        };
+        self.commit(entry)?;
+        Ok(Some(delta))
     }
 
     /// Re-address every task that names `old` (as assignee or delegator) to
@@ -1403,6 +1421,26 @@ fn parse_page_token(token: &str) -> Option<(DateTime<Utc>, TaskId)> {
     let (micros, id) = token.split_once(':')?;
     let at = DateTime::from_timestamp_micros(micros.parse().ok()?)?;
     Some((at, id.parse().ok()?))
+}
+
+/// `task` closed in `state` with caucus's status message `text`.
+fn closed_by_caucus(
+    task: OpenTask,
+    state: TerminalState,
+    text: String,
+    now: DateTime<Utc>,
+) -> ClosedTask {
+    let message = Message {
+        message_id: Uuid::new_v4().to_string(),
+        context_id: Some(task.common.context_id.clone()),
+        task_id: Some(task.common.id.to_string()),
+        role: Role::Agent,
+        parts: vec![Part::text(text)],
+        metadata: None,
+        extensions: Vec::new(),
+        reference_task_ids: Vec::new(),
+    };
+    task.close(state, Some(message), now)
 }
 
 fn status_update(entry: &Entry) -> StreamResponse {
