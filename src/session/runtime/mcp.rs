@@ -284,9 +284,9 @@ impl McpToolSurface for Multiplexer {
 }
 
 impl Multiplexer {
-    /// `send_keys` with its turn bookkeeping, carrying a conditional send's
-    /// `waiter` to whatever part of the input is still owed. The waiter comes
-    /// back when nothing is owed (the caller answers it) or with the error.
+    /// `send_keys` carrying a conditional send's `waiter` to whatever part of
+    /// the input is still owed. The waiter comes back when nothing is owed
+    /// (the caller answers it) or with the error.
     fn send_keys_with(
         &mut self,
         panel: PanelId,
@@ -298,14 +298,19 @@ impl Multiplexer {
         // Frame + write through the shared delivery path (see `deliver_text` /
         // `plan_delivery`): a bracketed paste's submitting `\r` is held out of
         // the burst and delivered later as a discrete keypress.
-        let done = self.deliver_text(panel, text, enter, waiter)?;
+        self.deliver_text(panel, text, enter, waiter, kind)
+    }
 
+    /// The turn bookkeeping of a line `text` submitted as `kind`, whose text
+    /// has just been written to `panel`.
+    fn note_written_submission(&mut self, panel: PanelId, text: &str, kind: Submission) {
         // Delivering a prompt opens a capture turn and flips the panel to
         // `Working` (`docs/design.md` §4) — only when the line is submitted,
-        // since a partial line is not yet a turn. The commitment is made here
-        // even when the submit is deferred: caucus has decided to submit, and
-        // the deferral is only the mechanical separation the agent needs to
-        // accept the Enter.
+        // since a partial line is not yet a turn, and only once its text has
+        // reached the PTY: input held for a booting agent may be refused or
+        // never written. The commitment is made here even when the submit is
+        // deferred: caucus has decided to submit, and the deferral is only the
+        // mechanical separation the agent needs to accept the Enter.
         //
         // A *local* slash command is not a prompt: it runs entirely inside the
         // agent client, starts no agent turn, and so fires no Stop hook — the
@@ -327,16 +332,13 @@ impl Multiplexer {
         // Direct typing cannot be classified (keystrokes arrive byte-by-byte,
         // so the submitted line never exists here) — that path is covered by
         // the lifecycle hooks and `poll_lost_turns` reconciliation instead.
-        if enter {
-            match classify_local_slash_command(text) {
-                Some(LocalCommandKind::HookClosed) => {
-                    self.local_commands_without_turn.insert(panel);
-                }
-                Some(LocalCommandKind::Hookless) => {}
-                None => self.note_submission(panel, kind),
+        match classify_local_slash_command(text) {
+            Some(LocalCommandKind::HookClosed) => {
+                self.local_commands_without_turn.insert(panel);
             }
+            Some(LocalCommandKind::Hookless) => {}
+            None => self.note_submission(panel, kind),
         }
-        Ok(done)
     }
 
     /// A conditional `send_keys`, from [`Multiplexer::drain_control`]. Refused
@@ -587,6 +589,7 @@ struct HeldText {
     text: String,
     enter: bool,
     waiter: Option<SendWaiter>,
+    kind: Submission,
 }
 
 /// A conditional `send_keys`'s condition and parked reply. It rides with the
@@ -714,13 +717,15 @@ impl Multiplexer {
     ///
     /// A conditional send's `waiter` is stored with whatever stays owed, or
     /// handed back: in `Ok` when the input is written in full, in the
-    /// [`Undelivered`] on failure.
-    pub(crate) fn deliver_text(
+    /// [`Undelivered`] on failure. A line submitted (`enter`) opens its turn,
+    /// as `kind`, when its text is written.
+    pub(super) fn deliver_text(
         &mut self,
         panel: PanelId,
         text: &str,
         enter: bool,
         waiter: Option<SendWaiter>,
+        kind: Submission,
     ) -> Result<Option<SendWaiter>, Undelivered> {
         let Some(p) = self.panels.iter().find(|p| p.id == panel) else {
             return Err(Undelivered {
@@ -733,6 +738,7 @@ impl Multiplexer {
             text: text.to_owned(),
             enter,
             waiter,
+            kind,
         };
         let slot = self.pending_submits.iter_mut().find(|s| s.panel == panel);
         match slot.map(|s| &mut s.stage) {
@@ -753,19 +759,21 @@ impl Multiplexer {
                 panel,
                 stage: SubmitStage::Booting(vec![held]),
             }),
-            _ => return self.write_delivery(panel, text, enter, held.waiter),
+            _ => return self.write_delivery(panel, text, enter, held.waiter, kind),
         }
         Ok(None)
     }
 
     /// Write `text` framed for `panel`'s current input mode, deferring a
-    /// bracketed paste's `\r` and with it `waiter`.
+    /// bracketed paste's `\r` and with it `waiter`. The single place a send's
+    /// text reaches the PTY, so the turn a submitted line opens is noted here.
     fn write_delivery(
         &mut self,
         panel: PanelId,
         text: &str,
         enter: bool,
         waiter: Option<SendWaiter>,
+        kind: Submission,
     ) -> Result<Option<SendWaiter>, Undelivered> {
         let Some(p) = self.panels.iter_mut().find(|p| p.id == panel) else {
             return Err(Undelivered {
@@ -785,11 +793,16 @@ impl Multiplexer {
         // paste, or it is swallowed during the `[Pasted text #N]` commit. The
         // hold scales with the paste size (the commit it races is larger for a
         // bigger paste), so the byte count is threaded through.
-        if plan.defer_submit {
+        let done = if plan.defer_submit {
             self.enqueue_submit(panel, text.len(), waiter);
-            return Ok(None);
+            None
+        } else {
+            waiter
+        };
+        if enter {
+            self.note_written_submission(panel, text, kind);
         }
-        Ok(waiter)
+        Ok(done)
     }
 
     /// Record a deferred submit for `panel`: its held-back `\r` becomes
@@ -853,6 +866,7 @@ impl Multiplexer {
                         text,
                         enter,
                         waiter,
+                        kind,
                     } in queue
                     {
                         if let Some(w) = &waiter
@@ -863,7 +877,7 @@ impl Multiplexer {
                             }
                             continue;
                         }
-                        match self.write_delivery(panel, &text, enter, waiter) {
+                        match self.write_delivery(panel, &text, enter, waiter, kind) {
                             Ok(done) => {
                                 // A bare Enter has no paste to wait behind and
                                 // went inline: its submit reached the PTY now.
@@ -1302,7 +1316,11 @@ mod tests {
 
         McpToolSurface::send_keys(&mut mux, id, "first", true).unwrap();
         McpToolSurface::send_keys(&mut mux, id, "second", true).unwrap();
-        assert_eq!(mux.prompt_effect_armed(id), Some(false), "Enter still owed");
+        assert_eq!(
+            mux.prompt_effect_armed(id),
+            None,
+            "no turn opens before its text is written"
+        );
         pump_until(&mut mux, Duration::from_millis(300), &|_| false);
         mux.poll_pending_submits();
         pump_until(&mut mux, Duration::from_millis(100), &|_| false);
@@ -1702,6 +1720,34 @@ mod tests {
             "the Enter was written"
         );
         assert!(!mux.submit_pending(id));
+        mux.shutdown();
+    }
+
+    /// A send held for a booting agent opens its turn only when its text is
+    /// written: one refused when the agent comes up leaves the panel as it
+    /// was, with no turn open and no prompt owed a Stop.
+    #[tokio::test]
+    async fn a_held_send_refused_at_the_flush_opens_no_turn() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        let panel = mux.panels.iter_mut().find(|p| p.id == id).unwrap();
+        panel.state = PanelState::Spawning;
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "held", true, when(&["spawning"], None), tx);
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(mux.reported_state(id).unwrap().as_str(), "spawning");
+
+        bracket(&mut mux, id);
+        show_menu(&mut mux, id);
+        mux.poll_pending_submits();
+        let (state, _, message) = refused(rx.try_recv().unwrap());
+        assert_eq!(state, "awaiting_selection");
+        assert!(message.contains("nothing was written"), "{message}");
+        let panel = mux.panels.iter().find(|p| p.id == id).unwrap();
+        assert_ne!(panel.state(), PanelState::Working);
+        assert_eq!(mux.prompt_effect_armed(id), None);
+        assert!(!mux.outstanding_prompts.contains_key(&id));
         mux.shutdown();
     }
 

@@ -433,12 +433,15 @@ mod tests {
             other => panic!("expected Panels, got {other:?}"),
         }
 
-        // `enter=true` opened a capture turn and flipped each real panel to
-        // `Working`; the ghost did nothing.
+        // Each real panel took the text with `enter=true`: written and its
+        // turn opened (`Working`), or held, Enter included, for an agent still
+        // booting, whose turn opens when it is written. The ghost did nothing.
         for id in [a, b] {
-            assert_eq!(
-                mux.panels().iter().find(|p| p.id == id).unwrap().state(),
-                PanelState::Working,
+            let state = mux.panels().iter().find(|p| p.id == id).unwrap().state();
+            assert!(
+                state == PanelState::Working
+                    || (state == PanelState::Spawning && mux.submit_pending(id)),
+                "{state:?}"
             );
         }
 
