@@ -112,6 +112,7 @@ pub fn embedded_defaults() -> Vec<RoleSpec> {
             mcp_config: None,
             strict_mcp_config: false,
             skills: Vec::new(),
+            reports_via: Default::default(),
         }
     }
     vec![
@@ -249,6 +250,7 @@ impl From<Vec<RoleSpec>> for RolesConfig {
                     mcp_config: s.mcp_config,
                     strict_mcp_config: s.strict_mcp_config,
                     skills: s.skills,
+                    reports_via: s.reports_via,
                 },
             );
         }

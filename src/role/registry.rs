@@ -221,6 +221,7 @@ mod tests {
             mcp_config: None,
             strict_mcp_config: false,
             skills: Vec::new(),
+            reports_via: Default::default(),
         }
     }
 

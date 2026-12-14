@@ -20,6 +20,7 @@ use crate::a2a::model::{
 use crate::a2a::store::{Delta, Principal, TaskError, TaskId, TaskInfo};
 use crate::agent::lane_event::LaneEventKind;
 use crate::mcp::protocol::{A2aCall, ControlResponse, ErrorCode, SendCondition};
+use crate::role::spec::ReportsVia;
 use crate::session::id::PanelId;
 
 /// Panel states a task envelope may be typed into: never over a chooser.
@@ -373,6 +374,23 @@ impl Multiplexer {
             .insert(panel, InFlight { sent, reply: rx });
     }
 
+    /// How `panel`'s role reports: its preset's `reports_via`, or for an
+    /// ad-hoc label the generic spec it was spawned with.
+    fn reports_via(&self, panel: PanelId) -> ReportsVia {
+        let Some(role) = self
+            .panels
+            .iter()
+            .find(|p| p.id == panel)
+            .map(|p| p.role.as_str())
+        else {
+            return ReportsVia::default();
+        };
+        match self.config.roles.get(role) {
+            Ok(spec) => spec.reports_via.clone(),
+            Err(_) => self.generic_role_spec(role).reports_via,
+        }
+    }
+
     /// The settle report on `info` its delegator reads, from the assignee.
     fn report_envelope(&self, info: &TaskInfo) -> String {
         let from = self.sender_label(Principal::Panel(info.tenant));
@@ -463,6 +481,7 @@ impl Multiplexer {
         if self.tasks.has_open_delegated_by(panel) {
             return;
         }
+        let reports = self.reports_via(panel);
         for task in self.tasks.owed_reminder(panel) {
             let Some(state) = self.tasks.get(&task.to_string()).map(|t| t.state) else {
                 continue;
@@ -471,12 +490,8 @@ impl Multiplexer {
                 warn!(%task, %err, "task reminder not recorded; not sent");
                 continue;
             }
-            let body = format!(
-                "reminder: your turn ended with this task still {}. Your last message is \
-                 not the result — report it: caucus task update {task} --state \
-                 completed|failed|rejected|input-required|auth-required --text \"…\"",
-                state.words()
-            );
+            let body =
+                crate::role::prompt::task_reminder(&reports, &task.to_string(), state.words());
             self.outbox.notice(panel, envelope(task, "caucus", &body));
             self.record_lane_event(
                 panel,
@@ -1785,6 +1800,33 @@ mod tests {
                 mux.main_stranded_last_nudge.is_some(),
                 "the loose panel strands main"
             );
+            mux.shutdown();
+        }
+
+        /// A panel whose role reports through a tool is reminded to use
+        /// that tool, not a shell command it cannot run.
+        #[tokio::test]
+        async fn a_tool_role_is_reminded_with_its_tool() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let mut specs: Vec<crate::role::spec::RoleSpec> =
+                mux.config.roles.specs().cloned().collect();
+            let mut daq = mux.config.roles.get("worker").unwrap().clone();
+            daq.name = "bl-daq".into();
+            daq.reports_via = ReportsVia::Tool("task_update".into());
+            specs.push(daq);
+            mux.config.roles = crate::role::registry::RoleRegistry::from_specs(specs);
+            let worker = agent(&mut mux, "bl-daq");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            stop(&mut mux, worker);
+            let notice = mux.outbox.notices[&worker].front().unwrap().clone();
+            assert!(
+                notice.contains(&format!("call the `task_update` tool for task {task}")),
+                "{notice}"
+            );
+            assert!(!notice.contains("caucus task update"), "{notice}");
             mux.shutdown();
         }
 

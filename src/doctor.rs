@@ -1228,6 +1228,7 @@ mod tests {
             mcp_config: None,
             strict_mcp_config: false,
             skills: Vec::new(),
+            reports_via: Default::default(),
         };
         // `RoleSpec::allows_task` is the predicate `run` uses for the audit.
         assert!(spec.allows_task());

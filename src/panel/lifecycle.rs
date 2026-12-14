@@ -408,6 +408,7 @@ mod tests {
                 mcp_config: None,
                 strict_mcp_config: false,
                 skills: Vec::new(),
+                reports_via: Default::default(),
             },
             agent_name: "reviewer-r1".into(),
             ..SpawnRequest::default()

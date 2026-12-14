@@ -739,7 +739,7 @@ impl Multiplexer {
     /// `worker` was somehow removed from the registry (the embedded defaults
     /// make that practically impossible, but the fallback keeps the free-form
     /// path total — a label can never fail to resolve to a spec).
-    fn generic_role_spec(&self, role: &str) -> RoleSpec {
+    pub(super) fn generic_role_spec(&self, role: &str) -> RoleSpec {
         let mut spec = self
             .config
             .roles
@@ -760,6 +760,7 @@ impl Multiplexer {
                 mcp_config: None,
                 strict_mcp_config: false,
                 skills: Vec::new(),
+                reports_via: Default::default(),
             });
         // The label is the caller's, the defaults are worker's.
         spec.name = role.to_string();

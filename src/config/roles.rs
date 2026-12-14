@@ -24,7 +24,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::a2a::model::AgentSkill;
-use crate::role::spec::{AgentCli, RoleSpec};
+use crate::role::spec::{AgentCli, ReportsVia, RoleSpec};
 
 /// On-disk representation of a `roles.toml` file. One entry per role.
 ///
@@ -69,6 +69,9 @@ pub struct RoleEntry {
     /// `[[roles.<name>.skills]]`: the role's A2A agent-card skills.
     #[serde(default)]
     pub skills: Vec<AgentSkill>,
+    /// `reports_via = "shell" | "tool:<name>"`.
+    #[serde(default)]
+    pub reports_via: ReportsVia,
 }
 
 fn default_permission_mode() -> String {
@@ -149,6 +152,7 @@ impl RolesConfig {
                     mcp_config: entry.mcp_config,
                     strict_mcp_config: entry.strict_mcp_config,
                     skills: entry.skills,
+                    reports_via: entry.reports_via,
                 }
             })
             .collect()
@@ -220,6 +224,7 @@ mod tests {
                     mcp_config: None,
                     strict_mcp_config: false,
                     skills: Vec::new(),
+                    reports_via: Default::default(),
                 },
             )]),
             main: None,
@@ -239,6 +244,7 @@ mod tests {
                     mcp_config: None,
                     strict_mcp_config: false,
                     skills: Vec::new(),
+                    reports_via: Default::default(),
                 },
             )]),
             main: None,
@@ -303,6 +309,27 @@ mod tests {
         assert_eq!(spec.tools, Some(Vec::new()));
         assert_eq!(spec.mcp_config, Some(PathBuf::from("gate/daq.json")));
         assert!(spec.strict_mcp_config);
+        assert_eq!(spec.reports_via, ReportsVia::Shell, "shell unless set");
+    }
+
+    /// `reports_via` reads `shell` or `tool:<name>`; anything else fails the
+    /// load instead of leaving a role told to use a shell it lacks.
+    #[test]
+    fn parses_how_a_role_reports() {
+        let parse = |value: &str| {
+            toml::from_str::<RolesConfig>(&format!(
+                "[roles.bl-daq]\nsystem_prompt_template = \"roles/worker.md\"\nreports_via = \"{value}\"\n"
+            ))
+            .map(|cfg| cfg.into_specs().remove(0).reports_via)
+        };
+        assert_eq!(
+            parse("tool:task_update").unwrap(),
+            ReportsVia::Tool("task_update".into())
+        );
+        assert_eq!(parse("shell").unwrap(), ReportsVia::Shell);
+        for bad in ["tool:", "tool:a b", "mcp", "Shell"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

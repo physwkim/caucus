@@ -476,6 +476,10 @@ in-band로 응답할 길이 없다(이것이 정확히 caucus가 피하려는 st
     `tools`에서도 제거된다(I-7). codex에는 대응 플래그가 없으므로 이 필드 중 하나라도
     둔 role은 codex로 spawn되지 않는다(role 자체의 `agent_cli`든 override든 spawn 에러).
   - 내장 role은 이 필드를 두지 않으므로 argv가 이전과 같다.
+  - `reports_via = "shell"`(기본) | `"tool:<name>"`: 패널이 caucus에 보고하는 길(§13.7).
+    shell이 없는 role(예: `blgate` MCP 하나만 보는 빔라인 역할)은 `"tool:task_update"`처럼
+    그 도구를 적는다. 그런 role에는 task contract와 리마인더가 그 도구를 말하고, note
+    contract(`caucus signal note`)는 붙지 않는다. 다른 값은 roles.toml 로드 오류다.
 - **`permission_mode`는 여기서 승인 게이트가 아니다.** claude에는 여전히
   `--permission-mode`로 전달되어 *행동* 효과는 남지만(특히 `plan`은 편집보다 계획
   우선), skip 플래그 위에 확인 단계를 더하지 않는다. `default` role도 허용된
@@ -2136,9 +2140,11 @@ envelope은 패널 watch(§4)를 무장하지 않는다. 그 일의 결과는 Ta
 텍스트까지 main에 배달하면 같은 일이 두 번, 다른 모양으로 보고된다. 턴·`Working`·미결 프롬프트
 회계(I-9)는 다른 프롬프트와 같다.
 
-**계약.** sub-agent 시스템 프롬프트에 task contract(`role::prompt::SUBAGENT_TASK_CONTRACT`)가 question
-contract와 같은 자리에 붙는다: `[task …]` 메시지를 받으면 아래 명령으로 보고하고, 마지막 메시지는
-결과가 아니다.
+**계약.** sub-agent 시스템 프롬프트에 task contract(`role::prompt::subagent_task_contract`)가 question
+contract와 같은 자리에 붙는다: `[task …]` 메시지를 받으면 보고하고, 마지막 메시지는 결과가 아니다.
+보고하는 길은 role의 `reports_via`(§6)가 정한다: `shell`이면 아래 명령, `tool:<name>`이면 그
+도구(task id, 상태, 한 줄 text, Artifact). 리마인더 문구(`role::prompt::task_reminder`)도 같은
+값을 따른다. ad-hoc role은 `worker` 프리셋의 값을 쓴다.
 
 ```
 caucus task update <id> --state working|input-required|auth-required|completed|failed|rejected

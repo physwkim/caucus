@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::role::spec::ReportsVia;
+
 /// The question contract appended to every **sub-agent** system prompt
 /// (`crate::agent::spawn::build_command`, `docs/design.md` §6.1): ask in plain
 /// text and end the turn, never through an interactive chooser.
@@ -104,32 +106,66 @@ contract instead: write the question as plain text and end your turn.";
 
 /// The task contract appended to every **sub-agent** system prompt
 /// (`crate::agent::spawn::build_command`, `docs/design.md` §13.7): how to
-/// answer an A2A task caucus typed into the panel as a `[task …]` envelope.
+/// answer an A2A task caucus typed into the panel as a `[task …]` envelope,
+/// through the shell command or the tool the role reports with.
 ///
 /// A task's result is what the assignee reports through caucus, never its
 /// screen: the delegator reads the task, so an agent that only writes its
 /// answer and ends the turn leaves the task `working` with no result.
-pub const SUBAGENT_TASK_CONTRACT: &str = "\
-# caucus: tasks
+pub fn subagent_task_contract(reports: &ReportsVia) -> String {
+    let (how, fields) = match reports {
+        ReportsVia::Shell => (
+            "Its result is what you report, not what you print:\n\n    \
+             caucus task update <id> --state completed --text \"one line\" \
+             [--artifact-file <path>]..."
+                .to_string(),
+            "Put the outcome in --text and anything longer in --artifact <text> \
+             or --artifact-file <path>.",
+        ),
+        ReportsVia::Tool(tool) => (
+            format!(
+                "Its result is what you report, not what you print: call the \
+                 `{tool}` tool with the task id, the state and a one-line text, \
+                 plus any artifacts."
+            ),
+            "Put the outcome in the text and anything longer in an artifact.",
+        ),
+    };
+    format!(
+        "# caucus: tasks\n\n\
+         A message that starts with `[task <id> from <sender>]` is a task handed \
+         to you through caucus. {how}\n\n\
+         - Your last message is not the result: the sender reads only the task. \
+         {fields}\n\
+         - States: `working` when you start something long; `input-required` with \
+         your question as the text when the sender must decide; `auth-required` \
+         when a human must approve before you go on; then `completed`, `failed` \
+         or `rejected` (you will not do it, and why).\n\
+         - Report before your turn ends. A task left `submitted` or `working` when \
+         your turn ends gets one reminder.\n\
+         - `[task <id> from …] canceled` means stop work on that task and do not \
+         report on it."
+    )
+}
 
-A message that starts with `[task <id> from <sender>]` is a task handed to \
-you through caucus. Its result is what you report, not what you print:
-
-    caucus task update <id> --state completed --text \"one line\" [--artifact-file <path>]...
-
-- Your last message is not the result: the sender reads only the task. Put \
-the outcome in --text and anything longer in --artifact <text> or \
---artifact-file <path>.
-- States: `working` when you start something long; `input-required` with \
-your question as --text when the sender must decide; `auth-required` when a \
-human must approve before you go on; then `completed`, `failed` or \
-`rejected` (you will not do it, and why).
-- Report before your turn ends. A task left `submitted` or `working` when \
-your turn ends gets one reminder.
-- `[task <id> from …] canceled` means stop work on that task and do not \
-report on it.
-- If you cannot run shell commands, report through the task tool you were \
-given instead, with the same fields.";
+/// The reminder caucus types into a panel whose turn ended with `task` still
+/// `state` (`docs/design.md` §13.7), naming the way its role reports.
+pub fn task_reminder(reports: &ReportsVia, task: &str, state: &str) -> String {
+    let how = match reports {
+        ReportsVia::Shell => format!(
+            "caucus task update {task} --state \
+             completed|failed|rejected|input-required|auth-required --text \"…\""
+        ),
+        ReportsVia::Tool(tool) => format!(
+            "call the `{tool}` tool for task {task} with state completed, failed, \
+             rejected, input-required or auth-required and a one-line text"
+        ),
+    };
+    format!(
+        "reminder: your turn ended with this task still {state}. Your last message \
+         is not the result — report it: {how}"
+    )
+}
 
 /// The worktree contract appended to a **sub-agent that owns a git worktree**
 /// (`crate::agent::spawn::build_command`, `docs/design.md` §5).

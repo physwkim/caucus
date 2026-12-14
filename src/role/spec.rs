@@ -31,6 +31,52 @@ impl AgentCli {
     }
 }
 
+/// How a panel of a role talks to caucus (`docs/design.md` §13.7): from its
+/// shell (`caucus task update`, `caucus signal note`), or through one MCP tool
+/// it was given when it has no shell. `roles.toml` spells it
+/// `reports_via = "shell"` (the default) or `reports_via = "tool:<name>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ReportsVia {
+    #[default]
+    Shell,
+    /// The MCP tool that reports a task, named as the agent sees it.
+    Tool(String),
+}
+
+impl std::str::FromStr for ReportsVia {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.strip_prefix("tool:") {
+            None if s == "shell" => Ok(Self::Shell),
+            Some(name) if !name.is_empty() && !name.contains(char::is_whitespace) => {
+                Ok(Self::Tool(name.to_string()))
+            }
+            _ => Err(format!(
+                "reports_via must be \"shell\" or \"tool:<name>\"; got \"{s}\""
+            )),
+        }
+    }
+}
+
+impl TryFrom<String> for ReportsVia {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<ReportsVia> for String {
+    fn from(r: ReportsVia) -> Self {
+        match r {
+            ReportsVia::Shell => "shell".to_string(),
+            ReportsVia::Tool(name) => format!("tool:{name}"),
+        }
+    }
+}
+
 /// Static specification for a role (`docs/design.md` §6 / §9).
 ///
 /// `permission_mode` is kept as a free-form `String` matching the exact
@@ -73,6 +119,10 @@ pub struct RoleSpec {
     /// (`docs/design.md` §13.5); empty gives one skill named after the role.
     #[serde(default)]
     pub skills: Vec<AgentSkill>,
+    /// How the agent reports tasks and notes; decides the contracts appended
+    /// to its prompt and the reminder text.
+    #[serde(default)]
+    pub reports_via: ReportsVia,
 }
 
 impl RoleSpec {
@@ -122,6 +172,7 @@ mod tests {
             mcp_config: None,
             strict_mcp_config: false,
             skills: Vec::new(),
+            reports_via: Default::default(),
         }
     }
 

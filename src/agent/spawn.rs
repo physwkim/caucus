@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::pty::PtyCommand;
-use crate::role::spec::{AgentCli, RoleSpec};
+use crate::role::spec::{AgentCli, ReportsVia, RoleSpec};
 use crate::session::id::{PanelId, SessionId};
 
 use super::manifest::AgentManifest;
@@ -134,6 +134,7 @@ impl Default for SpawnRequest {
                 mcp_config: None,
                 strict_mcp_config: false,
                 skills: Vec::new(),
+                reports_via: Default::default(),
             },
             agent_name: String::new(),
             agent_cli_override: None,
@@ -254,10 +255,11 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     // captures a half-finished result (§4, §8.5).
     // The note contract (`role::prompt::SUBAGENT_NOTE_CONTRACT`) is the
     // mid-turn complement: `caucus signal note` posts progress / artifact /
-    // question lines over the signal socket without ending the turn (§7).
-    // The task contract (`role::prompt::SUBAGENT_TASK_CONTRACT`) says how to
-    // answer a `[task …]` envelope: report through `caucus task update`, not
-    // the screen (§13.7).
+    // question lines over the signal socket without ending the turn (§7). A
+    // role that reports through a tool has no shell, so it is left out.
+    // The task contract (`role::prompt::subagent_task_contract`) says how to
+    // answer a `[task …]` envelope: report through `caucus task update` or the
+    // role's tool, not the screen (§13.7).
     // A sub-agent with a worktree also carries the worktree contract: its cwd
     // is the worktree, but the same repo is checked out at the session root
     // too, and nothing else in its context says which checkout is its own — so
@@ -272,8 +274,11 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
         }
         parts.push(crate::role::prompt::SUBAGENT_QUESTION_CONTRACT.to_string());
         parts.push(crate::role::prompt::SUBAGENT_TURN_CONTRACT.to_string());
-        parts.push(crate::role::prompt::SUBAGENT_NOTE_CONTRACT.to_string());
-        parts.push(crate::role::prompt::SUBAGENT_TASK_CONTRACT.to_string());
+        let reports = &request.role.reports_via;
+        if *reports == ReportsVia::Shell {
+            parts.push(crate::role::prompt::SUBAGENT_NOTE_CONTRACT.to_string());
+        }
+        parts.push(crate::role::prompt::subagent_task_contract(reports));
         if let Some(worktree) = &request.worktree_path {
             parts.push(crate::role::prompt::subagent_worktree_contract(worktree));
         }
@@ -604,8 +609,8 @@ pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> 
 mod tests {
     use super::*;
     use crate::role::prompt::{
-        SUBAGENT_NOTE_CONTRACT, SUBAGENT_QUESTION_CONTRACT, SUBAGENT_TASK_CONTRACT,
-        SUBAGENT_TURN_CONTRACT,
+        SUBAGENT_NOTE_CONTRACT, SUBAGENT_QUESTION_CONTRACT, SUBAGENT_TURN_CONTRACT,
+        subagent_task_contract,
     };
 
     fn role() -> RoleSpec {
@@ -621,6 +626,7 @@ mod tests {
             mcp_config: None,
             strict_mcp_config: false,
             skills: Vec::new(),
+            reports_via: Default::default(),
         }
     }
 
@@ -715,10 +721,11 @@ mod tests {
     /// ([`SUBAGENT_QUESTION_CONTRACT`]), do not end that turn with work
     /// still running ([`SUBAGENT_TURN_CONTRACT`]), how to post mid-turn
     /// notes ([`SUBAGENT_NOTE_CONTRACT`]) and how to report a task
-    /// ([`SUBAGENT_TASK_CONTRACT`]).
+    /// ([`subagent_task_contract`]), for a role that reports from its shell.
     fn subagent_contracts() -> String {
         format!(
-            "{SUBAGENT_QUESTION_CONTRACT}\n\n{SUBAGENT_TURN_CONTRACT}\n\n{SUBAGENT_NOTE_CONTRACT}\n\n{SUBAGENT_TASK_CONTRACT}"
+            "{SUBAGENT_QUESTION_CONTRACT}\n\n{SUBAGENT_TURN_CONTRACT}\n\n{SUBAGENT_NOTE_CONTRACT}\n\n{}",
+            subagent_task_contract(&ReportsVia::Shell)
         )
     }
 
@@ -779,6 +786,33 @@ mod tests {
             .map(|w| w[1].clone())
             .expect("system prompt injected");
         assert!(prompt.contains(SUBAGENT_TURN_CONTRACT), "prompt: {prompt}");
+    }
+
+    /// A role that reports through a tool is told to use that tool for tasks,
+    /// and is not told about `caucus signal note`, which needs the shell it
+    /// does not have.
+    #[test]
+    fn a_tool_role_gets_contracts_for_its_tool() {
+        let mut role = role();
+        role.reports_via = ReportsVia::Tool("task_update".into());
+        let req = SpawnRequest {
+            role,
+            agent_name: "bl-daq-1".into(),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        let prompt = args
+            .windows(2)
+            .find(|w| w[0] == "--append-system-prompt")
+            .map(|w| w[1].clone())
+            .expect("system prompt injected");
+        assert!(
+            prompt.contains("call the `task_update` tool"),
+            "prompt: {prompt}"
+        );
+        assert!(prompt.contains(SUBAGENT_TURN_CONTRACT), "prompt: {prompt}");
+        assert!(!prompt.contains("caucus task update"), "prompt: {prompt}");
+        assert!(!prompt.contains("caucus signal"), "prompt: {prompt}");
     }
 
     /// The main worker is exempt: it is the panel a human watches, and it is the
