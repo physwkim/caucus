@@ -861,13 +861,7 @@ async fn event_loop(
         mux.poll_notifications();
         prof.lap("poll_notifications");
 
-        // 4e. Held `/clear` starts — adopt each its transcript proves the
-        //     panel's. Before lost-turn recovery, which would otherwise close
-        //     the command without moving the panel to its new conversation.
-        mux.poll_held_clears();
-        prof.lap("poll_held_clears");
-
-        // 4f. Lost-turn recovery — a panel wedged `Working` with no Stop hook
+        // 4e. Lost-turn recovery — a panel wedged `Working` with no Stop hook
         //     coming (a hookless local slash command like `/model`, or a
         //     dropped Stop) is reconciled to `Idle` once its PTY has sat idle
         //     at a static prompt long enough. Runs after the pump (grids are

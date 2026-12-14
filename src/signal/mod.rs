@@ -56,6 +56,14 @@ pub struct TurnSignal {
     /// `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wants_reply: bool,
+    /// The claude that ran the hook: Claude Code sets `CLAUDE_PID` to its
+    /// own pid in everything it starts, and a claude an agent runs inside its
+    /// panel sets its own, so the signal is its panel's own exactly when this
+    /// is the pid of the process the panel started (`docs/design.md` §7.10).
+    /// `None` from a poster that does not know it: codex `notify`, or a
+    /// claude or `caucus` too old to set or send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_pid: Option<u32>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -80,6 +88,7 @@ impl TurnSignal {
             last_message,
             transcript_path,
             wants_reply: false,
+            claude_pid: None,
             raw_hook_payload,
         }
     }
@@ -200,9 +209,8 @@ pub enum CompactTrigger {
 }
 
 /// What kind of lifecycle event a [`LifecycleSignal`] carries. Serialised
-/// internally tagged on `kind` (`post_compact` / `session_start` /
-/// `session_end`) so the wire vocabulary stays disjoint from turn signals and
-/// notes.
+/// internally tagged on `kind` (`post_compact` / `session_start`) so the wire
+/// vocabulary stays disjoint from turn signals and notes.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LifecycleKind {
@@ -215,11 +223,6 @@ pub enum LifecycleKind {
     /// string so a source this binary does not know is ignored, not a parse
     /// failure that drops the line.
     SessionStart { source: String },
-    /// A session ended (`SessionEnd` hook), with Claude Code's `reason`. Its
-    /// payload names the conversation that ended, so `reason = clear` from the
-    /// panel's own conversation is what lets the `SessionStart(clear)` after
-    /// it move the panel to the new conversation (`docs/design.md` §7.10).
-    SessionEnd { reason: String },
 }
 
 /// One session-lifecycle signal, posted by the `PostCompact` / `SessionStart`
@@ -234,6 +237,9 @@ pub struct LifecycleSignal {
     pub ts: DateTime<Utc>,
     #[serde(flatten)]
     pub kind: LifecycleKind,
+    /// The claude that ran the hook ([`TurnSignal::claude_pid`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_pid: Option<u32>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -251,6 +257,7 @@ impl LifecycleSignal {
             panel_id,
             ts: Utc::now(),
             kind,
+            claude_pid: None,
             raw_hook_payload,
         }
     }

@@ -67,6 +67,12 @@ const OUTER_TERMINAL_VARS: &[&str] = &[
     "ITERM_SESSION_ID",
 ];
 
+/// Set by Claude Code, in everything it starts, to its own pid. A panel's
+/// hooks report it to say which claude ran them, so the value a panel starts
+/// with must come from a claude inside it: one inherited from a claude that
+/// started caucus would name that claude instead.
+const OUTER_AGENT_VARS: &[&str] = &["CLAUDE_PID"];
+
 /// How to launch the child process inside a PTY.
 #[derive(Debug, Clone)]
 pub struct PtyCommand {
@@ -106,7 +112,7 @@ impl PtyCommand {
         // panel's environment identical whether caucus runs bare or inside
         // tmux.
         builder.env("TERM", PANEL_TERM);
-        for var in OUTER_TERMINAL_VARS {
+        for var in OUTER_TERMINAL_VARS.iter().chain(OUTER_AGENT_VARS) {
             builder.env_remove(var);
         }
         // These entries (the `CAUCUS_*` vars, §7.1) are layered on last, so
@@ -361,6 +367,11 @@ impl LocalPty {
         Ok(())
     }
 
+    /// The child's pid.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     /// Send the child `SIGHUP` once and return when it was sent. `kill` gives
     /// the child [`HANGUP_GRACE`](Self::HANGUP_GRACE) from then, so hanging
     /// up several panels before killing any lets their exits overlap.
@@ -490,6 +501,15 @@ impl Pty {
     /// Spawn `command` in a local PTY sized `cols x rows`.
     pub(crate) fn spawn(command: &PtyCommand, cols: u16, rows: u16) -> Result<Self, PtyError> {
         LocalPty::spawn(command, cols, rows).map(Pty::Local)
+    }
+
+    /// The pid of the process the panel started, on the machine it runs on;
+    /// `None` for a remote one its daemon has not reported.
+    pub(crate) fn agent_pid(&self) -> Option<u32> {
+        match self {
+            Pty::Local(local) => local.pid(),
+            Pty::Remote(remote) => remote.agent_pid(),
+        }
     }
 
     /// The sub-host this PTY runs on, or `None` for a local one.

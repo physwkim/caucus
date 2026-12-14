@@ -593,8 +593,8 @@ caucus가 tmux 안에서 돌든 밖에서 돌든 구성상 동일하고, 패널 
 설치한다 — Claude `~/.claude/settings.json`에 merge하고 `.bak` 백업을 남긴다.
 ssh 서브호스트에서는 `caucus host bridge`가 연결될 때마다 같은 설치를 돌린다 —
 hook이 이미 최신이면 settings.json은 건드리지 않는다.
-같은 설치가 `PostCompact` / `SessionStart` / `SessionEnd` hook도 함께 wire한다 —
-스크립트는 하나이고, 이벤트별 인자만 다르다 (§7.9, §7.10). 설치는 `HOOK_EVENTS`가 나열한
+같은 설치가 `PostCompact` / `SessionStart` hook도 함께 wire한다 —
+스크립트는 하나이고, 이벤트별 인자만 다르다 (§7.9). 설치는 `HOOK_EVENTS`가 나열한
 이벤트만 남기고, settings.json에 있는 **다른 모든** 이벤트의 caucus hook은
 제거한다 — caucus가 은퇴시킨 이벤트(예: 미출시 빌드가 설치한 `PreCompact`)가
 이제는 받지 않는 인자로 스크립트를 계속 호출하는 것을 막는다.
@@ -619,8 +619,7 @@ hook을 실행하게 되어 어떤 패널도 신호를 보내지 못하고 어�
 #!/bin/sh
 # CAUCUS_* env는 caucus가 패널 spawn 시 주입. Claude hook payload는 stdin JSON.
 # $1은 hook 이벤트 인자: Stop 항목은 인자 없이(기본 stop), PostCompact/
-# SessionStart/SessionEnd 항목은 post-compact / session-start / session-end를
-# 넘긴다 (§7.9, §7.10).
+# SessionStart 항목은 post-compact / session-start를 넘긴다 (§7.9).
 kind="${1:-stop}"
 # PATH에 caucus가 없으면 main이 이 호스트에 둔 사본을 쓴다.
 command -v caucus >/dev/null 2>&1 || PATH="$HOME/.caucus/bin:$PATH"
@@ -1066,80 +1065,69 @@ quiescence 창으로 게이트되어 있어 제2의 자유 settle 경로가 아�
   발화하지 않는다. `caucus doctor`가 hook 설치 여부는 보지만 Claude Code 버전은
   검증하지 않는다.
 
-### 7.10 대화 바인딩 — 신호는 패널 자신의 대화일 때만 센다
+### 7.10 신호의 주인 — 패널이 띄운 claude가 보낸 신호만 센다
 
 **문제**: env 경로(§7.3)의 신호는 `CAUCUS_*` env로 패널을 지목한다. 그런데 env는
 agent가 띄우는 모든 프로세스에 상속된다 — 패널의 agent가 Bash로 `claude -p`를
-돌리면 그 중첩 claude의 Stop hook도 같은 패널 id로 신호를 보낸다. 이전에는 그
-신호가 패널의 턴 종료로 처리되어 round가 중첩 실행의 답을 last message로 실은 채
-조기 배달됐고(실측), `record_turn_completed`가 패널의 `claude_session_id`를 중첩
-대화 id로 덮어썼다 — `TurnCompleted` lane event의 transcript도 남의 것이 된다.
-main 패널이면 `CAUCUS_HOOK_REPLY=1`까지 상속돼 round가 중첩 claude의 hook 응답으로
-빠져나갈 수 있었다.
+돌리면 그 중첩 claude의 hook도 같은 패널 id로 신호를 보낸다. 이전에는 그 신호가
+패널의 턴 종료로 처리되어 round가 중첩 실행의 답을 last message로 실은 채 조기
+배달됐고(실측), `record_turn_completed`가 패널의 `claude_session_id`를 중첩 대화
+id로 덮어썼다. main 패널이면 `CAUCUS_HOOK_REPLY=1`까지 상속돼 round가 중첩
+claude의 hook 응답으로 빠져나갈 수 있었다.
 
-**규칙**: hook payload의 `session_id`(Claude 대화 id)가 신호의 정체다. env의 패널
-id는 라우팅 힌트일 뿐이다.
+**규칙**: hook을 실행한 claude 프로세스가 신호의 주인이다. **신호는 그 claude가
+패널이 띄운 프로세스일 때만 패널의 것이다.**
 
-- **바인딩은 spawn에서 정해진다.** claude 패널은 새 대화면 caucus가 만든 UUID로
-  `claude --session-id <uuid>`, 재개면 `--resume <id>`로 뜨고, manifest의
+- Claude Code는 자기가 띄우는 모든 자식(hook, Bash 도구)의 env에 `CLAUDE_PID`를
+  자기 pid로 넣는다(2.1.246·2.1.346 바이너리에서 확인: `CLAUDE_PID:String(process.pid)`).
+  중첩 claude는 상속받은 값을 자기 pid로 덮어쓴다. 실측(Linux, 2.1.346): 패널
+  claude의 hook은 `python3 → sh -c → claude(패널)`이고 `CLAUDE_PID`가 그 pid,
+  Bash 도구로 띄운 `claude -p`(백그라운드 포함)의 hook은 `python3 → sh -c →
+  claude -p → bash → claude(패널)`이고 `CLAUDE_PID`가 중첩 claude의 pid다.
+  `/clear` 전후로 패널 claude의 pid는 같다(`SessionEnd(clear)`·`SessionStart(clear)`·
+  다음 Stop 모두 같은 pid). `claude -p /clear`의 시작·끝은 중첩 pid다.
+- `caucus signal post`(Stop·lifecycle)는 `CLAUDE_PID`를 `claude_pid`로 싣는다.
+  codex notify는 싣지 않는다.
+- 패널이 띄운 프로세스의 pid는 PTY를 가진 쪽이 안다: 로컬 패널은 caucus의 PTY
+  자식, sub-host 패널은 daemon이 `Spawned`·welcome(`HostPanel`)으로 보고한다
+  (`Pty::agent_pid`). caucus는 claude를 PTY 자식으로 직접 exec한다.
+- **판정은 단일 진입점** `Multiplexer::ingest_signal`(로컬 소켓·sub-host 공통)의
+  `is_panels_own`: `claude_pid`와 패널의 pid가 둘 다 있으면 같을 때만 패널의
+  신호다. 다르면 drop — reply sender도 drop(allow)되고 manifest·lane event
+  스트림·round 어디에도 닿지 않는다. `claude_pid`가 없으면(codex notify, 구버전
+  claude·caucus) 패널의 신호로 센다.
+- 패널의 env에는 바깥 claude의 `CLAUDE_PID`가 남지 않는다 — PTY spawn이 지운다
+  (`OUTER_AGENT_VARS`). caucus를 claude 안에서 띄워도 패널의 hook이 보는
+  `CLAUDE_PID`는 패널 안의 claude가 넣은 값뿐이다.
+- **대화 id는 패널 자신의 신호를 따른다.** claude 패널은 새 대화면 caucus가 만든
+  UUID로 `claude --session-id <uuid>`, 재개면 `--resume <id>`로 뜨고, manifest의
   `claude_session_id`는 첫 신호 전부터 그 id다(`agent::spawn::ClaudeSession`).
-  첫 신호로 바인딩을 배우는 방식은 첫 턴 안의 중첩 실행이 먼저 도착하면 그대로
-  뚫리므로 쓰지 않는다. codex 패널은 Claude 대화가 없다(`None`). 바인딩된 대화와
-  `--resume`할 수 있는 대화는 다르다 — 턴이 한 번도 없으면 디스크에 대화가 없다.
-  그래서 restart·session record·`caucus resume`은 `resumable_session_id()`(그
-  대화의 턴이 caucus에 도착한 뒤에만 `Some`)를 쓰고, 없으면 새 대화로 뜬다.
-- **판정은 단일 진입점** `Multiplexer::ingest_signal`(로컬 소켓·sub-host 공통)에서:
-  turn/lifecycle 신호의 payload가 대화를 지목하지 않거나(codex notify — notify는
-  패널별 `-c` 인자라 아무도 상속하지 않는다) 패널의 대화를 지목하면 그 패널의
-  신호다. 다른 대화를 지목한 turn 신호는 env 없는 신호와 똑같이 §7.8 해석기로
-  증명을 요구받는다(exact id / transcript lineage). 증명 못 하면 reply sender를
-  drop(allow)하고 아무것도 바꾸지 않는다 — manifest·lane event 스트림·round
-  어디에도 닿지 않는다.
-- **lineage는 이어짐만 센다.** 중첩 `claude -p`의 transcript도 `derived-from`
-  레코드로 부모(패널의) 대화를 명시하지만 `via: "subprocess"`다. 이어짐은
-  `via: "clear" | "compact"`뿐이며, 알 수 없는 `via`도 세지 않는다.
-- **`/clear`는 새 대화를 시작한다**(새 `session_id`; compaction은 id를 유지 —
-  실측). Claude는 `SessionEnd(clear)` hook이 돌아온 뒤 `SessionStart(clear)`를
-  발화하고, 새 transcript는 `SessionStart` hook이 돌아온 뒤에야 쓴다(실측: hook이
-  3초 기다려도 파일이 없고, 돌아온 지 0.1초 뒤 `derived-from` 레코드와 함께 생긴다).
-  `claude -p /clear`도 `SessionStart(clear)`를 발화한다(실측). 패널의 대화가 아닌
-  `SessionStart(clear)`는 버리지 않고 `clear::ClearPairings` 하나가 판정한다. 규칙:
-  **패널은 `/clear`가 시작한 대화로, 그 시작이 패널의 대화를 잇는다고 증명될 때만
-  옮겨진다 — 패널 자신의 `SessionEnd(clear)` 뒤 첫 시작이거나, transcript의
-  `derived-from` 레코드가 `via: "clear"`로 패널의 대화를 가리킬 때. 잡아 둔 시작은
-  모두 정확히 한 번, 채택되거나 버려진다.** 상태는 패널마다 `Ended`(끝이 와서 다음
-  시작을 기다림)와 `Held`(끝 없이 온 시작들, 도착 순) 중 하나이고, 상태를 떠나는 모든
-  길이 판정(`Decision`)을 돌려준다.
-  - 끝의 증명은 순서에 기댄다. lifecycle post는 caucus가 그 줄을 큐에 넣은 뒤에야
-    돌아오고(`send_line_queued`), Claude는 `SessionEnd` hook이 돌아온 뒤에야
-    `SessionStart`를 발화하므로, 끝이 알린 시작은 이 머신에서도 sub-host를 거쳐서도
-    끝 뒤에 도착한다. 그래서 끝 뒤 첫 시작은 transcript 없이 바로 채택하고, 끝보다
-    먼저 와 잡혀 있던 시작은 그 끝의 것이 아니므로 버린다.
-  - 끝 없이 온 시작은 transcript로 판정한다(`poll_held_clears`, 매 tick): 패널의
-    대화를 가리키면 채택(나머지는 버림), 다른 대화를 가리키거나 메시지가 먼저 나오면
-    버린다. 읽을 transcript가 없으면(sub-host 패널, `transcript_path` 없음) 증명할 길이
-    없어 바로 버리고, 아직 안 쓰였으면 `CLEAR_PROOF_WAIT`(2분)까지 기다린 뒤 버린다.
-    읽기는 `derived-from`이나 첫 메시지에서 멈춘다.
-  - 패널 자신의 다른 신호가 오면 잡아 둔 시작은 모두 버려지고, 시작이 따르지 않은
-    끝은 `CLEAR_PROOF_WAIT` 뒤 닫힌다.
-
-  채택은 패널을 새 대화로 옮기고(`manifest::record_conversation` + session record
-  재기록) `/clear` phase를 닫는다. 중첩 `/clear`의 `SessionEnd`는 남의 대화라
-  무시된다.
-- `SessionEnd` hook은 `HOOK_EVENTS`에 추가돼 `caucus init --install-hook`이
-  설치한다(doctor가 누락을 경고).
+  패널 자신의 `SessionStart`가 다른 대화를 지목하면(`/clear`가 시작한 새 대화,
+  다른 대화의 resume) 그 대화로 옮긴다(`follow_conversation` →
+  `manifest::record_conversation` + session record 재기록). 패널 자신의 Stop도
+  payload의 대화 id를 기록한다. `/clear`는 짝 맞추기도 transcript 읽기도 필요 없다 —
+  `SessionStart(clear)`가 도착하는 순간 패널의 것인지 pid로 정해진다. 바인딩된
+  대화와 `--resume`할 수 있는 대화는 다르다 — 턴이 한 번도 없으면 디스크에 대화가
+  없다. 그래서 restart·session record·`caucus resume`은 `resumable_session_id()`
+  (그 대화의 턴이 caucus에 도착했거나 resume으로 이어 받은 뒤에만 `Some`)를 쓴다.
+- env 없는 신호(§7.8)는 pid로 판정하지 않는다 — 패널의 PTY 밖 프로세스라 패널의
+  pid일 수 없고, 대화 id(exact / transcript lineage)로만 주인을 찾는다. lineage는
+  이어짐만 센다: 중첩 `claude -p`의 transcript도 `derived-from` 레코드로 부모
+  대화를 명시하지만 `via: "subprocess"`다. 이어짐은 `via: "clear" | "compact"`뿐이다.
+- `PROTO_VERSION` 5: daemon이 pid를 보고하고 그 호스트의 hook이 `CLAUDE_PID`를
+  싣는다. 그보다 오래된 daemon은 연결이 거부된다.
 
 **알려진 한계**
 
-- sub-host 패널은 transcript를 main이 읽을 수 없어(§7.8) lineage fallback이 없다 —
-  그 호스트에 `SessionEnd` hook이 없으면 `/clear` 시작은 증명되지 않아 버려지고,
-  §7.9 3번 층(재조정)이 늦게 닫으며, 패널은 이전 대화 id에 남는다.
-- 끝의 순서 보장은 서버가 `QUEUED_WAIT`(2초) 안에 줄을 읽을 때만 선다. 그보다 오래
-  멈춘 서버에서는 시작이 끝을 앞질러 버려질 수 있다.
-- 패널 자신의 `SessionEnd(clear)`와 `SessionStart(clear)` 사이 몇 밀리초에 백그라운드
-  중첩 프로세스가 `/clear`를 시작하면 그 대화로 옮겨질 수 있다.
-- 패널의 대화 id 자체로 `claude --resume <id>`를 돌리는 중첩 실행은 같은 대화라
-  구분하지 않는다. `caucus signal note`는 agent의 셸에서 쓰라고 만든 채널이라
+- `CLAUDE_PID`를 넣지 않는 구버전 Claude Code, 또는 이 변경 전 `caucus`가
+  PATH에 있는 호스트에서는 신호가 pid 없이 오고, 중첩 claude의 신호도 패널의
+  것으로 센다(0.10.3과 같은 동작).
+- PATH의 `claude`가 exec하지 않고 자식으로 claude를 띄우는 wrapper(셸 스크립트,
+  일부 shim)면 패널 pid가 claude가 아니라 wrapper라 패널 자신의 hook 신호가 모두
+  drop된다. 패널은 §7.9 3번 층(재조정)으로만 닫힌다.
+- macOS는 실측하지 않았다. `CLAUDE_PID`는 Claude Code가 `process.pid`로 넣는
+  값이라 OS와 무관하고, PTY 자식 pid도 같은 portable-pty 경로다.
+- `caucus signal note`·`caucus task update`는 agent의 셸에서 쓰라고 만든 채널이라
   상속 env를 그대로 신뢰한다(턴을 끝내지 않는다).
 
 ---

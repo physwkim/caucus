@@ -25,8 +25,6 @@ pub(crate) const GLOBAL_HOOK_FILENAME: &str = "caucus-turn-signal";
 /// from stdin. `PostCompact` + `SessionStart` exist because a local slash
 /// command (`/compact`, `/clear`) runs no agent turn: no Stop hook ever fires
 /// for it, so without them a panel given one wedges in `working` forever.
-/// `SessionEnd` names the conversation `/clear` ended, which is what lets the
-/// panel follow `/clear` to its new conversation (`docs/design.md` §7.10).
 ///
 /// This list is the whole truth about which caucus hooks belong in
 /// `settings.json`: `init` prunes caucus-owned hooks under *every* event the
@@ -38,7 +36,6 @@ pub(crate) const HOOK_EVENTS: &[(&str, Option<&str>)] = &[
     ("Stop", None),
     ("PostCompact", Some("post-compact")),
     ("SessionStart", Some("session-start")),
-    ("SessionEnd", Some("session-end")),
 ];
 
 /// The `settings.json` hook command for one installed event: the script path,
@@ -194,7 +191,6 @@ mod tests {
                     "SessionStart",
                     format!("{GLOBAL_HOOK_SCRIPT} session-start")
                 ),
-                ("SessionEnd", format!("{GLOBAL_HOOK_SCRIPT} session-end")),
             ]
         );
         for (_, cmd) in by_event {

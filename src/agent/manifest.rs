@@ -76,9 +76,9 @@ pub struct AgentManifest {
     #[serde(default)]
     pub(crate) last_message: Option<String>,
     /// The Claude Code conversation the agent runs: named at spawn
-    /// (`agent::spawn::ClaudeSession`), moved only by a proven successor
-    /// (`docs/design.md` §7.10). A turn signal counts for the panel only when
-    /// its payload names it. `None` for non-claude backends.
+    /// (`agent::spawn::ClaudeSession`), then the one its own `SessionStart`
+    /// or turn signal names (`docs/design.md` §7.10). `None` for non-claude
+    /// backends.
     #[serde(default)]
     pub(crate) claude_session_id: Option<String>,
     /// Whether a turn of `claude_session_id` has reached caucus, so the
@@ -423,15 +423,17 @@ fn started_before_tracked() -> bool {
     true
 }
 
-/// Move the agent to the conversation `/clear` started (`docs/design.md`
-/// §7.10), so its later turn signals count for it and a relaunch resumes it.
+/// Move the agent to the conversation its own `SessionStart` names
+/// (`docs/design.md` §7.10), so a relaunch resumes it. `started`: whether
+/// that conversation already has turns.
 pub(crate) fn record_conversation(
     manifest: &mut AgentManifest,
     session_root: &Path,
     claude_session_id: &str,
+    started: bool,
 ) -> Result<(), ManifestError> {
     manifest.claude_session_id = Some(claude_session_id.to_string());
-    manifest.conversation_started = false;
+    manifest.conversation_started = started;
     to_disk(manifest, session_root)
 }
 
@@ -1009,7 +1011,7 @@ mod tests {
         assert_eq!(back.resumable_session_id(), Some("claude-conv-7b2"));
 
         // `/clear` moves the agent to a conversation with no turn yet.
-        record_conversation(&mut manifest, tmp.path(), "claude-conv-8c3").unwrap();
+        record_conversation(&mut manifest, tmp.path(), "claude-conv-8c3", false).unwrap();
         assert_eq!(manifest.claude_session_id(), Some("claude-conv-8c3"));
         assert_eq!(manifest.resumable_session_id(), None);
         let back = read(tmp.path(), manifest.agent_id).unwrap();

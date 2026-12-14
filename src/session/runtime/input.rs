@@ -416,10 +416,6 @@ impl Multiplexer {
     ) {
         use crate::signal::StopDirective;
 
-        // A turn of the panel's conversation: no `/clear` is under way.
-        let decided = self.clears.went_on(signal.panel_id);
-        self.apply_clear_decisions(decided);
-
         // A Stop fired while the session still has backgrounded work in flight
         // is a *pause*, not a completion — Claude Code says so on the payload
         // (`TurnSignal::background_tasks_in_flight`), and the round-settle gate
@@ -624,13 +620,36 @@ impl Multiplexer {
                 trigger: CompactTrigger::Auto,
             } => {}
             LifecycleKind::SessionStart { ref source } => {
+                self.follow_conversation(sig.panel_id, &sig.raw_hook_payload, source == "resume");
                 if source == "clear" {
                     self.close_local_command(sig.panel_id, "/clear");
                 }
             }
-            // Read by the conversation gate alone (`handle_bound_lifecycle`).
-            LifecycleKind::SessionEnd { .. } => {}
         }
+    }
+
+    /// Move the panel to the conversation its own `SessionStart` names when
+    /// that is not the one it has: `/clear` began a new one, or a resume
+    /// continued another (`resumed`, whose turns `--resume` can continue).
+    fn follow_conversation(&mut self, panel: PanelId, payload: &serde_json::Value, resumed: bool) {
+        let Some(sid) = super::unbound::payload_conversation(payload) else {
+            return;
+        };
+        let Some(manifest) = self.manifests.get_mut(&panel) else {
+            return;
+        };
+        if manifest.claude_session_id() == Some(sid) {
+            return;
+        }
+        if let Err(err) = crate::agent::manifest::record_conversation(
+            manifest,
+            &self.session.root_dir,
+            sid,
+            resumed,
+        ) {
+            warn!(%panel, error = %err, "manifest conversation write failed");
+        }
+        self.persist_record();
     }
 
     /// Close the turn phase a local slash command occupied, and record

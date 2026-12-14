@@ -32,8 +32,10 @@ use crate::session::id::{PanelId, SessionId};
 /// Bumped on any incompatible frame change; a daemon refuses a client
 /// speaking another version instead of misreading its frames. 4: a daemon
 /// forwards task-report signals, which a daemon of 3 drops as malformed,
-/// and its host's `caucus` has `caucus task update`.
-pub const PROTO_VERSION: u32 = 4;
+/// and its host's `caucus` has `caucus task update`. 5: a daemon reports
+/// each panel's pid, which tells the panel's own hook signals from those of
+/// a claude nested in it, and its host's hooks send `CLAUDE_PID`.
+pub const PROTO_VERSION: u32 = 5;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's
@@ -217,6 +219,8 @@ pub struct HostPanel {
     pub input: u64,
     /// Its process ended; the host keeps its output until it is killed.
     pub exited: bool,
+    /// Its process's pid on the host; `None` when it failed to start.
+    pub pid: Option<u32>,
 }
 
 /// Daemon → main caucus.
@@ -229,9 +233,10 @@ pub enum DaemonFrame {
     /// The host's load, sent after the welcome and then periodically.
     Load(HostLoad),
     /// The daemon now owns `panel` (a failed launch included: its error is in
-    /// the output and an `exited` follows).
+    /// the output and an `exited` follows), whose process has `pid` there.
     Spawned {
         panel: PanelId,
+        pid: Option<u32>,
     },
     /// `data` is the panel's output starting at byte `offset`.
     Output {

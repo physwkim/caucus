@@ -543,7 +543,7 @@ impl Multiplexer {
             return;
         }
         match event {
-            SignalEvent::Turn(signal) => self.handle_bound_signal(signal, reply, source),
+            SignalEvent::Turn(signal) => self.handle_bound_signal(signal, reply),
             SignalEvent::Unbound(sig) => self.handle_unbound_signal(sig, reply, source),
             SignalEvent::Note(note) => self.handle_note(note),
             SignalEvent::Lifecycle(sig) => self.handle_bound_lifecycle(sig),
@@ -916,11 +916,11 @@ mod tests {
         daemon.stop().await;
     }
 
-    /// A sub-host's transcripts are not readable here, so only the panel's
-    /// own `SessionEnd(clear)` proves a `/clear` start there: a nested start
-    /// before it moves nothing, and the start after it moves the panel.
+    /// A sub-host reports its panel's pid, which tells the panel's own
+    /// `/clear` there from one a claude nested in it runs: the nested start
+    /// moves nothing, and the panel's own moves it as it arrives.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_sub_host_panels_own_end_pairs_only_the_start_after_it() {
+    async fn a_sub_host_panels_own_clear_moves_it_and_a_nested_one_does_not() {
         let tmp = TempDir::new().unwrap();
         let host_tmp = TempDir::new().unwrap();
         let paths = test_paths(&host_tmp);
@@ -933,27 +933,32 @@ mod tests {
         .await;
         let id = push_remote_panel(&mut mux, "box");
         mux.manifests.get_mut(&id).unwrap().claude_session_id = Some("conv-a".into());
+        let pid = |mux: &Multiplexer| {
+            mux.panels
+                .iter()
+                .find(|p| p.id == id)
+                .and_then(|p| p.pty.agent_pid())
+        };
+        until("box to report the panel's pid", || pid(&mux).is_some()).await;
+        let own = pid(&mux).unwrap();
         let session = mux.session.id;
-        let lifecycle = |kind, sid: &str| {
-            SignalEvent::Lifecycle(LifecycleSignal::now(
+        let start = |claude_pid: u32, sid: &str| {
+            let mut signal = LifecycleSignal::now(
                 session,
                 id,
-                kind,
+                LifecycleKind::SessionStart {
+                    source: "clear".into(),
+                },
                 serde_json::json!({ "session_id": sid }),
-            ))
+            );
+            signal.claude_pid = Some(claude_pid);
+            SignalEvent::Lifecycle(signal)
         };
 
-        let start = || LifecycleKind::SessionStart {
-            source: "clear".into(),
-        };
-        mux.ingest_signal(lifecycle(start(), "conv-n"), None, Some("box"));
+        mux.ingest_signal(start(own + 1, "conv-n"), None, Some("box"));
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-a"));
         assert_eq!(state(&mux, id), PanelState::Working);
-        let end = LifecycleKind::SessionEnd {
-            reason: "clear".into(),
-        };
-        mux.ingest_signal(lifecycle(end, "conv-a"), None, Some("box"));
-        mux.ingest_signal(lifecycle(start(), "conv-b"), None, Some("box"));
+        mux.ingest_signal(start(own, "conv-b"), None, Some("box"));
         assert_eq!(mux.manifests[&id].claude_session_id(), Some("conv-b"));
         assert_eq!(state(&mux, id), PanelState::Idle);
 

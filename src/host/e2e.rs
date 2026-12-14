@@ -891,6 +891,8 @@ async fn an_adopted_panel_takes_input_after_what_it_took_before() {
     read_until(&mut pty, &mut out, "ready").await;
     pty.write(b"a\n").unwrap();
     read_until(&mut pty, &mut out, "got-a").await;
+    let pid = pty.agent_pid();
+    assert!(pid.is_some(), "the spawn reports the panel's pid");
     before.close(WAIT).await;
 
     let (after, _signals) = resumed_link(&paths, session, HashSet::from([panel]));
@@ -898,6 +900,7 @@ async fn an_adopted_panel_takes_input_after_what_it_took_before() {
     assert_eq!(info.panels.len(), 1);
     assert_eq!((info.panels[0].id, info.panels[0].input), (panel, 2));
     let mut pty = after.adopt(panel, 80, 24).unwrap();
+    assert_eq!(pty.agent_pid(), pid, "the adopted panel keeps its pid");
     let mut out = String::new();
     read_until(&mut pty, &mut out, "got-a").await;
     pty.write(b"b\n").unwrap();

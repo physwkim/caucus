@@ -74,6 +74,7 @@ pub(crate) fn run(
 
     let mut signal = TurnSignal::now(session_id, panel_id, kind, last_message, raw_hook_payload);
     signal.wants_reply = wants_reply;
+    signal.claude_pid = hook_claude_pid();
     if !wants_reply {
         return send_line(sock_path, &signal);
     }
@@ -183,7 +184,6 @@ fn discover_socks(dir: &Path) -> Vec<std::path::PathBuf> {
 pub(crate) enum LifecycleHook {
     PostCompact,
     SessionStart,
-    SessionEnd,
 }
 
 /// Run `caucus signal post --kind post-compact|session-start` — post one
@@ -191,8 +191,7 @@ pub(crate) enum LifecycleHook {
 ///
 /// Reads the hook payload from stdin like [`run`] and lifts the discriminating
 /// field out of it: `trigger` (`manual` / `auto`) for `PostCompact`, `source`
-/// (`startup` / `resume` / `clear` / `compact`) for `SessionStart`, `reason`
-/// (`clear` / `logout` / `other` / …) for `SessionEnd`. A payload
+/// (`startup` / `resume` / `clear` / `compact`) for `SessionStart`. A payload
 /// whose field is absent or (for `trigger`) unknown posts nothing — it does not
 /// even open the socket: with no readable discriminant the runtime could take
 /// no decision from the line, and a hook process must never fail the panel it
@@ -232,15 +231,16 @@ pub(crate) fn run_lifecycle(
             Some(source) => LifecycleKind::SessionStart { source },
             None => return Ok(()),
         },
-        LifecycleHook::SessionEnd => match field("reason") {
-            Some(reason) => LifecycleKind::SessionEnd { reason },
-            None => return Ok(()),
-        },
     };
-    let signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
-    // Claude runs the next event's hooks only after these return, so a
-    // `/clear`'s `SessionEnd` reaches caucus before its `SessionStart`.
-    send_line_queued(sock_path, &signal)
+    let mut signal = LifecycleSignal::now(session_id, panel_id, kind, raw);
+    signal.claude_pid = hook_claude_pid();
+    send_line(sock_path, &signal)
+}
+
+/// The `CLAUDE_PID` Claude Code gave this hook process
+/// ([`TurnSignal::claude_pid`]).
+fn hook_claude_pid() -> Option<u32> {
+    std::env::var("CLAUDE_PID").ok()?.parse().ok()
 }
 
 /// Run `caucus signal note` — post one mid-turn [`AgentNote`].

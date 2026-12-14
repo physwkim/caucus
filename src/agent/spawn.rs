@@ -154,8 +154,8 @@ impl Default for SpawnRequest {
 }
 
 /// The Claude Code conversation a claude panel runs. caucus names it before
-/// launch, so a turn signal can be matched against the panel's own
-/// conversation from the very first one (`docs/design.md` §7.10).
+/// launch, so an env-less signal of it is matched, and a relaunch resumes it,
+/// before its first signal arrives (`docs/design.md` §7.10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeSession {
     /// A new conversation under this id (`claude --session-id <uuid>`).
@@ -594,8 +594,8 @@ pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> 
         cli,
         request.effective_model(),
     );
-    // The panel's own conversation, which a turn signal must name to count
-    // for it (`docs/design.md` §7.10).
+    // The panel's conversation, known before its first signal
+    // (`docs/design.md` §7.10).
     if cli == AgentCli::Claude {
         manifest.claude_session_id = Some(request.claude_session.id().to_string());
         manifest.conversation_started = matches!(request.claude_session, ClaudeSession::Resume(_));

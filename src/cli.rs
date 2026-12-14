@@ -353,7 +353,6 @@ pub enum SignalKindArg {
     Error,
     PostCompact,
     SessionStart,
-    SessionEnd,
 }
 
 impl SignalKindArg {
@@ -364,9 +363,7 @@ impl SignalKindArg {
             SignalKindArg::Stop => Some(TurnKind::Stop),
             SignalKindArg::ToolBlocked => Some(TurnKind::ToolBlocked),
             SignalKindArg::Error => Some(TurnKind::Error),
-            SignalKindArg::PostCompact
-            | SignalKindArg::SessionStart
-            | SignalKindArg::SessionEnd => None,
+            SignalKindArg::PostCompact | SignalKindArg::SessionStart => None,
         }
     }
 
@@ -376,7 +373,6 @@ impl SignalKindArg {
         match self {
             SignalKindArg::PostCompact => Some(LifecycleHook::PostCompact),
             SignalKindArg::SessionStart => Some(LifecycleHook::SessionStart),
-            SignalKindArg::SessionEnd => Some(LifecycleHook::SessionEnd),
             SignalKindArg::Stop | SignalKindArg::ToolBlocked | SignalKindArg::Error => None,
         }
     }
@@ -811,10 +807,9 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
             let panel_id = PanelId::from_str(&panel)
                 .with_context(|| format!("invalid --panel id '{panel}'"))?;
             if let Some(hook) = kind.lifecycle_hook() {
-                // A lifecycle hook (`PostCompact` / `SessionStart` /
-                // `SessionEnd`) posts a lifecycle signal and returns once it is
-                // queued; its payload's own `trigger` / `source` / `reason`
-                // field is read from stdin.
+                // A lifecycle hook (`PostCompact` / `SessionStart`) posts a
+                // fire-and-forget lifecycle signal; its payload's own
+                // `trigger` / `source` field is read from stdin.
                 crate::signal::post::run_lifecycle(&sock, session_id, panel_id, hook)?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1214,7 +1209,6 @@ mod tests {
             (SignalKindArg::Error, "error"),
             (SignalKindArg::PostCompact, "post-compact"),
             (SignalKindArg::SessionStart, "session-start"),
-            (SignalKindArg::SessionEnd, "session-end"),
         ] {
             let cli = Cli::try_parse_from([
                 "caucus",
@@ -1246,10 +1240,6 @@ mod tests {
         assert_eq!(
             SignalKindArg::SessionStart.lifecycle_hook(),
             Some(LifecycleHook::SessionStart)
-        );
-        assert_eq!(
-            SignalKindArg::SessionEnd.lifecycle_hook(),
-            Some(LifecycleHook::SessionEnd)
         );
     }
 

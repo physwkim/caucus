@@ -44,8 +44,8 @@ const TURN_SIGNAL_SCRIPT: &str = "#!/bin/sh\n\
 #\n\
 # One script serves every caucus hook event: settings.json invokes it bare for\n\
 # Stop (the default below) and with an argument for the lifecycle events\n\
-# (`post-compact` / `session-start` / `session-end`), which report a local\n\
-# /compact or /clear finishing — completions the Stop hook never fires for.\n\
+# (`post-compact` / `session-start`), which report a local /compact or /clear\n\
+# finishing — completions the Stop hook never fires for.\n\
 kind=\"${1:-stop}\"\n\
 #\n\
 # The hooks are installed globally (~/.claude/settings.json), so they also\n\

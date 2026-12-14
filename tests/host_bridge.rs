@@ -185,7 +185,10 @@ fn a_bridge_starts_the_daemon_once_and_runs_panels_behind_it() {
     let mut out = Vec::new();
     while !String::from_utf8_lossy(&out).contains("hello-bridge") {
         match first.recv() {
-            DaemonFrame::Spawned { panel: p } => assert_eq!(p, panel),
+            DaemonFrame::Spawned { panel: p, pid } => {
+                assert_eq!(p, panel);
+                assert!(pid.is_some(), "the daemon reports the panel's pid");
+            }
             DaemonFrame::Output { panel: p, data, .. } if p == panel => out.extend(data.0),
             other => panic!("unexpected frame {other:?}"),
         }
