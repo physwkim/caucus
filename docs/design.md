@@ -2023,6 +2023,8 @@ rename으로 먼저 쓰고 성공한 뒤에만 메모리를 바꾼다 — 쓰기
 
 패널 id는 resume과 `restart_panel`에서 바뀐다. session record의 패널 항목에 이전 패널 id를 남기고,
 resume은 패널을 다시 띄운 뒤 Task의 `tenant`·`delegator`를 새 id로 옮긴다. `restart_panel`도 같다.
+새 패널이 이전 대화를 잇지 못하면(이을 대화 id가 없어 새 대화로 뜨면) 맡은 열린 Task의 지시를 하나도
+보지 못한 것이므로, 전달·리마인더 기록을 0으로 돌려 지시를 다시 보낸다.
 kill된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에 맡겨진 열린 Task는 FAILED가 된다 — 맡긴
 쪽이 영원히 기다리지 않게. 그 패널이 맡긴 열린 Task는 caucus가 CANCELED로 닫고, 그 Task를 본 맡은
 패널에는 취소 envelope(`from caucus`)이 간다. 그 패널에게 빚진 보고는 읽을 쪽이 없으므로 표시하고

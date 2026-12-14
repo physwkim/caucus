@@ -910,9 +910,9 @@ impl Multiplexer {
     /// Move the tasks of a panel that came back under a new id (a restart, a
     /// resume) to `new`. `old` is `None` for a record written before panels
     /// carried their id.
-    pub(crate) fn rebind_tasks(&mut self, old: Option<PanelId>, new: PanelId) {
+    pub(crate) fn rebind_tasks(&mut self, old: Option<PanelId>, new: PanelId, resumed: bool) {
         if let Some(old) = old.filter(|old| *old != new) {
-            self.tasks.rebind(old, new);
+            self.tasks.rebind(old, new, resumed);
             self.outbox_recheck();
         }
     }
@@ -1104,9 +1104,9 @@ mod tests {
         mux.panels.push(panel);
         let id = delegate(&mut mux, old);
         let new = PanelId::new();
-        mux.rebind_tasks(Some(old), new);
+        mux.rebind_tasks(Some(old), new, true);
         assert_eq!(mux.tasks.get(&id).unwrap().tenant, new);
-        mux.rebind_tasks(None, PanelId::new());
+        mux.rebind_tasks(None, PanelId::new(), true);
         assert_eq!(
             mux.tasks.get(&id).unwrap().tenant,
             new,
@@ -1913,11 +1913,35 @@ mod tests {
             );
 
             let restarted = agent(&mut mux, "worker");
-            mux.rebind_tasks(Some(worker), restarted);
+            mux.rebind_tasks(Some(worker), restarted, true);
             mux.poll_task_delivery();
             assert!(
                 screen(&mut mux, restarted).contains(&format!("[task {task} from user] do it"))
             );
+            mux.shutdown();
+        }
+
+        /// A panel that comes back in a fresh conversation is typed its open
+        /// task's instruction again; one that resumed its conversation is not.
+        #[tokio::test]
+        async fn a_fresh_restart_is_typed_its_instructions_again() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            let instruction = format!("[task {task} from user] do it");
+            let resumed = agent(&mut mux, "worker");
+            mux.rebind_tasks(Some(worker), resumed, true);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(!screen(&mut mux, resumed).contains(&instruction), "resumed");
+            let fresh = agent(&mut mux, "worker");
+            mux.rebind_tasks(Some(resumed), fresh, false);
+            mux.poll_task_delivery();
+            mux.poll_task_delivery();
+            assert!(screen(&mut mux, fresh).contains(&instruction), "fresh");
             mux.shutdown();
         }
 
@@ -2002,7 +2026,7 @@ mod tests {
                 mux.poll_task_delivery();
             }
             let new = agent(&mut mux, "lead");
-            mux.rebind_tasks(Some(old), new);
+            mux.rebind_tasks(Some(old), new, true);
             mux.poll_task_delivery();
             assert!(
                 screen(&mut mux, new).contains(&format!(

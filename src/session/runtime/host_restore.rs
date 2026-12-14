@@ -207,7 +207,7 @@ impl Multiplexer {
         match spawned {
             Ok(panel) => {
                 info!(%panel, %host, role = %record.role, "restarted a sub-host panel");
-                self.rebind_tasks(record.panel_id, panel);
+                self.rebind_tasks(record.panel_id, panel, record.claude_session_id.is_some());
             }
             Err(err) => {
                 warn!(%host, role = %record.role, error = %format!("{err:#}"), "sub-host panel not restored");

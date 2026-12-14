@@ -576,7 +576,7 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
         };
         match result {
             // The panel's id is new: its tasks follow it.
-            Ok(new) => mux.rebind_tasks(panel.panel_id, new),
+            Ok(new) => mux.rebind_tasks(panel.panel_id, new, panel.claude_session_id.is_some()),
             Err(err) => {
                 warn!(
                     role = %panel.role, error = %format!("{err:#}"),

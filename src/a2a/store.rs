@@ -948,9 +948,12 @@ impl TaskStore {
     }
 
     /// Re-address every task that names `old` (as assignee or delegator) to
-    /// `new`: the panel came back under a new id. Returns how many tasks were
-    /// moved; a task whose write fails keeps the old id and is logged.
-    pub fn rebind(&mut self, old: PanelId, new: PanelId) -> usize {
+    /// `new`: the panel came back under a new id. When it did not resume its
+    /// conversation (`resumed` false), it has seen none of the instructions
+    /// of the open tasks it holds, so they are owed again, reminder included.
+    /// Returns how many tasks were moved; a task whose write fails keeps the
+    /// old id and is logged.
+    pub fn rebind(&mut self, old: PanelId, new: PanelId, resumed: bool) -> usize {
         let named: Vec<Entry> = self
             .tasks
             .values()
@@ -963,6 +966,13 @@ impl TaskStore {
         let mut moved = 0;
         for mut entry in named {
             entry.common_mut().rebind(old, new);
+            if !resumed
+                && let Entry::Open(task) = &mut entry
+                && task.common.tenant == new
+            {
+                task.delivered = 0;
+                task.reminded = 0;
+            }
             let id = entry.common().id;
             match self.commit(entry) {
                 Ok(()) => moved += 1,
@@ -1616,6 +1626,27 @@ mod tests {
         assert_eq!(d.after, TaskState::Working);
     }
 
+    /// An assignee that comes back in a fresh conversation is owed its open
+    /// tasks' instructions again; one that resumed its conversation is not.
+    #[test]
+    fn a_fresh_assignee_is_owed_its_instructions_again() {
+        let mut f = fixture();
+        let task = f.create();
+        let tid: TaskId = task.parse().unwrap();
+        f.store.mark_delivered(tid, 1).unwrap();
+        f.store.mark_reminded(tid).unwrap();
+        let resumed = PanelId::new();
+        f.store.rebind(f.worker, resumed, true);
+        assert!(f.store.undelivered().is_empty(), "resumed: already seen");
+        let fresh = PanelId::new();
+        f.store.rebind(resumed, fresh, false);
+        let owed = f.store.undelivered();
+        assert_eq!(owed.len(), 1, "fresh: owed again");
+        assert_eq!(owed[0].tenant, fresh);
+        f.store.mark_delivered(tid, 1).unwrap();
+        assert_eq!(f.store.owed_reminder(fresh), vec![tid], "its reminder too");
+    }
+
     /// Rebinding moves assignee and delegator ids, open or closed, and the
     /// moved task answers to its new panel.
     #[test]
@@ -1625,8 +1656,8 @@ mod tests {
         let closed = f.create();
         f.report(&closed, Report::Completed).unwrap();
         let (new_worker, new_main) = (PanelId::new(), PanelId::new());
-        assert_eq!(f.store.rebind(f.worker, new_worker), 2);
-        assert_eq!(f.store.rebind(f.main, new_main), 2);
+        assert_eq!(f.store.rebind(f.worker, new_worker, true), 2);
+        assert_eq!(f.store.rebind(f.main, new_main, true), 2);
         assert_eq!(f.store.get(&closed).unwrap().tenant, new_worker);
         assert_eq!(
             f.store.get(&open).unwrap().delegator,

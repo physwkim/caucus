@@ -559,6 +559,7 @@ impl Multiplexer {
         let agent_cli = Some(manifest.agent_cli);
         let model = manifest.model.clone();
         let resume_session_id = manifest.resumable_session_id().map(str::to_string);
+        let resumed = resume_session_id.is_some();
         // A restarted panel stays on its host. A host that cannot take the
         // replacement now refuses the restart before the old panel is torn
         // down.
@@ -602,7 +603,7 @@ impl Multiplexer {
                 return Err(err);
             }
         };
-        self.rebind_tasks(Some(panel_id), new_id);
+        self.rebind_tasks(Some(panel_id), new_id, resumed);
         // The worktree goes on under a new agent; the turns the old one left
         // unrecorded are still its own.
         if let (Some(host), Some(branch)) = (orphan.host, orphan.worktree_branch) {
