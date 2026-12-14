@@ -148,6 +148,19 @@ impl RoleSpec {
         }
     }
 
+    /// Whether an agent in this role can make the task reports its contract
+    /// asks for: a shell role runs `caucus task update`, which a `tools` list
+    /// without Bash takes away.
+    pub fn can_report_tasks(&self) -> bool {
+        match &self.reports_via {
+            ReportsVia::Shell => self
+                .tools
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|t| t == "Bash" || t.starts_with("Bash("))),
+            ReportsVia::Tool(_) => true,
+        }
+    }
+
     /// Whether this role restricts the agent's tools — what only the claude
     /// backend can enforce.
     pub fn restricts_tools(&self) -> bool {

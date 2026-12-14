@@ -2126,7 +2126,7 @@ Task의 맡은 패널이 아니면 `permission_denied`. 패널의 도구 통로�
 | TaskNotFoundError | `task_not_found` |
 | TaskNotCancelableError | `task_not_cancelable` |
 | PushNotificationNotSupportedError | `push_notification_not_supported` |
-| UnsupportedOperationError (끝난 Task에 메시지·구독, 확장 카드, 자기 패널에 위임) | `unsupported_operation` |
+| UnsupportedOperationError (끝난 Task에 메시지·구독, 확장 카드, 자기 패널에 위임, 보고할 수 없는 role에 위임) | `unsupported_operation` |
 | ContentTypeNotSupportedError (`raw` part) | `content_type_not_supported` |
 | VersionNotSupportedError | `version_not_supported` |
 | 권한 오류 (맡은 패널이 아닌 보고, 맡긴 쪽·사용자가 아닌 취소·답장) | `permission_denied` |
@@ -2143,6 +2143,13 @@ caucus가 지원하지 않는 "요청의 한 측면"(A2A §3.3.2)이다. 맡긴 
 만드는 단 한 곳 `TaskStore::create`(`TaskError::SelfDelegation`)이고 거부는 아무것도 쓰지 않는다 —
 blocking·streaming `SendMessage`와 `delegate`가 같은 답을 받는다. 사용자(`caller` 없음)는 패널이 아니므로
 해당하지 않는다.
+
+**보고할 수 없는 role에 위임.** `reports_via = "shell"` role의 `tools`가 Bash를 빼면 그 패널은 `caucus task
+update`를 실행할 수 없어 Task를 영영 보고하지 못한다(plan mode나 `allowed_tools`는 Bash를 막지 못한다 —
+모든 패널이 `--dangerously-skip-permissions`로 돈다). 그런 패널에 새 Task나 이어지는 메시지를 보내면
+`unsupported_operation`이다(`takes_work`, `RoleSpec::can_report_tasks`). Task를 받지 않는 그런 role은 그대로
+쓸 수 있으므로 로드 때 거부하지 않는다. Task를 맡기려면 role에 Bash를 주거나 `reports_via = "tool:<이름>"`을
+쓴다.
 
 ### 13.5 Agent Card
 

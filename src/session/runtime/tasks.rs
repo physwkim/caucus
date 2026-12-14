@@ -534,18 +534,19 @@ impl Multiplexer {
     /// How `panel`'s role reports: its preset's `reports_via`, or for an
     /// ad-hoc label the generic spec it was spawned with.
     fn reports_via(&self, panel: PanelId) -> ReportsVia {
-        let Some(role) = self
-            .panels
-            .iter()
-            .find(|p| p.id == panel)
-            .map(|p| p.role.as_str())
-        else {
-            return ReportsVia::default();
-        };
-        match self.config.roles.get(role) {
-            Ok(spec) => spec.reports_via.clone(),
-            Err(_) => self.generic_role_spec(role).reports_via,
-        }
+        self.role_spec(panel)
+            .map(|spec| spec.reports_via)
+            .unwrap_or_default()
+    }
+
+    /// `panel`'s role spec: its preset, or for an ad-hoc label the generic
+    /// spec it was spawned with. `None` for a panel not on screen.
+    fn role_spec(&self, panel: PanelId) -> Option<crate::role::spec::RoleSpec> {
+        let role = self.panels.iter().find(|p| p.id == panel)?.role.as_str();
+        Some(match self.config.roles.get(role) {
+            Ok(spec) => spec.clone(),
+            Err(_) => self.generic_role_spec(role),
+        })
     }
 
     /// The settle report on `info` its delegator reads, from the assignee.
@@ -898,9 +899,22 @@ impl Multiplexer {
     /// Refuse new work, a task or a message on one, for a panel that takes no
     /// envelopes: nothing would reach it, and a blocking call would wait on
     /// it until a restart or a kill.
+    /// A panel whose role cannot report a task is refused too: it would
+    /// hold the task unreported for good.
     fn takes_work(&self, panel: PanelId) -> Result<(), Refusal> {
         if self.takes_envelopes(panel) {
-            Ok(())
+            match self.role_spec(panel) {
+                Some(spec) if !spec.can_report_tasks() => Err(Refusal::new(
+                    ErrorCode::UnsupportedOperation,
+                    format!(
+                        "panel {panel}'s role `{}` cannot report a task: its `tools` leave out \
+                         Bash, which `caucus task update` needs; give the role Bash or \
+                         `reports_via = \"tool:<name>\"`",
+                        spec.name
+                    ),
+                )),
+                _ => Ok(()),
+            }
         } else if self.panels.iter().any(|p| p.id == panel) {
             Err(Refusal::new(
                 ErrorCode::InvalidRequest,
@@ -2738,6 +2752,50 @@ mod tests {
                 mux.main_stranded_last_nudge.is_some(),
                 "the loose panel strands main"
             );
+            mux.shutdown();
+        }
+
+        /// A panel whose role's `tools` leave out Bash, and so cannot run
+        /// `caucus task update`, is handed no task unless its role reports
+        /// through a tool.
+        #[tokio::test]
+        async fn a_role_that_cannot_report_is_handed_no_task() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let mut specs: Vec<crate::role::spec::RoleSpec> =
+                mux.config.roles.specs().cloned().collect();
+            let mut reader = mux.config.roles.get("worker").unwrap().clone();
+            reader.name = "reader".into();
+            reader.tools = Some(vec!["Read".into()]);
+            let mut tooled = reader.clone();
+            tooled.name = "tooled".into();
+            tooled.reports_via = ReportsVia::Tool("task_update".into());
+            specs.extend([reader, tooled]);
+            mux.config.roles = crate::role::registry::RoleRegistry::from_specs(specs);
+            let main = agent(&mut mux, "main");
+            mux.main_panel_id = Some(main);
+            let reader = agent(&mut mux, "reader");
+            let tooled = agent(&mut mux, "tooled");
+            let delegate = |mux: &mut Multiplexer, panel: PanelId| {
+                let request = crate::mcp::protocol::ControlRequest::from_call(
+                    "delegate",
+                    &json!({"panel": panel.to_string(), "text": "do it"}),
+                )
+                .unwrap();
+                mux.execute_control(request)
+            };
+            match delegate(&mut mux, reader) {
+                ControlResponse::Fault { code, message } => {
+                    assert_eq!(code, ErrorCode::UnsupportedOperation);
+                    assert!(message.contains("leave out Bash"), "{message}");
+                }
+                other => panic!("a role without Bash: {other:?}"),
+            }
+            assert!(matches!(
+                delegate(&mut mux, tooled),
+                ControlResponse::A2a { .. }
+            ));
+            assert_eq!(mux.tasks.all().count(), 1, "only the tool role's task");
             mux.shutdown();
         }
 

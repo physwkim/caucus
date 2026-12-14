@@ -275,9 +275,10 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
             parts.push(crate::role::prompt::SUBAGENT_NOTE_CONTRACT.to_string());
         }
     }
-    // A shell role can always run `caucus task update`: every runtime panel
-    // has `--dangerously-skip-permissions`, past which neither plan mode nor
-    // `allowed_tools` keeps Bash from it (checked with the architect's flags).
+    // Past `--dangerously-skip-permissions`, which every runtime panel has,
+    // neither plan mode nor `allowed_tools` keeps Bash from a shell role
+    // (checked with the architect's flags); only a `tools` list without Bash
+    // does, and such a role is handed no task (`RoleSpec::can_report_tasks`).
     parts.push(crate::role::prompt::task_contract(reports));
     if !request.is_main()
         && let Some(worktree) = &request.worktree_path
