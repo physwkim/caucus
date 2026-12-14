@@ -758,6 +758,19 @@ impl Multiplexer {
         }
     }
 
+    /// The deferred submitting `\r` of `panel`'s prompt will not be written
+    /// ([`Multiplexer::poll_pending_submits`]): the prompt stalled in the
+    /// agent's input, so its effect clock starts already run out.
+    pub(super) fn note_submit_abandoned(&mut self, panel: PanelId) {
+        if let Some(probe) = self.lost_turn_probe.get_mut(&panel)
+            && probe.screen == ScreenTrack::AwaitingSubmit
+        {
+            let now = Instant::now();
+            probe.screen =
+                ScreenTrack::AwaitingEffect(now.checked_sub(PROMPT_EFFECT_TIMEOUT).unwrap_or(now));
+        }
+    }
+
     /// Single owner of lost-turn recovery ([`Multiplexer::poll_lost_turns`]):
     /// synthesize the missing turn boundary for a wedged `Working` panel
     /// *without inventing a result*. Close the phantom capture turn, clear the

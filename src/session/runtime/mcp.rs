@@ -446,6 +446,11 @@ impl Multiplexer {
     }
 }
 
+/// How long a held-back Enter waits for its panel to meet the send's
+/// condition again ([`Multiplexer::write_enter`]): long enough for someone to
+/// answer the chooser that interrupted it, bounded so a caller is answered.
+const HELD_ENTER_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Floor delay for holding a bracketed paste's submitting Enter before
 /// delivering it as a discrete keypress ([`Multiplexer::poll_pending_submits`]).
 ///
@@ -568,10 +573,13 @@ enum SubmitStage {
     /// A bracketed paste was written; its submitting `\r` may be written at
     /// `due` — `now + submit_delay_for(len)` at enqueue time (the hold
     /// scales with the paste size). One Enter submits every paste written
-    /// since the last, so it answers each of their `waiters`.
+    /// since the last, so it answers each of their `waiters`. When one of
+    /// those pastes was an unconditional send's, the Enter is that send's and
+    /// is written when due, whatever the conditions of the others.
     Enter {
         due: Instant,
         waiters: Vec<SendWaiter>,
+        unconditional: bool,
     },
 }
 
@@ -619,6 +627,11 @@ impl SendWaiter {
     fn answer(self, response: ControlResponse) {
         // A closed channel: the client hung up; nothing to tell.
         let _ = self.reply.send(response);
+    }
+
+    /// Whether the caller has stopped waiting for the answer.
+    fn gone(&self) -> bool {
+        self.reply.is_closed()
     }
 }
 
@@ -812,20 +825,30 @@ impl Multiplexer {
     /// the one Enter then answers every waiter of the pastes it submits.
     fn enqueue_submit(&mut self, panel: PanelId, paste_len: usize, waiter: Option<SendWaiter>) {
         let due = Instant::now() + submit_delay_for(paste_len);
+        let unconditional = waiter.is_none();
         match self.pending_submits.iter_mut().find(|s| s.panel == panel) {
             Some(s) => {
-                let mut waiters = match &mut s.stage {
-                    SubmitStage::Enter { waiters, .. } => std::mem::take(waiters),
-                    SubmitStage::Booting(_) => Vec::new(),
+                let (mut waiters, merged_unconditional) = match &mut s.stage {
+                    SubmitStage::Enter {
+                        waiters,
+                        unconditional,
+                        ..
+                    } => (std::mem::take(waiters), *unconditional),
+                    SubmitStage::Booting(_) => (Vec::new(), false),
                 };
                 waiters.extend(waiter);
-                s.stage = SubmitStage::Enter { due, waiters };
+                s.stage = SubmitStage::Enter {
+                    due,
+                    waiters,
+                    unconditional: unconditional || merged_unconditional,
+                };
             }
             None => self.pending_submits.push(PendingSubmit {
                 panel,
                 stage: SubmitStage::Enter {
                     due,
                     waiters: waiter.into_iter().collect(),
+                    unconditional,
                 },
             }),
         }
@@ -904,8 +927,12 @@ impl Multiplexer {
                         )));
                     }
                 }
-                SubmitStage::Enter { due, waiters } => {
-                    still_pending.extend(self.write_enter(panel, due, waiters));
+                SubmitStage::Enter {
+                    due,
+                    waiters,
+                    unconditional,
+                } => {
+                    still_pending.extend(self.write_enter(panel, due, waiters, unconditional));
                 }
                 stage => still_pending.push(PendingSubmit { panel, stage }),
             }
@@ -920,21 +947,46 @@ impl Multiplexer {
     /// shows (a chooser takes it as a pick), and the pasted text is already
     /// in the agent's input, so it is submitted once the panel is back in a
     /// required state rather than left for the next send to submit with its
-    /// own.
+    /// own. A held Enter holds only for callers still waiting, and only for
+    /// [`HELD_ENTER_TIMEOUT`]: then it is given up, its text left unsubmitted.
+    /// An Enter that submits an unconditional send is never held.
     fn write_enter(
         &mut self,
         panel: PanelId,
         due: Instant,
-        waiters: Vec<SendWaiter>,
+        mut waiters: Vec<SendWaiter>,
+        unconditional: bool,
     ) -> Option<PendingSubmit> {
-        if waiters
-            .iter()
-            .any(|w| w.still_met(self, panel, "").is_err())
-        {
-            return Some(PendingSubmit {
-                panel,
-                stage: SubmitStage::Enter { due, waiters },
-            });
+        let held = |mux: &mut Self, waiters: &[SendWaiter]| {
+            waiters.iter().any(|w| w.still_met(mux, panel, "").is_err())
+        };
+        if !unconditional && held(self, &waiters) {
+            waiters.retain(|w| !w.gone());
+            if waiters.is_empty() {
+                self.note_submit_abandoned(panel);
+                return None;
+            }
+            if held(self, &waiters) {
+                if Instant::now() < due + HELD_ENTER_TIMEOUT {
+                    return Some(PendingSubmit {
+                        panel,
+                        stage: SubmitStage::Enter {
+                            due,
+                            waiters,
+                            unconditional,
+                        },
+                    });
+                }
+                for waiter in waiters {
+                    waiter.answer(ControlResponse::error(format!(
+                        "send_keys: panel {panel} did not meet the send's condition again \
+                         within {}s of its paste; the text is in its input, not submitted",
+                        HELD_ENTER_TIMEOUT.as_secs()
+                    )));
+                }
+                self.note_submit_abandoned(panel);
+                return None;
+            }
         }
         let written = match self.panels.iter_mut().find(|p| p.id == panel) {
             Some(p) => p.write_input(b"\r").map_err(|e| e.to_string()),
@@ -1056,6 +1108,7 @@ mod tests {
                 stage: SubmitStage::Enter {
                     due,
                     waiters: Vec::new(),
+                    unconditional: true,
                 },
             }
         }
@@ -1720,6 +1773,74 @@ mod tests {
             "the Enter was written"
         );
         assert!(!mux.submit_pending(id));
+        mux.shutdown();
+    }
+
+    /// A held Enter holds only for a caller still waiting, and only for
+    /// [`HELD_ENTER_TIMEOUT`]: then it is given up, and its text stays in the
+    /// panel's input unsubmitted (`cat` shows it once, as typed, never
+    /// read back as a line). A caller still waiting is told.
+    #[tokio::test]
+    async fn a_held_enter_is_given_up_when_its_caller_goes_or_its_time_is_up() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let either = || when(&["idle", "working"], None);
+
+        let (tx, rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "left-behind", true, either(), tx);
+        show_menu(&mut mux, id);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert!(mux.submit_pending(id));
+        drop(rx);
+        mux.poll_pending_submits();
+        assert!(!mux.submit_pending(id), "no caller waits for it");
+
+        mux.screen_scan_cache.remove(&id);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "timed-out", true, either(), tx);
+        show_menu(&mut mux, id);
+        for s in &mut mux.pending_submits {
+            if let SubmitStage::Enter { due, .. } = &mut s.stage {
+                *due = Instant::now() - HELD_ENTER_TIMEOUT - Duration::from_millis(1);
+            }
+        }
+        mux.poll_pending_submits();
+        match rx.try_recv().unwrap() {
+            ControlResponse::Error { message } => {
+                assert!(message.contains("not submitted"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!mux.submit_pending(id));
+
+        pump_for(&mut mux, Duration::from_millis(200));
+        let shown = screen(&mux, id);
+        for text in ["left-behind", "timed-out"] {
+            assert_eq!(shown.matches(text).count(), 1, "{shown}");
+        }
+        mux.shutdown();
+    }
+
+    /// An unconditional send's Enter is its own: a conditional send pasted
+    /// before it, waiting out a chooser, does not hold it back. The Enter is
+    /// written when due and answers both.
+    #[tokio::test]
+    async fn an_unconditional_send_is_not_held_by_a_conditional_enter() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = agent_panel(&mut mux);
+        bracket(&mut mux, id);
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_send_keys_if(id, "first", true, when(&["idle", "working"], None), tx);
+        show_menu(&mut mux, id);
+        McpToolSurface::send_keys(&mut mux, id, "second", true).unwrap();
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert!(!mux.submit_pending(id), "the Enter was written");
+        assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
         mux.shutdown();
     }
 
