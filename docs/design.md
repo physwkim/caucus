@@ -624,15 +624,20 @@ kind="${1:-stop}"
 # PATH에 caucus가 없으면 main이 이 호스트에 둔 사본을 쓴다.
 command -v caucus >/dev/null 2>&1 || PATH="$HOME/.caucus/bin:$PATH"
 if [ -n "$CAUCUS_SOCK" ]; then
-  exec caucus signal post \
+  caucus signal post \
     --sock    "$CAUCUS_SOCK" \
     --session "$CAUCUS_SESSION_ID" \
     --panel   "$CAUCUS_PANEL_ID" \
-    --kind    "$kind"
+    --kind    "$kind" || exit 1
+  exit 0
 fi
 command -v caucus >/dev/null 2>&1 || exit 0
-exec caucus signal post --discover --kind "$kind"
+caucus signal post --discover --kind "$kind" || exit 1
 ```
+
+post가 실패하면 스크립트는 caucus의 종료 코드가 아니라 1로 끝난다. hook의 exit 2는
+Stop을 막아 턴을 잇게 하고 prompt 제출을 막는데, 인자를 거부한 caucus(모르는
+kind를 받은 구버전)는 clap 규칙대로 2로 끝나기 때문이다.
 
 env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus 패널이
 아니다"를 뜻하지 않기 때문이다(daemon re-host). 소켓이 어디 있는지는 바이너리만

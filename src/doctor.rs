@@ -480,7 +480,7 @@ fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<
             severity: Severity::Warn,
             detail: format!(
                 "v{running} running, but `caucus` is neither on PATH nor at \
-                 {MANAGED_CAUCUS} — the turn-signal hook (`exec caucus signal post`) \
+                 {MANAGED_CAUCUS} — the turn-signal hook (`caucus signal post`) \
                  cannot run; install caucus on PATH"
             ),
         },

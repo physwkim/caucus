@@ -55,16 +55,20 @@ kind=\"${1:-stop}\"\n\
 # caucus finds itself (each server resolves ownership from the payload).\n\
 # A caucus not on PATH may be the copy a main keeps on this host. Without\n\
 # caucus installed, exit quietly so the hook is a harmless no-op.\n\
+#\n\
+# A failed post exits 1, never with caucus's status: a hook's exit 2 blocks\n\
+# the stop or the prompt, and a caucus that rejects its arguments exits 2.\n\
 command -v caucus >/dev/null 2>&1 || PATH=\"$HOME/.caucus/bin:$PATH\"\n\
 if [ -n \"$CAUCUS_SOCK\" ]; then\n\
-  exec caucus signal post \\\n\
+  caucus signal post \\\n\
     --sock    \"$CAUCUS_SOCK\" \\\n\
     --session \"$CAUCUS_SESSION_ID\" \\\n\
     --panel   \"$CAUCUS_PANEL_ID\" \\\n\
-    --kind    \"$kind\"\n\
+    --kind    \"$kind\" || exit 1\n\
+  exit 0\n\
 fi\n\
 command -v caucus >/dev/null 2>&1 || exit 0\n\
-exec caucus signal post --discover --kind \"$kind\"\n";
+caucus signal post --discover --kind \"$kind\" || exit 1\n";
 
 /// Result of the `--install-hook` step.
 #[derive(Debug)]
@@ -1123,6 +1127,7 @@ mod tests {
     /// lives, `PATH` holding nothing else and `HOME` being the temp dir.
     /// Those two are the script's only branch inputs besides its argument.
     /// `TMPDIR` is an empty directory, so no socket file is there to find.
+    /// The script must exit 0, or 1 when the stub fails.
     fn run_hook_script(arg: Option<&str>, env_sock: bool, stub: Stub) -> Vec<String> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1135,20 +1140,25 @@ mod tests {
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let argv_out = tmp.path().join("argv.txt");
-        let stub = match stub {
-            Stub::OnPath => Some(bin.join("caucus")),
+        let stub_status = if matches!(stub, Stub::Rejecting) {
+            2
+        } else {
+            0
+        };
+        let stub_path = match stub {
+            Stub::OnPath | Stub::Rejecting => Some(bin.join("caucus")),
             Stub::Managed => {
                 let managed = crate::host::install::MANAGED_CAUCUS;
                 Some(tmp.path().join(managed.strip_prefix("~/").unwrap()))
             }
             Stub::Absent => None,
         };
-        if let Some(stub) = stub {
+        if let Some(stub) = stub_path {
             std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
             std::fs::write(
                 &stub,
                 format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexit {stub_status}\n",
                     argv_out.display()
                 ),
             )
@@ -1173,7 +1183,12 @@ mod tests {
             cmd.env_remove("CAUCUS_SOCK");
         }
         let status = cmd.status().unwrap();
-        assert!(status.success(), "hook script must never fail its panel");
+        let expected = if stub_status == 0 { 0 } else { 1 };
+        assert_eq!(
+            status.code(),
+            Some(expected),
+            "hook script must never block"
+        );
 
         std::fs::read_to_string(&argv_out)
             .map(|s| s.lines().map(str::to_string).collect())
@@ -1184,6 +1199,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Stub {
         OnPath,
+        /// On `PATH`, exiting 2 as a caucus that rejects its arguments does.
+        Rejecting,
         /// Off `PATH`, where a main keeps its build on a sub-host.
         Managed,
         Absent,
@@ -1221,6 +1238,17 @@ mod tests {
         // No env and no caucus: a quiet no-op.
         let argv = run_hook_script(Some("session-start"), false, Stub::Absent);
         assert!(argv.is_empty(), "no caucus on this machine: {argv:?}");
+    }
+
+    /// A caucus that rejects the hook's arguments, as one older than the
+    /// script does a kind it does not know, exits 2; the script exits 1, a
+    /// failure that blocks neither the stop nor the prompt.
+    #[test]
+    fn hook_script_never_passes_on_a_blocking_exit() {
+        for env_sock in [true, false] {
+            let argv = run_hook_script(Some("session-start"), env_sock, Stub::Rejecting);
+            assert_eq!(kind_of(&argv), Some("session-start"), "{argv:?}");
+        }
     }
 
     /// The script leaves finding sockets to `caucus`: with none in the temp
