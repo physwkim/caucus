@@ -718,8 +718,9 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
   지연이 사라진다. idle-push 경로는 main이 reply 슬롯 없이 idle이 된 경우를
   위해 그대로 남는다.
 
-모든 sub-agent system prompt에는 note contract
-(`role::prompt::SUBAGENT_NOTE_CONTRACT`)가 부착된다 — question contract
+shell로 보고하는(`reports_via = "shell"`, §6) 모든 sub-agent system prompt에는 note contract
+(`role::prompt::SUBAGENT_NOTE_CONTRACT`)가 부착된다 — 도구로 보고하는 role은 `caucus signal`을 쓸 수
+없으므로 빠진다. question contract
 (막힌 질문은 턴을 끝내 round로 올린다)와의 역할 구분 포함: `question`
 노트는 답을 기다리며 **계속 일할 수 있는** 질문에만 쓴다.
 
