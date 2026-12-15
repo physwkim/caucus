@@ -101,19 +101,27 @@ fn proof(
 /// `CLAUDE_PID`.
 fn claude_sets_pid(answer: &str) -> Result<(), String> {
     let version = answer.split_whitespace().find_map(|word| {
-        let release = word.split('-').next()?;
+        let (release, prerelease) = match word.split_once('-') {
+            Some((release, _)) => (release, true),
+            None => (word, false),
+        };
         let parts: Vec<u32> = release
             .split('.')
             .map(|n| n.parse().ok())
             .collect::<Option<_>>()?;
-        (parts.len() == 3).then_some(parts)
+        (parts.len() == 3).then_some((word, parts, prerelease))
     });
     let since = CLAUDE_PID_SINCE.map(|n| n.to_string()).join(".");
     match version {
-        Some(v) if v.as_slice() >= CLAUDE_PID_SINCE.as_slice() => Ok(()),
-        Some(v) => Err(format!(
-            "claude {} predates {since}, the first to set CLAUDE_PID: update claude to ≥{since}",
-            v.iter().map(u32::to_string).collect::<Vec<_>>().join("."),
+        // A prerelease comes before its release.
+        Some((_, v, prerelease))
+            if v.as_slice() > CLAUDE_PID_SINCE.as_slice()
+                || (v.as_slice() == CLAUDE_PID_SINCE.as_slice() && !prerelease) =>
+        {
+            Ok(())
+        }
+        Some((word, ..)) => Err(format!(
+            "claude {word} predates {since}, the first to set CLAUDE_PID: update claude to ≥{since}"
         )),
         None => Err(format!("cannot read a claude version from {answer:?}")),
     }
@@ -204,6 +212,7 @@ mod tests {
             ("Update available!\n2.1.250 (Claude Code)", true),
             ("2.1.245 (Claude Code)", false),
             ("2.1.245-beta.2", false),
+            ("2.1.246-rc.1 (Claude Code)", false),
             ("1.9.999", false),
             ("Claude Code", false),
             ("", false),
