@@ -396,10 +396,11 @@ fn binary_check(bin: &str, missing_severity: Severity, why: &str) -> Check {
 }
 
 /// Report the running caucus version and confirm the turn-signal hook finds
-/// a `caucus` ([`hook_caucus`]). The hook script execs bare `caucus signal
-/// post` (`crate::init`), so a caucus it cannot find — run via `cargo run` or
-/// an absolute path — leaves turn-completion signals dead even though the TUI
-/// itself works. The version is surfaced so `caucus doctor` output pins the
+/// a `caucus` by name ([`hook_caucus`]). A panel's hook posts through the
+/// caucus that spawned it (`CAUCUS_BIN`), but a hook whose panel env was lost
+/// runs `caucus signal post --discover` by name (`crate::init`), so a caucus
+/// it cannot find — run via `cargo run` or an absolute path — leaves those
+/// signals dead. The version is surfaced so `caucus doctor` output pins the
 /// exact build for bug reports and upgrade confirmation.
 fn caucus_check() -> Check {
     let home = std::env::var_os("HOME");
@@ -415,9 +416,9 @@ fn caucus_check() -> Check {
     )
 }
 
-/// The `caucus` the turn-signal hook runs under `path` and `home`, looked for
-/// as the script looks: on `PATH`, then where a main keeps its build on a
-/// sub-host ([`MANAGED_CAUCUS`]).
+/// The `caucus` the turn-signal hook runs by name under `path` and `home`,
+/// looked for as the script looks: on `PATH`, then where a main keeps its
+/// build on a sub-host ([`MANAGED_CAUCUS`]).
 fn hook_caucus(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<PathBuf> {
     path.and_then(|path| which_in(path, "caucus")).or_else(|| {
         let managed = home?.join(MANAGED_CAUCUS.strip_prefix("~/")?);
@@ -425,11 +426,10 @@ fn hook_caucus(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<Pa
     })
 }
 
-/// The pure body of [`caucus_check`]: running version vs what the hook runs.
-/// A version mismatch is the one *silent* degradation in the signal chain —
-/// the stale PATH binary still posts signals (the live selftest passes), but
-/// it speaks an older wire, so newer capabilities (e.g. the `wants_reply`
-/// hook-reply of §7.6) quietly degrade to fire-and-forget.
+/// The pure body of [`caucus_check`]: running version vs what the hook runs
+/// by name. A version mismatch degrades silently — the stale PATH binary
+/// still posts an env-less hook's signals, but it speaks an older wire, so
+/// newer kinds (a prompt submit, §7.11) are refused and lost.
 fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<&str>) -> Check {
     let name = "caucus".to_string();
     match found {
@@ -438,10 +438,10 @@ fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<
                 name,
                 severity: Severity::Warn,
                 detail: format!(
-                    "v{running} running, but the `caucus` the turn-signal hook runs \
-                     ({}) is v{other}, so signals go through the other build and \
-                     newer wire features degrade silently; reinstall caucus so the \
-                     two match",
+                    "v{running} running, but the `caucus` a hook without its \
+                     panel's env runs ({}) is v{other}, so those signals go \
+                     through the other build and newer wire features degrade \
+                     silently; reinstall caucus so the two match",
                     p.display()
                 ),
             },
@@ -451,7 +451,10 @@ fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<
             _ => Check {
                 name,
                 severity: Severity::Ok,
-                detail: format!("v{running} (the hook runs {})", p.display()),
+                detail: format!(
+                    "v{running} (a hook without its panel's env runs {})",
+                    p.display()
+                ),
             },
         },
         None => Check {
@@ -459,8 +462,8 @@ fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<
             severity: Severity::Warn,
             detail: format!(
                 "v{running} running, but `caucus` is neither on PATH nor at \
-                 {MANAGED_CAUCUS} — the turn-signal hook (`caucus signal post`) \
-                 cannot run; install caucus on PATH"
+                 {MANAGED_CAUCUS} — a hook without its panel's env (`caucus \
+                 signal post --discover`) cannot run; install caucus on PATH"
             ),
         },
     }
@@ -759,6 +762,10 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     let mut child = std::process::Command::new("sh")
         .args(["-c", hook_command])
         .env("CAUCUS_SOCK", sock)
+        .env(
+            "CAUCUS_BIN",
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus")),
+        )
         .env("CAUCUS_SESSION_ID", SELFTEST_ID)
         .env("CAUCUS_PANEL_ID", SELFTEST_ID)
         .stdin(std::process::Stdio::piped())

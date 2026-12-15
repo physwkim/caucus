@@ -1333,8 +1333,9 @@ fn remove_worktree(
 }
 
 /// `PATH` for panels: the daemon's own, behind a directory holding only a
-/// link to the daemon's caucus, so a hook running `caucus` by name reaches
-/// the build that serves it. `None` leaves panels the daemon's `PATH`.
+/// link to the daemon's caucus, so `caucus` run by name in a panel (the
+/// agent's `caucus signal note`) reaches the build that serves it. `None`
+/// leaves panels the daemon's `PATH`.
 fn panel_path(state_dir: &Path, caucus_bin: &Path) -> Option<String> {
     let path = std::env::var("PATH").ok()?;
     let bin = state_dir.join("bin");

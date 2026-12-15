@@ -106,9 +106,18 @@ pub struct SpawnRequest {
     /// orchestrator): `--mcp-config` for claude, `-c mcp_servers.caucus.*` for
     /// codex (`docs/design.md` §0 #4). `None` for sub-agents.
     pub caucus_mcp: Option<CaucusMcp>,
-    /// The caucus a codex panel's `notify` runs. `None` is this running binary;
-    /// a sub-host panel names the one on its host.
+    /// The caucus a panel's hooks (`CAUCUS_BIN`) and a codex panel's `notify`
+    /// run. `None` is this running binary (`running_caucus`); a sub-host
+    /// panel names the one on its host.
     pub caucus_bin: Option<PathBuf>,
+}
+
+/// The caucus binary this process runs, resolved once: on Linux a later
+/// `current_exe` names a binary replaced since start (a `cargo install`
+/// mid-session) as `<path> (deleted)`, a path that runs nothing.
+fn running_caucus() -> &'static std::path::Path {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus")))
 }
 
 impl Default for SpawnRequest {
@@ -282,6 +291,10 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     let caucus_config = request.caucus_mcp.as_ref().map(|mcp| {
         crate::mcp::serve::mcp_config_json(&mcp.caucus_bin, &mcp.control_sock, panel_id).to_string()
     });
+    let caucus_bin = request
+        .caucus_bin
+        .clone()
+        .unwrap_or_else(|| running_caucus().to_path_buf());
     let args: Vec<OsString> = match cli {
         AgentCli::Claude => claude_args(
             &request.role,
@@ -303,13 +316,8 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
             // `notify` program, baking in this panel's signal socket / session
             // / panel id. Skipped only when no signal socket is wired (unit
             // tests) — then the panel relies on the round fallback as before.
-            // The notify program is `request.caucus_bin`, by default this
-            // exact running caucus binary (`current_exe`, the same path
-            // `tui::caucus_bin` resolves).
             let notify = request.sock_path.as_ref().map(|sock| CodexNotify {
-                caucus_bin: request.caucus_bin.clone().unwrap_or_else(|| {
-                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus"))
-                }),
+                caucus_bin: caucus_bin.clone(),
                 signal_sock: sock.clone(),
                 session_id: request.session_id,
                 panel_id,
@@ -333,6 +341,10 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     env.insert("CAUCUS_PANEL_ID".to_string(), panel_id.to_string());
     if let Some(sock) = &request.sock_path {
         env.insert("CAUCUS_SOCK".to_string(), sock.display().to_string());
+        // The hook script posts with the caucus that serves this panel, not
+        // a `caucus` found by name, which may be another install that
+        // rejects the hook's kind.
+        env.insert("CAUCUS_BIN".to_string(), caucus_bin.display().to_string());
         // Hook-reply capability (`docs/design.md` §7.6): only the claude
         // **main** panel's Stop hook is offered a reply — sub panels and the
         // codex backend keep byte-identical wire lines. The env var, not the
@@ -1573,6 +1585,29 @@ mod tests {
         assert_eq!(
             cmd.env.get("CAUCUS_SESSION_DIR").map(String::as_str),
             Some("/repo/.caucus/sessions/S1")
+        );
+        let this_build = std::env::current_exe().unwrap();
+        assert_eq!(
+            cmd.env.get("CAUCUS_BIN").map(String::as_str),
+            this_build.to_str()
+        );
+    }
+
+    /// A panel's hooks run the caucus that serves it: this build here, the
+    /// host's own on a sub-host.
+    #[test]
+    fn caucus_bin_names_the_build_that_serves_the_panel() {
+        let req = SpawnRequest {
+            role: role(),
+            agent_name: "x".into(),
+            sock_path: Some(PathBuf::from("/tmp/daemon.sock")),
+            caucus_bin: Some(PathBuf::from("/home/u/.caucus/bin/caucus")),
+            ..SpawnRequest::default()
+        };
+        let cmd = build_command(&req, PanelId::new());
+        assert_eq!(
+            cmd.env.get("CAUCUS_BIN").map(String::as_str),
+            Some("/home/u/.caucus/bin/caucus")
         );
     }
 

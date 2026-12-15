@@ -571,7 +571,8 @@ agent가 한 턴을 마쳤음을 caucus가 *라이브로* 아는 메커니즘. �
 caucus는 기동 시 unix domain socket을 연다:
 `<repo>/.caucus/sessions/<session_id>/caucus.sock`. 패널을 spawn할 때 caucus는
 그 agent 프로세스에 env를 주입한다 — `CAUCUS_SESSION_ID`, `CAUCUS_PANEL_ID`,
-`CAUCUS_SOCK`, `CAUCUS_SESSION_DIR`.
+`CAUCUS_SOCK`, `CAUCUS_SESSION_DIR`, 그리고 그 패널을 띄운 caucus 바이너리의 절대
+경로 `CAUCUS_BIN`(서브호스트 패널은 그 호스트 daemon의 것).
 
 주입과 함께 caucus는 패널 자식의 **터미널 신원**을 자기 것으로 바꾼다
 (`pty::PtyCommand::to_builder`, 단일 소유자): 패널의 터미널은 caucus의 vte
@@ -625,27 +626,34 @@ kind="${1:-stop}"
 # PATH에 caucus가 없으면 main이 이 호스트에 둔 사본을 쓴다.
 command -v caucus >/dev/null 2>&1 || PATH="$HOME/.caucus/bin:$PATH"
 if [ -n "$CAUCUS_SOCK" ]; then
-  caucus signal post \
+  "${CAUCUS_BIN:-caucus}" signal post \
     --sock    "$CAUCUS_SOCK" \
     --session "$CAUCUS_SESSION_ID" \
     --panel   "$CAUCUS_PANEL_ID" \
-    --kind    "$kind" || exit 1
-  exit 0
+    --kind    "$kind"
+elif command -v caucus >/dev/null 2>&1; then
+  caucus signal post --discover --kind "$kind"
 fi
-command -v caucus >/dev/null 2>&1 || exit 0
-caucus signal post --discover --kind "$kind" || exit 1
+exit 0
 ```
 
-post가 실패하면 스크립트는 caucus의 종료 코드가 아니라 1로 끝난다. hook의 exit 2는
-Stop을 막아 턴을 잇게 하고 prompt 제출을 막는데, 인자를 거부한 caucus(모르는
-kind를 받은 구버전)는 clap 규칙대로 2로 끝나기 때문이다.
+패널 안의 hook은 그 패널을 띄운 caucus(`CAUCUS_BIN`)로 post한다. 이름으로 찾은
+`caucus`는 다른 설치일 수 있다: 이 머신에 구버전이 PATH에 있으면 그것은 모르는
+kind(`prompt-submit`)를 clap 규칙대로 exit 2로 거부한다. `CAUCUS_BIN`이 없는
+패널(그것을 주입하기 전의 caucus가 띄운 패널)만 이름을 쓴다 — 그 패널에는 그 이름이
+자기를 띄운 판이다.
+
+스크립트는 caucus가 무엇을 하든 0으로 끝난다. hook의 exit 2는 Stop을 막아 턴을
+잇게 하고 prompt 제출을 막으며, 그 밖의 실패 코드는 사용자에게 오류로 보인다. 잃은
+신호의 대가는 그 패널의 턴 추적뿐이고(lost-turn 재조정이 닫는다, §7.9), 막힌
+prompt의 대가는 그 머신의 모든 Claude Code 세션이다.
 
 env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus 패널이
 아니다"를 뜻하지 않기 때문이다(daemon re-host). 소켓이 어디 있는지는 바이너리만
 안다: 스크립트가 소켓을 미리 찾으면 소켓 위치가 바뀔 때 그 소켓을 건너뛴다.
-살아 있는 소켓이 없으면 post는 no-op이다. PATH에 caucus가 없으면 main이
-서브호스트에 두는 사본(`~/.caucus/bin/caucus`)을 쓰고, 그것도 없으면 조용히
-끝난다.
+살아 있는 소켓이 없으면 post는 no-op이다. env가 없으니 패널을 띄운 caucus도 알 수
+없어 이름으로 찾는다: PATH에 caucus가 없으면 main이 서브호스트에 두는
+사본(`~/.caucus/bin/caucus`)을 쓰고, 그것도 없으면 조용히 끝난다.
 
 `caucus signal post`는 stdin JSON에서 `last_message`를 추출해 소켓에 한 줄 JSON으로
 쓴다. 파일도, 폴링도 없다 — caucus 실행 프로세스가 소켓 read로 즉시 수신한다.
@@ -1191,8 +1199,6 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   죽이고 그때까지 읽은 것을 쓴다 — 그것이 띄워 출력을 쥔 래퍼의 자식이나 업데이터가
   답을 막지 않고 남지도 않는다. 5초 안에 끝나지 않으면 그룹을 죽이고 그때까지 쓴
   것을 인용한다. doctor의 ssh와 hook 자가 검사도 같은 읽기를 쓴다.
-- hook이 부르는 `caucus`가 PATH의 이 변경 전 판이면 신호에 `claude`가 없어 Hook 모드
-  패널의 모든 신호가 drop된다 — 턴은 `poll_lost_turns`가 화면으로 닫는다.
 - `CLAUDE_PID`를 지우고 띄운 중첩 claude(`env -u CLAUDE_PID claude -p`, `env -i`)는
   `no_claude`로 읽혀 패널의 신호로 센다. 패널을 멈추게 하지는 않는다.
 - 패널의 claude를 띄우기 전에 `CLAUDE_PID`를 스스로 export하는 launcher면 패널

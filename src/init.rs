@@ -24,7 +24,8 @@ use crate::hook::{
 /// project.
 ///
 /// One script serves every caucus hook event, selected by its single argument
-/// (absent = `stop`).
+/// (absent = `stop`). With the env it posts through `CAUCUS_BIN`, the caucus
+/// that spawned the panel. It exits 0 whatever caucus does.
 ///
 /// When the env is absent the conversation may still BE a caucus panel whose
 /// process no longer inherits the panel's env (Claude Code's daemon re-hosts
@@ -49,27 +50,30 @@ const TURN_SIGNAL_SCRIPT: &str = "#!/bin/sh\n\
 # each prompt claude takes.\n\
 kind=\"${1:-stop}\"\n\
 #\n\
+# In a panel, post with the caucus that spawned it (CAUCUS_BIN): a `caucus`\n\
+# found by name may be another install, one that rejects this kind. A panel\n\
+# of a caucus that sets no CAUCUS_BIN has only the name.\n\
+#\n\
 # The hooks are installed globally (~/.claude/settings.json), so they also\n\
 # fire in ordinary Claude Code sessions that are NOT caucus panels — and in\n\
-# caucus panels whose env was lost to a daemon re-host. With the env present,\n\
-# post directly; otherwise post unbound to every live caucus socket, which\n\
-# caucus finds itself (each server resolves ownership from the payload).\n\
-# A caucus not on PATH may be the copy a main keeps on this host. Without\n\
-# caucus installed, exit quietly so the hook is a harmless no-op.\n\
+# caucus panels whose env was lost to a daemon re-host. Without the env, post\n\
+# unbound to every live caucus socket, which caucus finds itself (each server\n\
+# resolves ownership from the payload). A caucus not on PATH may be the copy\n\
+# a main keeps on this host.\n\
 #\n\
-# A failed post exits 1, never with caucus's status: a hook's exit 2 blocks\n\
-# the stop or the prompt, and a caucus that rejects its arguments exits 2.\n\
+# Whatever caucus does, the hook exits 0: exit 2 blocks the stop or the\n\
+# prompt, and any other failure is shown to the user.\n\
 command -v caucus >/dev/null 2>&1 || PATH=\"$HOME/.caucus/bin:$PATH\"\n\
 if [ -n \"$CAUCUS_SOCK\" ]; then\n\
-  caucus signal post \\\n\
+  \"${CAUCUS_BIN:-caucus}\" signal post \\\n\
     --sock    \"$CAUCUS_SOCK\" \\\n\
     --session \"$CAUCUS_SESSION_ID\" \\\n\
     --panel   \"$CAUCUS_PANEL_ID\" \\\n\
-    --kind    \"$kind\" || exit 1\n\
-  exit 0\n\
+    --kind    \"$kind\"\n\
+elif command -v caucus >/dev/null 2>&1; then\n\
+  caucus signal post --discover --kind \"$kind\"\n\
 fi\n\
-command -v caucus >/dev/null 2>&1 || exit 0\n\
-caucus signal post --discover --kind \"$kind\" || exit 1\n";
+exit 0\n";
 
 /// Result of the `--install-hook` step.
 #[derive(Debug)]
@@ -1124,12 +1128,13 @@ mod tests {
     /// Run [`TURN_SIGNAL_SCRIPT`] for real and return the argv a stub `caucus`
     /// was invoked with (empty when it was never invoked).
     ///
-    /// `env_sock` sets (or clears) `CAUCUS_SOCK`; `stub` says where the stub
-    /// lives, `PATH` holding nothing else and `HOME` being the temp dir.
-    /// Those two are the script's only branch inputs besides its argument.
-    /// `TMPDIR` is an empty directory, so no socket file is there to find.
-    /// The script must exit 0, or 1 when the stub fails.
-    fn run_hook_script(arg: Option<&str>, env_sock: bool, stub: Stub) -> Vec<String> {
+    /// `env` sets the panel env; `stub` says where the stub found by name
+    /// lives, `PATH` holding nothing else and `HOME` being the temp dir. Those
+    /// are the script's only branch inputs besides its argument. Under
+    /// [`Env::Panel`], `CAUCUS_BIN` names a second stub whose argv starts with
+    /// `CAUCUS_BIN`. `TMPDIR` is an empty directory, so no socket file is there
+    /// to find. The script must exit 0 whatever the stub does.
+    fn run_hook_script(arg: Option<&str>, env: Env, stub: Stub) -> Vec<String> {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().unwrap();
@@ -1141,6 +1146,18 @@ mod tests {
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let argv_out = tmp.path().join("argv.txt");
+        let write_stub = |at: &Path, first: &str, status: i32| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(
+                at,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' {first} \"$@\" > {}\nexit {status}\n",
+                    argv_out.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
         let stub_status = if matches!(stub, Stub::Rejecting) {
             2
         } else {
@@ -1155,17 +1172,10 @@ mod tests {
             Stub::Absent => None,
         };
         if let Some(stub) = stub_path {
-            std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
-            std::fs::write(
-                &stub,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexit {stub_status}\n",
-                    argv_out.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_stub(&stub, "", stub_status);
         }
+        let session_bin = tmp.path().join("session").join("caucus");
+        write_stub(&session_bin, "CAUCUS_BIN", 0);
         let empty = tmp.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
 
@@ -1177,23 +1187,32 @@ mod tests {
             .env("HOME", tmp.path())
             .env("TMPDIR", &empty)
             .env("CAUCUS_SESSION_ID", "S")
-            .env("CAUCUS_PANEL_ID", "P");
-        if env_sock {
+            .env("CAUCUS_PANEL_ID", "P")
+            .env_remove("CAUCUS_SOCK")
+            .env_remove("CAUCUS_BIN");
+        if !matches!(env, Env::None) {
             cmd.env("CAUCUS_SOCK", tmp.path().join("c.sock"));
-        } else {
-            cmd.env_remove("CAUCUS_SOCK");
         }
-        let status = cmd.status().unwrap();
-        let expected = if stub_status == 0 { 0 } else { 1 };
-        assert_eq!(
-            status.code(),
-            Some(expected),
-            "hook script must never block"
-        );
+        if matches!(env, Env::Panel) {
+            cmd.env("CAUCUS_BIN", &session_bin);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "hook script must never block");
 
         std::fs::read_to_string(&argv_out)
             .map(|s| s.lines().map(str::to_string).collect())
             .unwrap_or_default()
+    }
+
+    /// The env [`run_hook_script`] runs the script in.
+    #[derive(Clone, Copy)]
+    enum Env {
+        /// No `CAUCUS_*`: not a panel, or one whose env was lost.
+        None,
+        /// A panel of this caucus: `CAUCUS_SOCK` and `CAUCUS_BIN`.
+        Panel,
+        /// A panel of a caucus that sets no `CAUCUS_BIN`.
+        OlderPanel,
     }
 
     /// Where [`run_hook_script`] puts its stub `caucus`.
@@ -1213,42 +1232,61 @@ mod tests {
         argv.get(i + 1).map(String::as_str)
     }
 
-    /// One case per branch input of the hook script (argument, `CAUCUS_SOCK`,
+    /// Whether the argv is the `CAUCUS_BIN` stub's rather than the by-name one's.
+    fn by_caucus_bin(argv: &[String]) -> bool {
+        argv.first().is_some_and(|a| a == "CAUCUS_BIN")
+    }
+
+    /// One case per branch input of the hook script (argument, panel env,
     /// `caucus` installed); every branch that runs `caucus` must carry the
     /// *hook event* through to `--kind`.
     #[test]
     fn hook_script_carries_the_event_kind_down_every_branch() {
         // Env path: identity flags plus the event.
-        let argv = run_hook_script(Some("session-start"), true, Stub::OnPath);
+        let argv = run_hook_script(Some("session-start"), Env::Panel, Stub::OnPath);
         assert_eq!(kind_of(&argv), Some("session-start"), "env path: {argv:?}");
         assert!(!argv.iter().any(|a| a == "--discover"), "{argv:?}");
 
         // Env path, bare invocation (the Stop entry) defaults to `stop`.
-        let argv = run_hook_script(None, true, Stub::OnPath);
+        let argv = run_hook_script(None, Env::Panel, Stub::OnPath);
         assert_eq!(kind_of(&argv), Some("stop"), "env path, no arg: {argv:?}");
 
         // Discovery path: no env.
-        let argv = run_hook_script(Some("session-start"), false, Stub::OnPath);
+        let argv = run_hook_script(Some("session-start"), Env::None, Stub::OnPath);
         assert!(argv.iter().any(|a| a == "--discover"), "{argv:?}");
         assert_eq!(kind_of(&argv), Some("session-start"), "discovery: {argv:?}");
 
         // Discovery path, bare invocation.
-        let argv = run_hook_script(None, false, Stub::OnPath);
+        let argv = run_hook_script(None, Env::None, Stub::OnPath);
         assert_eq!(kind_of(&argv), Some("stop"), "discovery, no arg: {argv:?}");
 
         // No env and no caucus: a quiet no-op.
-        let argv = run_hook_script(Some("session-start"), false, Stub::Absent);
+        let argv = run_hook_script(Some("session-start"), Env::None, Stub::Absent);
         assert!(argv.is_empty(), "no caucus on this machine: {argv:?}");
     }
 
+    /// A panel's hook posts with the caucus that spawned it, never with a
+    /// `caucus` found by name; a panel of a caucus that names none keeps the
+    /// name.
+    #[test]
+    fn hook_script_posts_with_the_panels_own_caucus() {
+        let argv = run_hook_script(Some("prompt-submit"), Env::Panel, Stub::Rejecting);
+        assert!(by_caucus_bin(&argv), "{argv:?}");
+        assert_eq!(kind_of(&argv), Some("prompt-submit"), "{argv:?}");
+
+        let argv = run_hook_script(None, Env::OlderPanel, Stub::OnPath);
+        assert!(!by_caucus_bin(&argv), "{argv:?}");
+        assert_eq!(kind_of(&argv), Some("stop"), "{argv:?}");
+    }
+
     /// A caucus that rejects the hook's arguments, as one older than the
-    /// script does a kind it does not know, exits 2; the script exits 1, a
-    /// failure that blocks neither the stop nor the prompt.
+    /// script does a kind it does not know, exits 2; the script still exits
+    /// 0 ([`run_hook_script`]), in a panel and outside one.
     #[test]
     fn hook_script_never_passes_on_a_blocking_exit() {
-        for env_sock in [true, false] {
-            let argv = run_hook_script(Some("session-start"), env_sock, Stub::Rejecting);
-            assert_eq!(kind_of(&argv), Some("session-start"), "{argv:?}");
+        for env in [Env::OlderPanel, Env::None] {
+            let argv = run_hook_script(Some("prompt-submit"), env, Stub::Rejecting);
+            assert_eq!(kind_of(&argv), Some("prompt-submit"), "{argv:?}");
         }
     }
 
@@ -1257,18 +1295,19 @@ mod tests {
     /// home, the hook still posts unbound.
     #[test]
     fn hook_script_discovers_without_a_socket_in_the_temp_dir() {
-        let argv = run_hook_script(None, false, Stub::OnPath);
+        let argv = run_hook_script(None, Env::None, Stub::OnPath);
         assert!(argv.iter().any(|a| a == "--discover"), "{argv:?}");
     }
 
-    /// A sub-host whose login `PATH` lacks caucus still signals, both bound
-    /// and unbound, through the copy its main keeps there.
+    /// A sub-host whose login `PATH` lacks caucus still signals through the
+    /// copy its main keeps there: unbound, and from a panel that names no
+    /// `CAUCUS_BIN`.
     #[test]
     fn hook_script_runs_the_managed_copy_when_path_has_no_caucus() {
-        let argv = run_hook_script(None, true, Stub::Managed);
+        let argv = run_hook_script(None, Env::OlderPanel, Stub::Managed);
         assert_eq!(kind_of(&argv), Some("stop"), "bound: {argv:?}");
         assert!(argv.iter().any(|a| a == "--sock"), "{argv:?}");
-        let argv = run_hook_script(None, false, Stub::Managed);
+        let argv = run_hook_script(None, Env::None, Stub::Managed);
         assert!(argv.iter().any(|a| a == "--discover"), "unbound: {argv:?}");
     }
 }
