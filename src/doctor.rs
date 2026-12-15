@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::child_output::{output_within, read_apart, read_back};
+use crate::child_output::{Drain, output_within};
 use crate::config::Config;
 use crate::config::hosts::{HostConfig, HostReach};
 use crate::host::HostPaths;
@@ -744,7 +744,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"{}");
     }
-    let stderr = child.stderr.take().map(read_apart);
+    let mut stderr = Drain::new(child.stderr.take());
 
     // Once the hook process has exited, any successful post's connect is
     // already queued on the listener — a short grace is enough to drain it,
@@ -767,6 +767,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
                 if exited_at.is_some_and(|t| now >= t + EXIT_GRACE) {
                     break false;
                 }
+                stderr.read_ready();
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(e) => {
@@ -786,7 +787,8 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     child
         .wait()
         .map_err(|e| format!("hook did not deliver and could not be reaped: {e}"))?;
-    let stderr = read_back(stderr, std::time::Instant::now() + EXIT_GRACE).unwrap_or_default();
+    stderr.read_ready();
+    let stderr = stderr.into_bytes();
     let stderr = String::from_utf8_lossy(&stderr);
     let stderr = stderr.trim();
     if stderr.is_empty() {
@@ -872,13 +874,18 @@ mod tests {
         assert_eq!(check.severity, Severity::Warn, "detail: {}", check.detail);
     }
 
-    /// A hook that leaves a process holding its stderr is diagnosed on time,
-    /// not waited on until that process ends.
+    /// A hook that fails leaving a process that holds its stderr is
+    /// diagnosed on time, by what it wrote.
     #[test]
     fn a_hook_leaving_its_stderr_held_is_diagnosed_on_time() {
         let started = Instant::now();
-        let check = signal_selftest("sleep 5 >/dev/null &");
+        let check = signal_selftest("echo boom >&2; sleep 5 >/dev/null &");
         assert_eq!(check.severity, Severity::Warn, "detail: {}", check.detail);
+        assert!(
+            check.detail.contains("hook failed: boom"),
+            "{}",
+            check.detail
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",
@@ -1178,6 +1185,43 @@ mod tests {
             .unwrap();
         let report = ssh_host_report(&shell, &RemoteCaucus::Managed).unwrap();
         assert_eq!(report.version, "9.9.9");
+    }
+
+    /// A host whose ssh exits leaving a process that holds its stderr, as a
+    /// shared connection's master does, is checked by the report it printed.
+    #[test]
+    fn a_host_whose_ssh_leaves_its_stderr_held_is_still_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = RemoteShell {
+            program: "env".into(),
+            args: vec![
+                format!("HOME={}", tmp.path().display()).into(),
+                "sh".into(),
+                "-c".into(),
+            ],
+        };
+        let copy = tmp.path().join(".caucus/bin/caucus");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(
+            &copy,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n'host build-id') echo {} ;;\n\
+                 'host doctor') echo '{}'; sleep 5 >/dev/null & ;;\nesac\n",
+                running_build_id().unwrap(),
+                report_line(PROTO_VERSION)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let started = Instant::now();
+        let report = ssh_host_report(&shell, &RemoteCaucus::Managed).unwrap();
+        assert_eq!(report.version, "9.9.9");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

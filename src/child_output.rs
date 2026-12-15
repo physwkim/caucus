@@ -1,14 +1,18 @@
-//! Commands run to their end, output and all, within one wait.
+//! Commands run to their end within one wait, their output read as it comes.
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-/// Run `command` to its end and read its output, or give up once `wait` has
-/// passed. The wait covers the reads: a process the command leaves behind
-/// holding its output open cannot stretch it, and the thread reading that
-/// output is left to end with that process.
+/// How long a wait goes between looks at whether the command has exited,
+/// when a process it started keeps its output open.
+const LOOK_EVERY: Duration = Duration::from_millis(20);
+
+/// Run `command` and read its output until it has exited and closed its
+/// stdout, or give up once `wait` has passed. Its stderr is what has come by
+/// then: a process it started may hold that open for as long as it lives.
 pub(crate) fn output_within(command: &mut Command, wait: Duration) -> Result<Output, String> {
     let deadline = Instant::now() + wait;
     let program = command.get_program().to_owned();
@@ -18,51 +22,114 @@ pub(crate) fn output_within(command: &mut Command, wait: Duration) -> Result<Out
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {program:?}: {e}"))?;
-    let stdout = child.stdout.take().map(read_apart);
-    let stderr = child.stderr.take().map(read_apart);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{program:?} gave no answer within {wait:?}"));
-            }
-            Err(e) => return Err(format!("cannot wait for {program:?}: {e}")),
+    let mut stdout = Drain::new(child.stdout.take());
+    let mut stderr = Drain::new(child.stderr.take());
+    let mut status = None;
+    loop {
+        if status.is_none() {
+            status = child
+                .try_wait()
+                .map_err(|e| format!("cannot wait for {program:?}: {e}"))?;
         }
-    };
-    let kept = || {
-        format!("{program:?} ended, but a process it started kept its output open past {wait:?}")
-    };
-    Ok(Output {
-        status,
-        stdout: read_back(stdout, deadline).ok_or_else(kept)?,
-        stderr: read_back(stderr, deadline).ok_or_else(kept)?,
-    })
+        if let Some(status) = status
+            && stdout.closed()
+        {
+            stderr.read_ready();
+            return Ok(Output {
+                status,
+                stdout: stdout.into_bytes(),
+                stderr: stderr.into_bytes(),
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(match status {
+                Some(_) => format!(
+                    "{program:?} exited, but a process it started kept its output open past \
+                     {wait:?}"
+                ),
+                None => format!("{program:?} gave no answer within {wait:?}"),
+            });
+        }
+        read_until([&mut stdout, &mut stderr], deadline.min(now + LOOK_EVERY));
+    }
 }
 
-/// Read a child's `pipe` to its end on a thread of its own, so the child
-/// never stalls on a full pipe while it is waited for.
-pub(crate) fn read_apart(mut pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
-    let (read, out) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut all = Vec::new();
-        let _ = pipe.read_to_end(&mut all);
-        let _ = read.send(all);
-    });
-    out
+/// A child's pipe, read as far as it has been written and never waited on.
+pub(crate) struct Drain {
+    /// `None` once it has closed.
+    pipe: Option<File>,
+    bytes: Vec<u8>,
 }
 
-/// What `pipe` read, if its whole output came by `deadline`.
-pub(crate) fn read_back(pipe: Option<Receiver<Vec<u8>>>, deadline: Instant) -> Option<Vec<u8>> {
-    match pipe {
-        Some(pipe) => pipe
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok(),
-        None => Some(Vec::new()),
+impl Drain {
+    pub(crate) fn new(pipe: Option<impl Into<OwnedFd>>) -> Self {
+        let pipe = pipe.map(|pipe| {
+            let fd: OwnedFd = pipe.into();
+            // SAFETY: `fd` is an open descriptor this owns.
+            unsafe {
+                let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            File::from(fd)
+        });
+        Self {
+            pipe,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Take everything written so far.
+    pub(crate) fn read_ready(&mut self) {
+        let Some(pipe) = &mut self.pipe else {
+            return;
+        };
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => self.bytes.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(_) => break,
+            }
+        }
+        self.pipe = None;
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.pipe.is_none()
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// Wait until one of `drains` has something to read, or until `until`, then
+/// take what each has.
+fn read_until(drains: [&mut Drain; 2], until: Instant) {
+    let mut fds: Vec<libc::pollfd> = drains
+        .iter()
+        .filter_map(|drain| drain.pipe.as_ref())
+        .map(|pipe| libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let left = until.saturating_duration_since(Instant::now());
+    if fds.is_empty() {
+        std::thread::sleep(left);
+    } else {
+        let ms = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `fds` is valid for `fds.len()` entries for the call.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    }
+    for drain in drains {
+        drain.read_ready();
     }
 }
 
@@ -90,20 +157,25 @@ mod tests {
         assert_eq!((out.stdout.len(), out.stderr.len()), (200_000, 200_000));
     }
 
-    /// A command that ends leaving a process holding only its stderr, as an
-    /// ssh that starts a shared connection's master does, ends at its wait.
+    /// A command that exits leaving a process holding only its stderr, as an
+    /// ssh that starts a shared connection's master does, answers at once
+    /// with its whole stdout and the stderr written so far.
     #[test]
-    fn a_command_whose_stderr_outlives_it_ends_at_its_wait() {
+    fn a_command_whose_stderr_outlives_it_answers_once_its_stdout_closes() {
         let started = Instant::now();
         let out = output_within(
-            Command::new("sh").args(["-c", "echo report; sleep 3 >/dev/null &"]),
-            Duration::from_millis(300),
-        );
+            Command::new("sh").args(["-c", "echo report; echo note >&2; sleep 5 >/dev/null &"]),
+            Duration::from_secs(3),
+        )
+        .unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "{:?}",
             started.elapsed()
         );
-        assert!(out.is_err_and(|e| e.contains("kept its output open")));
+        assert_eq!(
+            (&out.stdout[..], &out.stderr[..]),
+            (&b"report\n"[..], &b"note\n"[..])
+        );
     }
 }
