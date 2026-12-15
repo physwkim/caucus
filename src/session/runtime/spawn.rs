@@ -750,8 +750,8 @@ impl Multiplexer {
 
     /// Whether a claude may start where it would: on this machine, once
     /// caucus's hooks are installed and its claude is proven
-    /// ([`crate::agent::claude_proof`]); on `remote`, once its hooks are, as
-    /// its daemon reported, which itself refuses a claude it has not proven.
+    /// ([`crate::agent::claude_proof`]); on `remote`, once its hooks are and
+    /// its claude is proven, as its daemon last told.
     pub(super) fn claude_may_start(
         &mut self,
         remote: Option<&super::hosts::RemoteTarget>,
@@ -767,8 +767,33 @@ impl Multiplexer {
                 .info
                 .claude_hooks
                 .clone()
+                .and(target.info.claude_proof.clone())
                 .map_err(|why| format!("on host {}: {why}", target.info.hostname)),
         }
+    }
+
+    /// What a `spawn_role(worktree=true)` on `host` is refused for before
+    /// its worktree is made: a role not admitted, a host that cannot take a
+    /// panel now, or a claude that may not start there.
+    pub(crate) fn admit_worktree_spawn(
+        &mut self,
+        role: &str,
+        host: Option<&str>,
+        agent_cli: Option<AgentCli>,
+        model: Option<&str>,
+        inline_prompt: bool,
+    ) -> Result<()> {
+        let cli = match self.admit_role(role, agent_cli, model, inline_prompt)? {
+            Admission::Registered(spec) => spec.agent_cli,
+            Admission::AdHoc => self.generic_role_spec(role).agent_cli,
+        };
+        let remote = host.map(|host| self.remote_target(host)).transpose()?;
+        if agent_cli.unwrap_or(cli) == AgentCli::Claude
+            && let Err(why) = self.claude_may_start(remote.as_ref())
+        {
+            anyhow::bail!("cannot start claude for role '{role}': {why}");
+        }
+        Ok(())
     }
 
     /// Prove this machine's claude ([`crate::agent::claude_proof`]), waiting
@@ -798,7 +823,8 @@ impl Multiplexer {
 
     /// [`crate::role::registry::RoleRegistry::admit`] for a spawn of `role`.
     /// Called by `spawn_panel_inner` for every spawn, and earlier by the
-    /// `spawn_role(worktree=true)` paths so a refused role creates no worktree.
+    /// `spawn_role(worktree=true)` paths ([`Multiplexer::admit_worktree_spawn`])
+    /// so a refused role creates no worktree.
     pub(crate) fn admit_role(
         &self,
         role: &str,

@@ -172,8 +172,14 @@ impl McpToolSurface for Multiplexer {
         // this synchronous trait method — kept for direct callers and tests —
         // creates it inline, then shares the same finish path.
         if placement.worktree {
-            self.admit_role(role, agent_cli, model, prompt.is_some())
-                .map_err(|e| McpError::Tool(format!("spawn_role: {e}")))?;
+            self.admit_worktree_spawn(
+                role,
+                placement.host.as_deref(),
+                agent_cli,
+                model,
+                prompt.is_some(),
+            )
+            .map_err(|e| McpError::Tool(format!("spawn_role: {e:#}")))?;
         }
         let worktree = match (placement.worktree, &placement.host) {
             (false, _) => None,

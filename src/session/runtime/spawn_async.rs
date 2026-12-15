@@ -115,8 +115,8 @@ impl Multiplexer {
     /// the worktree off it, and register a [`PendingSpawn`] that
     /// [`Multiplexer::poll_pending_spawns`] finishes. The `reply` is *not*
     /// answered here — it is moved into the pending entry and sent once the
-    /// spawn completes (or fails). A host that cannot take a panel now is
-    /// refused at once.
+    /// spawn completes (or fails). A host that cannot take a panel now, or a
+    /// claude that may not start, is refused at once.
     pub(crate) fn begin_spawn_role_worktree(
         &mut self,
         role: String,
@@ -126,8 +126,14 @@ impl Multiplexer {
         prompt: Option<String>,
         reply: oneshot::Sender<ControlResponse>,
     ) {
-        if let Err(e) = self.admit_role(&role, agent_cli, model.as_deref(), prompt.is_some()) {
-            let _ = reply.send(ControlResponse::error(format!("spawn_role: {e}")));
+        if let Err(e) = self.admit_worktree_spawn(
+            &role,
+            host.as_deref(),
+            agent_cli,
+            model.as_deref(),
+            prompt.is_some(),
+        ) {
+            let _ = reply.send(ControlResponse::error(format!("spawn_role: {e:#}")));
             return;
         }
         let req = self.role_worktree_request(&role);

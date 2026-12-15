@@ -851,6 +851,51 @@ mod tests {
         daemon.stop().await;
     }
 
+    /// A claude is refused on a sub-host whose daemon has not proven its
+    /// claude before anything is taken: a spawn makes no worktree and takes
+    /// no role number, and a restart leaves the panel it would replace.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unproven_host_claude_is_refused_before_anything_is_taken() {
+        use crate::agent::claude_proof::ClaudeProof;
+        fn old() -> ClaudeProof {
+            ClaudeProof::scripted(|| {
+                Err("claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246".into())
+            })
+        }
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let there = host_tmp.path().join("checkout");
+        init_repo(tmp.path());
+        init_repo(&there);
+        let paths = test_paths(&host_tmp);
+        let mut daemon = TestDaemon::proving(&paths, old).await;
+        let mut mux = mux(&tmp);
+        mux.connect_host(HostConfig {
+            dir: there.clone(),
+            ..socket_host("box", paths.control_sock.clone())
+        });
+        until("box to connect", || mux.remote_target("box").is_ok()).await;
+        let running = push_remote_panel(&mut mux, "box");
+        let counted = mux.role_counts.clone();
+
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_spawn_role_worktree("reviewer".into(), Some("box".into()), None, None, None, tx);
+        let spawned = rx.try_recv().expect("refused at once");
+        let restarted = mux.restart_panel(running).unwrap_err();
+        for err in [error_of(spawned), format!("{restarted:#}")] {
+            assert!(err.contains("on host"), "{err}");
+            assert!(err.contains("update claude to ≥2.1.246"), "{err}");
+        }
+        assert!(mux.pending_spawns.is_empty());
+        assert_eq!(lanes_in(&there), (String::new(), false));
+        assert_eq!(mux.role_counts, counted);
+        assert_eq!(mux.panels().len(), 1);
+        assert!(mux.panels().iter().any(|p| p.id == running), "torn down");
+        mux.shutdown();
+        mux.close_hosts().await;
+        daemon.stop().await;
+    }
+
     /// A panel spawned on a sub-host names that host from its manifest's
     /// first write: the lane events it publishes and the manifest on disk.
     /// Spawning needs a real agent CLI; the test is skipped when none is on
