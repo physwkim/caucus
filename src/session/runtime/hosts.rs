@@ -59,6 +59,9 @@ pub(super) struct Hosts {
     pub(super) lane_fetches: HashMap<PanelId, LaneFetch>,
     /// Recorded panels waiting for their host to come back on resume.
     pub(super) restores: Vec<HostRestore>,
+    /// Recorded panels this run gave up waiting for, kept in the session
+    /// record for the next resume.
+    pub(super) unrestored: Vec<crate::session::record::PanelRecord>,
 }
 
 struct Linked {
@@ -116,6 +119,7 @@ impl Hosts {
             tasks: JoinSet::new(),
             lane_fetches: HashMap::new(),
             restores: Vec::new(),
+            unrestored: Vec::new(),
         }
     }
 
@@ -1527,12 +1531,110 @@ mod tests {
         }
         let tmp = TempDir::new().unwrap();
         let host_tmp = TempDir::new().unwrap();
+        let (mut back, mut daemon) = resumed_host_lane(&tmp, &host_tmp, cold).await;
+        assert!(matches!(back.hosts.restores[0].hooks, HooksWait::Until(_)));
+        let proof = || back.remote_target("box").unwrap().info.claude_proof;
+        assert_eq!(proof(), Err("claude --version did not answer".into()));
+
+        FIXED.store(true, Ordering::SeqCst);
+        until("the host's pass to be told", || proof().is_ok()).await;
+        back.poll_host_restores();
+        assert!(back.hosts.restores[0].checking_out(), "still waiting");
+        back.shutdown();
+        back.close_hosts().await;
+        daemon.stop().await;
+    }
+
+    /// A sub-host claude restore given up past `HOOKS_WAIT` is over: its
+    /// tasks are closed with "then resume again", it leaves the restores
+    /// while the session record keeps it for that resume, and a pass its
+    /// host tells later starts nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_given_up_restore_starts_nothing_when_its_host_passes_later() {
+        use super::super::host_restore::HooksWait;
+        use crate::a2a::model::{Message, Part, Role, TaskState};
+        use crate::a2a::store::Principal;
+        use crate::agent::claude_proof::ClaudeProof;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FIXED: AtomicBool = AtomicBool::new(false);
+        fn cold() -> ClaudeProof {
+            ClaudeProof::scripted(|| {
+                if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("claude --version did not answer".into());
+                }
+                let deadline = Instant::now() + WAIT;
+                while !FIXED.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline {
+                        return Err("never fixed".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })
+        }
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let (mut back, mut daemon) = resumed_host_lane(&tmp, &host_tmp, cold).await;
+        let old = back.hosts.restores[0].record.panel_id.unwrap();
+        let message = Message {
+            message_id: "m-1".into(),
+            context_id: None,
+            task_id: None,
+            role: Role::User,
+            parts: vec![Part::text("do it")],
+            metadata: None,
+            extensions: Vec::new(),
+            reference_task_ids: Vec::new(),
+        };
+        let delta = back
+            .tasks
+            .create(
+                old,
+                "reviewer-1",
+                Principal::User,
+                message,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let task = delta.task_id.to_string();
+        back.apply_task_delta(delta);
+
+        back.hosts.restores[0].hooks = HooksWait::Until(Instant::now());
+        back.poll_host_restores();
+        assert!(back.hosts.restores.is_empty(), "still restoring");
+        assert_eq!(back.tasks.get(&task).unwrap().state, TaskState::Failed);
+
+        FIXED.store(true, Ordering::SeqCst);
+        let proof = || back.remote_target("box").unwrap().info.claude_proof;
+        until("the host's pass to be told", || proof().is_ok()).await;
+        for _ in 0..3 {
+            back.poll_host_restores();
+        }
+        assert!(back.panels.is_empty(), "started after its tasks closed");
+        assert!(back.hosts.restores.is_empty());
+        back.persist_record();
+        let recorded = SessionRecord::read(&back.session.root_dir).unwrap();
+        assert_eq!(recorded.panels.len(), 1);
+        assert_eq!(recorded.panels[0].panel_id, Some(old));
+        back.shutdown();
+        back.close_hosts().await;
+        daemon.stop().await;
+    }
+
+    /// A session resumed with one sub-host claude lane in a worktree, on a
+    /// host whose claude `prove` proves, polled until its restore waits.
+    async fn resumed_host_lane(
+        tmp: &TempDir,
+        host_tmp: &TempDir,
+        prove: fn() -> crate::agent::claude_proof::ClaudeProof,
+    ) -> (Multiplexer, TestDaemon) {
         let there = host_tmp.path().join("checkout");
         init_repo(tmp.path());
         init_repo(&there);
-        let paths = test_paths(&host_tmp);
-        let mut daemon = TestDaemon::proving(&paths, cold).await;
-        let mut gone = mux(&tmp);
+        let paths = test_paths(host_tmp);
+        let daemon = TestDaemon::proving(&paths, prove).await;
+        let mut gone = mux(tmp);
         gone.connect_host(HostConfig {
             dir: there,
             ..socket_host("box", paths.control_sock.clone())
@@ -1551,23 +1653,13 @@ mod tests {
         gone.shutdown();
         gone.close_hosts().await;
 
-        let (mut back, record) = resume(gone, &tmp);
+        let (mut back, record) = resume(gone, tmp);
         back.link_hosts(vec![host], vec![record.panels[0].clone()]);
         until("box to connect", || back.remote_target("box").is_ok()).await;
         for _ in 0..3 {
             back.poll_host_restores();
         }
-        assert!(matches!(back.hosts.restores[0].hooks, HooksWait::Until(_)));
-        let proof = || back.remote_target("box").unwrap().info.claude_proof;
-        assert_eq!(proof(), Err("claude --version did not answer".into()));
-
-        FIXED.store(true, Ordering::SeqCst);
-        until("the host's pass to be told", || proof().is_ok()).await;
-        back.poll_host_restores();
-        assert!(back.hosts.restores[0].checking_out(), "still waiting");
-        back.shutdown();
-        back.close_hosts().await;
-        daemon.stop().await;
+        (back, daemon)
     }
 
     /// On resume, a sub-host claude panel whose host connects without
@@ -1654,7 +1746,7 @@ mod tests {
         );
         back.hosts.restores[0].hooks = HooksWait::Until(Instant::now());
         back.poll_host_restores();
-        assert_eq!(back.hosts.restores[0].hooks, HooksWait::Over);
+        assert!(back.hosts.restores.is_empty());
         assert!(back.panels.is_empty());
         let closed = back.tasks.get(&task).unwrap();
         assert_eq!(closed.state, TaskState::Failed);

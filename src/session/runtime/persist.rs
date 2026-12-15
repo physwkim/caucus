@@ -30,10 +30,11 @@ impl Multiplexer {
             })
             .collect();
         // Sub-host panels not back yet keep their places for the next resume.
-        for restore in &self.hosts.restores {
+        let waiting = self.hosts.restores.iter().map(|restore| &restore.record);
+        for record in waiting.chain(&self.hosts.unrestored) {
             panels.push(PanelRecord {
                 order_index: panels.len(),
-                ..restore.record.clone()
+                ..record.clone()
             });
         }
         SessionRecord {

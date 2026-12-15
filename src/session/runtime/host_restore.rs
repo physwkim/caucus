@@ -38,21 +38,17 @@ pub(super) struct HostRestore {
 }
 
 /// How long a sub-host claude panel waits for its host's caucus hooks and
-/// proven claude before its tasks are closed: the host reports them only as
-/// its link connects.
+/// proven claude before its tasks are closed and it is left for the next
+/// resume: the host reports them only as its link connects.
 const HOOKS_WAIT: Duration = Duration::from_secs(60);
 
-/// A sub-host claude panel's wait until a claude may start on its host; each
-/// step is told once.
+/// A sub-host claude panel's wait until a claude may start on its host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HooksWait {
     /// It was never found refused.
     None,
     /// It was found refused; it waits until then.
     Until(Instant),
-    /// Waited [`HOOKS_WAIT`]: its tasks are closed, and it stays in the
-    /// session record for a resume once a claude may start there.
-    Over,
 }
 
 #[cfg(test)]
@@ -188,13 +184,14 @@ impl Multiplexer {
                         "could not be restored on resume: on host {}: {why}, then resume again",
                         restore.host
                     );
-                    warn!(role = %record.role, %fate, "sub-host claude panel not started");
-                    if let Some(old) = record.panel_id {
+                    warn!(role = %restore.record.role, %fate, "sub-host claude panel not started");
+                    if let Some(old) = restore.record.panel_id {
                         self.close_tasks_of(old, &fate);
                     }
-                    restore.hooks = HooksWait::Over;
+                    self.hosts.unrestored.push(restore.record);
+                    return None;
                 }
-                HooksWait::Until(_) | HooksWait::Over => {}
+                HooksWait::Until(_) => {}
             }
             return Some(restore);
         }

@@ -1235,8 +1235,8 @@ claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고
 실패시키거나 hook 때문에 Task를 닫지 않는다. 서브호스트의 claude 패널은 그 호스트가 hook이
 설치된 채 연결될 때까지 호스트를 기다리듯 Task를 지닌 채 기다리되, hook은 연결할 때의
 welcome으로만 알려지므로 `HOOKS_WAIT`(60초)가 지나면 그 Task를 닫으며 그 호스트에 hook을
-설치하고 다시 resume하라고 알린다(`HooksWait::Over`). 패널은 다음 resume을 위해 세션
-기록에 남는다. hook을 `--settings`로 넘기지 않으므로 설치된 hook과
+설치하고 다시 resume하라고 알린다. 그 복원은 거기서 끝나, 뒤에 통과가 전해져도 아무것도
+띄우지 않고, 패널은 다음 resume을 위해 세션 기록에 남는다(`hosts.unrestored`). hook을 `--settings`로 넘기지 않으므로 설치된 hook과
 겹쳐 한 이벤트가 두 번 오는 일이 없다. codex와 다른 CLI는 Screen 모드다: 어떤
 hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,
 턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상
