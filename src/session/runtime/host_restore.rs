@@ -133,6 +133,7 @@ impl Multiplexer {
             return match self.adopt_panel(&repo.link, old.clone(), branch) {
                 Ok(panel) => {
                     info!(%panel, host = %restore.host, "re-adopted a sub-host panel");
+                    self.take_up_lane(&restore.record, panel, true);
                     None
                 }
                 Err(err) => {
@@ -218,7 +219,7 @@ impl Multiplexer {
         match spawned {
             Ok(panel) => {
                 info!(%panel, %host, role = %record.role, "restarted a sub-host panel");
-                self.rebind_tasks(record.panel_id, panel, resumed);
+                self.take_up_lane(&record, panel, resumed);
             }
             Err(err) => {
                 warn!(%host, role = %record.role, error = %format!("{err:#}"), "sub-host panel not restored");

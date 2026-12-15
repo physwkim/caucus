@@ -1715,6 +1715,7 @@ mod tests {
             host: Some("box".into()),
             agent_id: Some(AgentId::new()),
             panel_id: None,
+            attribution: Default::default(),
         };
         mux.link_hosts(
             vec![socket_host("box", tmp.path().join("absent.sock"))],

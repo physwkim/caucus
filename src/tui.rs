@@ -598,7 +598,7 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
         };
         match result {
             // The panel's id is new: its tasks follow it.
-            Ok(new) => mux.rebind_tasks(panel.panel_id, new, resumed),
+            Ok(new) => mux.take_up_lane(panel, new, resumed),
             Err(err) => {
                 warn!(
                     role = %panel.role, error = %format!("{err:#}"),
@@ -1147,6 +1147,7 @@ mod tests {
             host: host.map(str::to_owned),
             agent_id: None,
             panel_id: Some(crate::session::id::PanelId::new()),
+            attribution: Default::default(),
         };
         let mut record = SessionRecord {
             id: crate::session::SessionId::new(),
@@ -1180,6 +1181,7 @@ mod tests {
             host: None,
             agent_id: None,
             panel_id: Some(crate::session::id::PanelId::new()),
+            attribution: Default::default(),
         };
         let record = SessionRecord {
             id: crate::session::SessionId::new(),
@@ -1275,6 +1277,7 @@ mod tests {
             host: None,
             agent_id: None,
             panel_id: None,
+            attribution: Default::default(),
         }
     }
 

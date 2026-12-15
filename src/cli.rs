@@ -1479,6 +1479,7 @@ mod tests {
                 host: None,
                 agent_id: None,
                 panel_id: None,
+                attribution: Default::default(),
             }],
             role_counts: std::collections::HashMap::new(),
             roles_file: None,

@@ -61,6 +61,34 @@ pub struct PanelRecord {
     /// new one (`docs/design.md` §13.3).
     #[serde(default)]
     pub panel_id: Option<PanelId>,
+    /// Whether the lane's claude signals could be told its own, once its
+    /// first signal decided it. A resumed or re-adopted panel starts from it.
+    #[serde(default, skip_serializing_if = "Attribution::is_unknown")]
+    pub attribution: Attribution,
+}
+
+/// Whether a claude lane's hook signals can be told its own
+/// (`docs/design.md` §7.10): decided once, by its first signal that is not a
+/// nested claude's, and kept for the lane's life, across resume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attribution {
+    /// No deciding signal yet.
+    #[default]
+    Unknown,
+    /// Its own claude proved itself: a later unproven signal is a claude it
+    /// started whose hook could not tell, and only that signal is dropped.
+    Proven,
+    /// Its first signal could not be attributed. Its own claude gives no
+    /// `CLAUDE_PID` to what it starts, so a claude it starts reads as born
+    /// from none: every signal is dropped.
+    Untracked,
+}
+
+impl Attribution {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
 }
 
 impl PanelRecord {
@@ -224,6 +252,7 @@ mod tests {
                     host: None,
                     agent_id: None,
                     panel_id: None,
+                    attribution: Default::default(),
                 },
                 PanelRecord {
                     role: "backend".into(),
@@ -236,6 +265,7 @@ mod tests {
                     host: Some("build-1".into()),
                     agent_id: Some(AgentId::new()),
                     panel_id: None,
+                    attribution: Default::default(),
                 },
             ],
             role_counts: std::collections::HashMap::from([("backend".to_string(), 2)]),
