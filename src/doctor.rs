@@ -138,11 +138,36 @@ fn machine_checks() -> Vec<Check> {
             "needed for roles with `agent_cli = \"codex\"` (e.g. serious-reviewer)",
         ),
     ];
+    checks.extend(which("claude").map(|claude| claude_version_check(&claude, CLAUDE_VERSION_WAIT)));
     // Claude Stop hook — turn-completion signals depend on it (§7). Presence
     // in settings.json, then the hook command's existence on *this* machine,
     // then a live end-to-end delivery test.
     checks.extend(stop_hook_checks());
     checks
+}
+
+/// How long `claude --version` has to answer doctor.
+const CLAUDE_VERSION_WAIT: Duration = Duration::from_secs(5);
+
+/// The version `claude` reports, for information only: caucus starts any
+/// claude, and one before 2.1.246 is told of once its hook signals come.
+fn claude_version_check(claude: &Path, wait: Duration) -> Check {
+    let detail = match output_within(Command::new(claude).arg("--version"), wait) {
+        Ok(out) => match String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .map(str::trim)
+        {
+            Some(line) if !line.is_empty() => line.to_string(),
+            _ => format!("`claude --version` gave no version ({})", out.status),
+        },
+        Err(err) => format!("`claude --version` not read: {err}"),
+    };
+    Check {
+        name: "claude-version".into(),
+        severity: Severity::Ok,
+        detail,
+    }
 }
 
 /// A sub-host daemon's answer to a doctor request, which `caucus host
@@ -1041,6 +1066,27 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Doctor reports the version claude gives, old or unread, and never
+    /// fails on it.
+    #[test]
+    fn the_claude_version_is_told_never_failed_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        for (script, says) in [
+            ("echo '2.1.200 (Claude Code)'", "2.1.200 (Claude Code)"),
+            ("echo 'no version' >&2; exit 3", "gave no version"),
+            ("exec sleep 30", "not read"),
+        ] {
+            let claude = tmp.path().join("claude");
+            std::fs::write(&claude, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let check = claude_version_check(&claude, Duration::from_millis(300));
+            assert_eq!(check.name, "claude-version");
+            assert_eq!(check.severity, Severity::Ok, "{script}: {}", check.detail);
+            assert!(check.detail.contains(says), "{script}: {}", check.detail);
+        }
+    }
+
     #[test]
     fn path_binary_version_reads_a_binary_version() {
         use std::os::unix::fs::PermissionsExt;

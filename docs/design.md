@@ -1069,7 +1069,7 @@ quiescence 창으로 게이트되어 있어 제2의 자유 settle 경로가 아�
   2번 방어선(send_keys 분류)만 남는다.
 - `PostCompact` hook을 방출하지 않는 구버전 Claude Code에서는 1번 층이 통째로
   발화하지 않는다. `caucus doctor`가 hook 설치 여부는 보지만 Claude Code 버전은
-  검증하지 않는다.
+  정보로 알릴 뿐 검증하지 않는다.
 
 ### 7.10 신호의 주인 — 다른 claude가 띄운 claude의 신호는 세지 않는다
 
@@ -1163,11 +1163,13 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   뜨지만, 그 hook 신호는 귀속되지 않아 턴이 추적되지 않고 그것이 든 round는
   fallback에서 끝난다. caucus는 패널마다 한 번 알릴 뿐 막지 않는다. 서브호스트의 hook
   미설치 거부는 `spawn_role`의 답이 아니라 그 패널의 종료 이유로 온다.
-- doctor의 ssh 검사는 `child_output::output_within`으로 돈다: 자기 프로세스 그룹에서
-  돌고 두 파이프를 각자의 스레드가 읽어, 끝나면 파이프가 닫히기를 잠깐(`CLOSE_GRACE`)
-  기다린 뒤 그룹을 통째로 죽이고 그때까지 읽은 것을 쓴다 — 그것이 띄워 출력을 쥔
-  자식이 답을 막지 않고 남지도 않는다. 기한 안에 끝나지 않으면 그룹을 죽이고 그때까지
-  쓴 것을 인용한다. hook 자가 검사도 같은 읽기를 쓴다.
+- `caucus doctor`는 `claude --version`이 말하는 판을 정보 한 줄(`claude-version`)로
+  알릴 뿐, 판으로도 읽지 못한 것으로도 실패하지 않는다. 그 실행은
+  `child_output::output_within`을 쓴다: 자기 프로세스 그룹에서 돌고 두 파이프를 각자의
+  스레드가 읽어, 끝나면 파이프가 닫히기를 잠깐(`CLOSE_GRACE`) 기다린 뒤 그룹을 통째로
+  죽이고 그때까지 읽은 것을 쓴다 — 그것이 띄워 출력을 쥔 래퍼의 자식이나 업데이터가
+  답을 막지 않고 남지도 않는다. 5초 안에 끝나지 않으면 그룹을 죽이고 그때까지 쓴
+  것을 인용한다. doctor의 ssh와 hook 자가 검사도 같은 읽기를 쓴다.
 - hook이 부르는 `caucus`가 PATH의 이 변경 전 판이면 신호에 `claude`가 없어 Hook 모드
   패널의 모든 신호가 drop된다 — 턴은 `poll_lost_turns`가 화면으로 닫는다.
 - `CLAUDE_PID`를 지우고 띄운 중첩 claude(`env -u CLAUDE_PID claude -p`, `env -i`)는
@@ -1801,7 +1803,7 @@ caucus --sock <path> [resume <id>]  # 제어 소켓을 기본 temp 경로 대신
 caucus init [--install-hook]        # .caucus/ 생성. --install-hook 시
                                     # ~/.claude/hooks/caucus-turn-signal을 쓰고
                                     # Claude Stop hook을 ~/.claude/settings.json에 merge
-caucus doctor                       # caucus 버전(PATH 바이너리와 일치 여부)·git·git-repo·claude/codex·hook 경로 실재 + 시그널 E2E 셀프테스트 + role allowlist `Task` 점검
+caucus doctor                       # caucus 버전(PATH 바이너리와 일치 여부)·git·git-repo·claude/codex·claude 판(정보)·hook 경로 실재 + 시그널 E2E 셀프테스트 + role allowlist `Task` 점검
 caucus role list                    # 알려진 role 나열
 caucus role show <name>             # 한 role의 전체 spec 출력
 caucus sessions [--format json]     # resume 가능한 세션 나열 (최신순; §3.1)
