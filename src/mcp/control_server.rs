@@ -22,6 +22,16 @@
 //! snapshot the multiplexer answers with is already in its receiver, then
 //! streams the events past the snapshot's `seq` until the client closes the
 //! connection (or its write side) or falls behind the ring.
+//! `subscribe_lane_events` does the same over the process lane bus
+//! ([`lane_bus`]), keeping only this session's records; the multiplexer's
+//! answer is a plain `ok`, there being no snapshot.
+//!
+//! A streaming A2A call (`SendStreamingMessage`, `SubscribeToTask`) also
+//! subscribes to the event feed before it is queued. The multiplexer answers
+//! with the task and the feed `seq` it stands at
+//! ([`ControlResponse::TaskStream`]); the task goes out as the reply and
+//! then every later change to that task as a `{"id","event":<StreamResponse>}`
+//! line, until its terminal status (`docs/design.md` §13.4).
 //!
 //! Why route through the event loop rather than touch panels here: the
 //! `Multiplexer` is `!Send` single-owner state (it owns PTYs, grids). Control
@@ -43,7 +53,10 @@ use super::events::{EVENT_RING, EventSubscriber, PanelEvent};
 use super::protocol::{
     ControlCall, ControlEvent, ControlReply, ControlRequest, ControlResponse, ErrorCode,
 };
+use crate::a2a::model::StreamResponse;
+use crate::agent::lane_bus::{self, BUS_CAPACITY, LaneEventRecord};
 use crate::line_io::{CappedLine, MAX_IPC_LINE_BYTES, read_capped_line};
+use crate::session::id::SessionId;
 
 /// One queued control request plus the channel its [`ControlResponse`] is
 /// returned on. The accept task creates these; the multiplexer consumes them.
@@ -52,6 +65,10 @@ pub struct ControlJob {
     pub request: ControlRequest,
     /// Oneshot the multiplexer sends the response back on.
     pub reply: oneshot::Sender<ControlResponse>,
+    /// Whether that response reached the caller: `true` once its line is
+    /// written, `false` (or closed) when the write failed or nothing was
+    /// written. Only an answer that counts as a report waits on it.
+    pub written: oneshot::Receiver<bool>,
 }
 
 /// Errors from the control-socket server.
@@ -63,6 +80,10 @@ pub enum ControlServerError {
         #[source]
         source: std::io::Error,
     },
+    #[error("control socket {path} is in use by a running caucus")]
+    InUse { path: PathBuf },
+    #[error("control socket path {path} is a file that is not a socket")]
+    NotASocket { path: PathBuf },
 }
 
 /// Handle to the running control-socket server.
@@ -76,18 +97,23 @@ pub struct ControlServer {
 
 impl ControlServer {
     /// Bind the control socket at `sock_path` and spawn the accept loop;
-    /// `subscribe_events` connections subscribe through `events`.
+    /// `subscribe_events` connections subscribe through `events`, and
+    /// `subscribe_lane_events` connections receive `session`'s lane events.
     ///
     /// A stale socket file at the path is removed first. The accept loop runs
     /// for the lifetime of the process.
-    pub fn bind(sock_path: &Path, events: EventSubscriber) -> Result<Self, ControlServerError> {
-        let _ = std::fs::remove_file(sock_path);
+    pub fn bind(
+        sock_path: &Path,
+        events: EventSubscriber,
+        session: SessionId,
+    ) -> Result<Self, ControlServerError> {
+        clear_stale(sock_path)?;
         let listener = UnixListener::bind(sock_path).map_err(|source| ControlServerError::Io {
             path: sock_path.to_path_buf(),
             source,
         })?;
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(accept_loop(listener, tx, events));
+        tokio::spawn(accept_loop(listener, tx, events, session));
         Ok(Self {
             sock_path: sock_path.to_path_buf(),
             rx,
@@ -116,6 +142,24 @@ impl ControlServer {
     }
 }
 
+/// Clear what a caucus that exited uncleanly left at `path`, and nothing
+/// else: the path can be chosen (`caucus --sock`), so a socket another caucus
+/// still answers on, or a file that is not a socket, is refused, not removed.
+fn clear_stale(path: &Path) -> Result<(), ControlServerError> {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    let path = path.to_path_buf();
+    if !meta.file_type().is_socket() {
+        return Err(ControlServerError::NotASocket { path });
+    }
+    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+        return Err(ControlServerError::InUse { path });
+    }
+    std::fs::remove_file(&path).map_err(|source| ControlServerError::Io { path, source })
+}
+
 impl Drop for ControlServer {
     /// Remove the bound socket file on shutdown. `bind` only clears a *stale*
     /// file at startup, so without this every `caucus` run left its
@@ -132,11 +176,17 @@ async fn accept_loop(
     listener: UnixListener,
     tx: mpsc::UnboundedSender<ControlJob>,
     events: EventSubscriber,
+    session: SessionId,
 ) {
     loop {
         match listener.accept().await {
             Ok((stream, _addr)) => {
-                tokio::spawn(handle_connection(stream, tx.clone(), events.clone()));
+                tokio::spawn(handle_connection(
+                    stream,
+                    tx.clone(),
+                    events.clone(),
+                    session,
+                ));
             }
             Err(_) => {
                 // Transient accept error (e.g. EMFILE): yield and retry.
@@ -151,11 +201,13 @@ async fn accept_loop(
 ///
 /// One call, one reply, then the connection closes — the control-socket
 /// protocol is not pipelined. A `subscribe_events` reply is followed by its
-/// event stream ([`stream_events`]).
+/// event stream ([`stream_events`]), a `subscribe_lane_events` one by
+/// [`stream_lane_events`].
 async fn handle_connection(
     stream: UnixStream,
     tx: mpsc::UnboundedSender<ControlJob>,
     events: EventSubscriber,
+    session: SessionId,
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -190,7 +242,11 @@ async fn handle_connection(
     // Subscribe before the call is queued, so no event published between
     // the snapshot and this task reading the reply is missed.
     let receiver = matches!(request, ControlRequest::SubscribeEvents).then(|| events.subscribe());
-    let response = match execute(request, &tx).await {
+    let task_receiver = request.streams_task().then(|| events.subscribe());
+    let lane_receiver =
+        matches!(request, ControlRequest::SubscribeLaneEvents).then(lane_bus::subscribe);
+    let (written, written_rx) = oneshot::channel();
+    let response = match execute(request, written_rx, &tx).await {
         Ok(response) => response,
         Err((code, message)) => {
             send_line(
@@ -205,13 +261,28 @@ async fn handle_connection(
         (ControlResponse::Subscribed { seq, .. }, Some(receiver)) => Some((*seq, receiver)),
         _ => None,
     };
+    let lane_from = match (&response, lane_receiver) {
+        (ControlResponse::Ok, Some(receiver)) => Some(receiver),
+        _ => None,
+    };
+    let task_from = match (&response, task_receiver) {
+        (ControlResponse::TaskStream { after, task, .. }, Some(receiver)) => {
+            Some((*after, task.clone(), receiver))
+        }
+        _ => None,
+    };
     let sent = send_line(
         &mut write_half,
         &ControlReply::response(Some(id.clone()), response),
     )
     .await;
+    let _ = written.send(sent);
     if let (true, Some((seq, receiver))) = (sent, stream_from) {
         stream_events(&id, seq, receiver, reader, &mut write_half).await;
+    } else if let (true, Some(receiver)) = (sent, lane_from) {
+        stream_lane_events(&id, session, receiver, reader, &mut write_half).await;
+    } else if let (true, Some((after, task, receiver))) = (sent, task_from) {
+        stream_task(&id, after, &task, receiver, reader, &mut write_half).await;
     }
 }
 
@@ -224,25 +295,23 @@ fn decode(line: &str) -> Result<(String, ControlRequest), ControlReply> {
             format!("malformed control call: {err}"),
         )
     })?;
-    match ControlRequest::from_call(&call.method, &call.params) {
+    match ControlRequest::from_control_call(&call) {
         Ok(request) => Ok((call.id, request)),
-        Err(message) => Err(ControlReply::error(
-            Some(call.id),
-            ErrorCode::InvalidRequest,
-            message,
-        )),
+        Err(err) => Err(ControlReply::error(Some(call.id), err.code, err.message)),
     }
 }
 
 /// Run `request` through the multiplexer and await its response.
 async fn execute(
     request: ControlRequest,
+    written: oneshot::Receiver<bool>,
     tx: &mpsc::UnboundedSender<ControlJob>,
 ) -> Result<ControlResponse, (ErrorCode, &'static str)> {
     let (reply_tx, reply_rx) = oneshot::channel();
     let job = ControlJob {
         request,
         reply: reply_tx,
+        written,
     };
     if tx.send(job).is_err() {
         return Err((
@@ -305,6 +374,104 @@ async fn stream_events(
     }
 }
 
+/// Write each lane event `session` persists as a [`ControlEvent`] line, on
+/// the same terms as [`stream_events`]: until the client closes, a write
+/// fails, or the subscriber lags past [`BUS_CAPACITY`] — answered with
+/// [`ErrorCode::EventsLost`], since a gap in an audit stream must not pass
+/// silently. Another session's records (the bus is process-wide) are skipped.
+async fn stream_lane_events(
+    id: &str,
+    session: SessionId,
+    mut events: broadcast::Receiver<LaneEventRecord>,
+    mut reader: impl AsyncRead + Unpin,
+    write_half: &mut (impl AsyncWrite + Unpin),
+) {
+    let mut discard = [0u8; 512];
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) if event.session_id != session => {}
+                Ok(event) => {
+                    let line = ControlEvent { id: id.to_string(), event };
+                    if !send_line(write_half, &line).await {
+                        return;
+                    }
+                }
+                Err(RecvError::Lagged(missed)) => {
+                    let reply = ControlReply::error(
+                        Some(id.to_string()),
+                        ErrorCode::EventsLost,
+                        format!(
+                            "subscriber fell {missed} lane events behind the \
+                             {BUS_CAPACITY}-event bus; subscribe again and backfill \
+                             from the agent manifests by index"
+                        ),
+                    );
+                    send_line(write_half, &reply).await;
+                    return;
+                }
+                Err(RecvError::Closed) => return,
+            },
+            read = reader.read(&mut discard) => {
+                if matches!(read, Ok(0) | Err(_)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Write each change to `task` published after event `after` as a
+/// [`ControlEvent`] line carrying the A2A [`StreamResponse`], and close after
+/// the terminal status update. Ends otherwise as [`stream_events`] does:
+/// the client closes, a write fails, or the subscriber lags past the ring
+/// ([`ErrorCode::EventsLost`]).
+async fn stream_task(
+    id: &str,
+    after: u64,
+    task: &str,
+    mut events: broadcast::Receiver<PanelEvent>,
+    mut reader: impl AsyncRead + Unpin,
+    write_half: &mut (impl AsyncWrite + Unpin),
+) {
+    let mut discard = [0u8; 512];
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(PanelEvent::Task { seq, update, .. })
+                    if seq > after && update.task_id() == Some(task) =>
+                {
+                    let last = matches!(&*update, StreamResponse::StatusUpdate(u)
+                        if u.status.state.is_terminal());
+                    let line = ControlEvent { id: id.to_string(), event: *update };
+                    if !send_line(write_half, &line).await || last {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(missed)) => {
+                    let reply = ControlReply::error(
+                        Some(id.to_string()),
+                        ErrorCode::EventsLost,
+                        format!(
+                            "subscriber fell {missed} events behind the {EVENT_RING}-event \
+                             ring; read the task with GetTask and subscribe again"
+                        ),
+                    );
+                    send_line(write_half, &reply).await;
+                    return;
+                }
+                Err(RecvError::Closed) => return,
+            },
+            read = reader.read(&mut discard) => {
+                if matches!(read, Ok(0) | Err(_)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// The string `id` of a line that is JSON but not a valid call, so the
 /// caller can still match the error to its request.
 fn salvage_id(line: &str) -> Option<String> {
@@ -347,10 +514,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
         {
-            let _server = ControlServer::bind(&sock, EventFeed::new().subscriber()).unwrap();
+            let _server =
+                ControlServer::bind(&sock, EventFeed::new().subscriber(), SessionId::new())
+                    .unwrap();
             assert!(sock.exists(), "bind creates the socket");
         }
         assert!(!sock.exists(), "drop removes the socket");
+    }
+
+    /// Binding clears a socket left by a caucus gone uncleanly, but refuses
+    /// one a running caucus answers on, and a file that is not a socket.
+    #[tokio::test]
+    async fn bind_clears_only_a_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let bind = |path: &Path| {
+            ControlServer::bind(path, EventFeed::new().subscriber(), SessionId::new())
+        };
+        let sock = dir.path().join("control.sock");
+        let stale = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        drop(stale);
+        let live = bind(&sock).expect("a stale socket is cleared");
+        assert!(matches!(bind(&sock), Err(ControlServerError::InUse { .. })));
+        assert!(sock.exists(), "the live socket is kept");
+        drop(live);
+
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "keep").unwrap();
+        assert!(matches!(
+            bind(&file),
+            Err(ControlServerError::NotASocket { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
     }
 
     /// A call written to the socket reaches the job channel decoded, and a
@@ -359,7 +553,8 @@ mod tests {
     async fn call_round_trips_through_job_channel() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
-        let mut server = ControlServer::bind(&sock, EventFeed::new().subscriber()).unwrap();
+        let mut server =
+            ControlServer::bind(&sock, EventFeed::new().subscriber(), SessionId::new()).unwrap();
 
         let panel = PanelId::new();
         let client_sock = sock.clone();
@@ -382,6 +577,36 @@ mod tests {
         assert_eq!(client.await.unwrap(), Ok(ControlResponse::Ok));
     }
 
+    /// A job learns whether its reply reached the caller: written while the
+    /// caller is connected, not written once it has gone.
+    #[tokio::test]
+    async fn a_job_learns_whether_its_reply_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let mut server =
+            ControlServer::bind(&sock, EventFeed::new().subscriber(), SessionId::new()).unwrap();
+        let line = |id: &str| {
+            format!(
+                "{{\"id\":\"{id}\",\"method\":\"ctrl_c\",\"params\":{{\"panel\":\"{}\"}}}}\n",
+                PanelId::new()
+            )
+        };
+
+        let mut present = UnixStream::connect(&sock).await.unwrap();
+        present.write_all(line("t1").as_bytes()).await.unwrap();
+        let job = server.jobs().recv().await.expect("job queued");
+        job.reply.send(ControlResponse::Ok).unwrap();
+        assert_eq!(job.written.await, Ok(true));
+
+        let mut gone = UnixStream::connect(&sock).await.unwrap();
+        gone.write_all(line("t2").as_bytes()).await.unwrap();
+        let job = server.jobs().recv().await.expect("job queued");
+        drop(gone);
+        job.reply.send(ControlResponse::Ok).unwrap();
+        assert_eq!(job.written.await, Ok(false));
+        drop(present);
+    }
+
     /// Write `line` raw and parse the one reply line.
     async fn raw_exchange(sock: &Path, line: &[u8]) -> ControlReply {
         let mut stream = UnixStream::connect(sock).await.unwrap();
@@ -399,7 +624,8 @@ mod tests {
     async fn an_invalid_call_is_rejected_without_a_job() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
-        let mut server = ControlServer::bind(&sock, EventFeed::new().subscriber()).unwrap();
+        let mut server =
+            ControlServer::bind(&sock, EventFeed::new().subscriber(), SessionId::new()).unwrap();
 
         let reply = raw_exchange(&sock, b"this is not json\n").await;
         assert_eq!(reply.id, None);
@@ -458,7 +684,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
         let mut feed = EventFeed::new();
-        let mut server = ControlServer::bind(&sock, feed.subscriber()).unwrap();
+        let mut server = ControlServer::bind(&sock, feed.subscriber(), SessionId::new()).unwrap();
         let a = PanelId::new();
         feed.publish(vec![test_row(a, "idle")]);
 
@@ -467,7 +693,11 @@ mod tests {
         let (seq, panels) = feed.snapshot();
         assert_eq!(seq, 2);
         job.reply
-            .send(ControlResponse::Subscribed { seq, panels })
+            .send(ControlResponse::Subscribed {
+                session_id: SessionId::new(),
+                seq,
+                panels,
+            })
             .unwrap();
         feed.publish(vec![test_row(a, "idle")]);
         feed.publish(vec![]);
@@ -502,13 +732,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
         let mut feed = EventFeed::new();
-        let mut server = ControlServer::bind(&sock, feed.subscriber()).unwrap();
+        let mut server = ControlServer::bind(&sock, feed.subscriber(), SessionId::new()).unwrap();
         let a = PanelId::new();
 
         let (mut lines, _write_half, job) = subscribe(&sock, &mut server).await;
         let (seq, panels) = feed.snapshot();
         job.reply
-            .send(ControlResponse::Subscribed { seq, panels })
+            .send(ControlResponse::Subscribed {
+                session_id: SessionId::new(),
+                seq,
+                panels,
+            })
             .unwrap();
         // No await: the connection task cannot drain while the ring overflows.
         for i in 0..=EVENT_RING {
@@ -521,6 +755,191 @@ mod tests {
         assert_eq!(next_json(&mut lines).await["result"]["type"], "subscribed");
         let lost = next_json(&mut lines).await;
         assert_eq!(lost["id"], "s");
+        assert_eq!(lost["error"]["code"], "events_lost");
+        assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    /// A task stream sends the task as its reply, then only that task's
+    /// changes after the answer's `seq`, and closes after the terminal
+    /// status update.
+    #[tokio::test]
+    async fn a_task_stream_follows_one_task_to_its_end() {
+        use crate::a2a::model::{
+            Message, Part, Role, TaskState, TaskStatus, TaskStatusUpdateEvent,
+        };
+        use crate::a2a::store::Actor;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let mut feed = EventFeed::new();
+        let mut server = ControlServer::bind(&sock, feed.subscriber(), SessionId::new()).unwrap();
+        let tenant = PanelId::new();
+        let status = |task: &str, state| {
+            StreamResponse::StatusUpdate(Box::new(TaskStatusUpdateEvent {
+                task_id: task.into(),
+                context_id: "c".into(),
+                status: TaskStatus {
+                    state,
+                    message: None,
+                    timestamp: chrono::Utc::now(),
+                },
+            }))
+        };
+        let message = StreamResponse::Message(Box::new(Message {
+            message_id: "m".into(),
+            context_id: Some("c".into()),
+            task_id: Some("t1".into()),
+            role: Role::User,
+            parts: vec![Part::text("more")],
+            metadata: None,
+            extensions: Vec::new(),
+            reference_task_ids: Vec::new(),
+        }));
+
+        let (read_half, mut write) = UnixStream::connect(&sock).await.unwrap().into_split();
+        let mut lines = BufReader::new(read_half).lines();
+        write
+            .write_all(
+                b"{\"id\":\"w\",\"method\":\"SubscribeToTask\",\"serviceParams\":{\"A2A-Version\":\"1.0\"},\"params\":{\"id\":\"t1\"}}\n",
+            )
+            .await
+            .unwrap();
+        let job = server.jobs().recv().await.expect("job queued");
+        assert!(job.request.streams_task());
+        // Before the answer: already in the task the reply carries.
+        feed.publish_task(tenant, Actor::Caucus, &[status("t1", TaskState::Working)]);
+        job.reply
+            .send(ControlResponse::TaskStream {
+                after: feed.seq(),
+                task: "t1".into(),
+                first: json!({"task": {"id": "t1"}}),
+            })
+            .unwrap();
+        feed.publish_task(tenant, Actor::User, &[message]);
+        feed.publish_task(tenant, Actor::User, &[status("t2", TaskState::Completed)]);
+        feed.publish_task(tenant, Actor::User, &[status("t1", TaskState::Completed)]);
+        feed.publish_task(tenant, Actor::User, &[status("t1", TaskState::Working)]);
+
+        let reply = next_json(&mut lines).await;
+        assert_eq!(
+            reply["result"],
+            json!({"type": "a2a", "response": {"task": {"id": "t1"}}})
+        );
+        let first = next_json(&mut lines).await;
+        assert_eq!(first["id"], "w");
+        assert_eq!(first["event"]["message"]["messageId"], "m");
+        let last = next_json(&mut lines).await;
+        assert_eq!(last["event"]["statusUpdate"]["taskId"], "t1");
+        assert_eq!(
+            last["event"]["statusUpdate"]["status"]["state"],
+            "TASK_STATE_COMPLETED"
+        );
+        assert_eq!(
+            lines.next_line().await.unwrap(),
+            None,
+            "closed after the end"
+        );
+    }
+
+    /// Connect, send a `subscribe_lane_events` call, wait until it is queued
+    /// (so the server holds a lane-bus receiver), and answer it `ok`.
+    async fn subscribe_lanes(
+        sock: &Path,
+        server: &mut ControlServer,
+    ) -> (
+        Lines<BufReader<OwnedReadHalf>>,
+        tokio::net::unix::OwnedWriteHalf,
+    ) {
+        let (read_half, mut write_half) = UnixStream::connect(sock).await.unwrap().into_split();
+        write_half
+            .write_all(b"{\"id\":\"l\",\"method\":\"subscribe_lane_events\"}\n")
+            .await
+            .unwrap();
+        let job = server.jobs().recv().await.expect("job queued");
+        assert_eq!(job.request, ControlRequest::SubscribeLaneEvents);
+        job.reply.send(ControlResponse::Ok).unwrap();
+        (BufReader::new(read_half).lines(), write_half)
+    }
+
+    fn fresh_manifest(session: SessionId) -> crate::agent::AgentManifest {
+        crate::agent::AgentManifest::new(
+            session,
+            PanelId::new(),
+            "worker",
+            "worker-1",
+            crate::role::spec::AgentCli::Claude,
+            None,
+        )
+    }
+
+    /// The `ok` reply is followed by this session's persisted lane events in
+    /// timeline order, each with its index, and a `turn_completed` carries
+    /// the transcript path. Another session's event, persisted first, never
+    /// appears. Closing the client's write side ends the stream.
+    #[tokio::test]
+    async fn a_lane_subscription_streams_this_sessions_persisted_events() {
+        use crate::agent::manifest;
+        use crate::signal::{TurnKind, TurnSignal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let session = SessionId::new();
+        let mut server =
+            ControlServer::bind(&sock, EventFeed::new().subscriber(), session).unwrap();
+        let (mut lines, write_half) = subscribe_lanes(&sock, &mut server).await;
+
+        let mut other = fresh_manifest(SessionId::new());
+        manifest::write(&mut other, dir.path(), None).unwrap();
+        let mut ours = fresh_manifest(session);
+        manifest::write(&mut ours, dir.path(), None).unwrap();
+        let signal = TurnSignal::now(
+            session,
+            ours.panel_id,
+            TurnKind::Stop,
+            None,
+            json!({ "transcript_path": "/tmp/t.jsonl" }),
+        );
+        manifest::record_turn_completed(&mut ours, dir.path(), &signal, true).unwrap();
+
+        let reply = next_json(&mut lines).await;
+        assert_eq!(reply, json!({"id": "l", "result": {"type": "ok"}}));
+        let started = next_json(&mut lines).await;
+        assert_eq!(started["id"], "l");
+        assert_eq!(started["event"]["agent_id"], ours.agent_id.to_string());
+        assert_eq!(started["event"]["index"], 0);
+        assert_eq!(started["event"]["lane_event"]["kind"]["kind"], "started");
+        assert_eq!(started["event"]["transcript_path"], Value::Null);
+        let turn = next_json(&mut lines).await;
+        assert_eq!(turn["event"]["index"], 1);
+        assert_eq!(
+            turn["event"]["lane_event"]["kind"]["kind"],
+            "turn_completed"
+        );
+        assert_eq!(turn["event"]["transcript_path"], "/tmp/t.jsonl");
+
+        drop(write_half);
+        assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    /// A lane subscriber more than the bus behind gets one `events_lost`
+    /// error and the connection closes.
+    #[tokio::test]
+    async fn a_lane_subscriber_past_the_bus_gets_events_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let session = SessionId::new();
+        let mut server =
+            ControlServer::bind(&sock, EventFeed::new().subscriber(), session).unwrap();
+        let (mut lines, _write_half) = subscribe_lanes(&sock, &mut server).await;
+
+        // No await: the connection task cannot drain while the bus overflows.
+        for _ in 0..=BUS_CAPACITY {
+            let mut m = fresh_manifest(session);
+            crate::agent::manifest::write(&mut m, dir.path(), None).unwrap();
+        }
+
+        assert_eq!(next_json(&mut lines).await["result"]["type"], "ok");
+        let lost = next_json(&mut lines).await;
+        assert_eq!(lost["id"], "l");
         assert_eq!(lost["error"]["code"], "events_lost");
         assert_eq!(lines.next_line().await.unwrap(), None);
     }

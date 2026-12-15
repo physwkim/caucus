@@ -71,6 +71,10 @@ pub enum LaneEventKind {
     /// A turn signal was received for this panel, whatever kind it carried: the
     /// turn ended. Produced by `manifest::record_turn_completed`.
     TurnCompleted,
+    /// A turn signal of a Screen-mode panel: a new final message, though not
+    /// the end of a turn, which is its screen's. Produced by
+    /// `manifest::record_turn_report`.
+    TurnReported,
     /// A local slash command (`/compact`, `/clear`) finished in the panel.
     /// Such a command runs no agent turn, so no Stop hook ever fires for it —
     /// its completion arrives as a lifecycle signal (`PostCompact` /
@@ -128,6 +132,10 @@ pub enum LaneEventKind {
     /// Capture only: no state transition and no settle semantics — if it ever
     /// hints settle (D-2), that must route through the turn-completion owner.
     NotificationSeen { body: String },
+    /// The panel's claude posted a hook signal caucus cannot attribute to it,
+    /// so its turns are not tracked (`docs/design.md` §7.10). Produced once
+    /// in the panel's life by `manifest::record_unattributed`.
+    HooksUnattributed { body: String },
     /// A worktree was created for this agent. Produced at the manifest's first
     /// write in `Multiplexer::spawn_panel_inner`.
     WorktreeCreated { path: PathBuf },
@@ -135,6 +143,11 @@ pub enum LaneEventKind {
     /// (`worktree::cleanup::record_removals`) from what it actually removed —
     /// the multiplexer cannot write this one; see `WorktreeOwner`.
     WorktreeRemoved { path: PathBuf },
+    /// The panel ended its turn with A2A task `task` still submitted or
+    /// working, and caucus sent it the one reminder that instruction is owed
+    /// (`docs/design.md` §13.7). Not a task transition: caucus never invents
+    /// a result. Produced by `Multiplexer::remind_unreported_tasks`.
+    TaskReminded { task: String },
 }
 
 /// One timestamped lane event.
@@ -208,6 +221,7 @@ mod tests {
         let input = production(include_str!("../session/runtime/input.rs"));
         let spawn = production(include_str!("../session/runtime/spawn.rs"));
         let cleanup = production(include_str!("../worktree/cleanup.rs"));
+        let tasks = production(include_str!("../session/runtime/tasks.rs"));
 
         // (variant, the file that writes it, the text that writes it)
         let producer = |kind: &LaneEventKind| -> (&str, &str) {
@@ -218,6 +232,9 @@ mod tests {
                 }
                 LaneEventKind::TurnCompleted => {
                     (manifest, "LaneEvent::now(LaneEventKind::TurnCompleted)")
+                }
+                LaneEventKind::TurnReported => {
+                    (manifest, "LaneEvent::now(LaneEventKind::TurnReported)")
                 }
                 LaneEventKind::LocalCommandCompleted { .. } => {
                     (manifest, "LaneEventKind::LocalCommandCompleted {")
@@ -238,12 +255,16 @@ mod tests {
                 LaneEventKind::NotificationSeen { .. } => {
                     (manifest, "LaneEventKind::NotificationSeen {")
                 }
+                LaneEventKind::HooksUnattributed { .. } => {
+                    (manifest, "LaneEventKind::HooksUnattributed {")
+                }
                 LaneEventKind::WorktreeCreated { .. } => {
                     (spawn, "LaneEventKind::WorktreeCreated {")
                 }
                 LaneEventKind::WorktreeRemoved { .. } => {
                     (cleanup, "LaneEventKind::WorktreeRemoved {")
                 }
+                LaneEventKind::TaskReminded { .. } => (tasks, "LaneEventKind::TaskReminded {"),
             }
         };
 
@@ -253,6 +274,7 @@ mod tests {
             LaneEventKind::Started,
             LaneEventKind::PromptDelivered,
             LaneEventKind::TurnCompleted,
+            LaneEventKind::TurnReported,
             LaneEventKind::LocalCommandCompleted {
                 command: "/compact".into(),
             },
@@ -279,8 +301,12 @@ mod tests {
             LaneEventKind::NotificationSeen {
                 body: "build finished".into(),
             },
+            LaneEventKind::HooksUnattributed {
+                body: "untracked".into(),
+            },
             LaneEventKind::WorktreeCreated { path: path.clone() },
             LaneEventKind::WorktreeRemoved { path },
+            LaneEventKind::TaskReminded { task: "t".into() },
         ] {
             let (src, needle) = producer(&kind);
             assert!(

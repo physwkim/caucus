@@ -46,17 +46,36 @@ impl Summary {
 
 /// A live panel around `/bin/cat`: a real PTY and grid, no agent CLI needed.
 pub(crate) fn cat_panel(role: &str) -> Panel {
-    let pty = Pty::spawn(&PtyCommand::new("/bin/cat"), 78, 22).unwrap();
     Panel {
         id: PanelId::new(),
         role: role.into(),
         agent_id: AgentId::new(),
         state: PanelState::Idle,
         worktree_path: None,
-        pty,
+        pty: cat_pty(78, 22),
         grid: Grid::new(78, 22),
         capture: OutputCapture::new(),
     }
+}
+
+/// A PTY around `/bin/cat` that shows what is written to it once, in the
+/// order written: its tty neither echoes nor holds lines, so `cat` is the
+/// screen's only writer. A tty echo would be a second one, and `cat`'s copy
+/// of a line could land inside the echo of a later write and split it.
+pub(crate) fn cat_pty(cols: u16, rows: u16) -> Pty {
+    let mut cmd = PtyCommand::new("/bin/sh");
+    cmd.args = vec![
+        "-c".into(),
+        "stty -echo -icanon; printf '\\033[H'; exec cat".into(),
+    ];
+    let mut pty = Pty::spawn(&cmd, cols, rows).unwrap();
+    // Its first byte comes after `stty`: nothing written from now is echoed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while pty.read().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "cat never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pty
 }
 
 /// Fill the whole viewport with coloured text, one colour per row.

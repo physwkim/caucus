@@ -13,8 +13,8 @@
 | 1 | 이름: `caucus`. 경로: `~/codes/caucus`. |
 | 2 | 실행 모델 = **caucus 자체 멀티플렉서**. 장기 실행 풀스크린 TUI 프로세스. agent는 caucus가 관리하는 **패널별 PTY**에서 도는 `claude` / `codex` CLI 프로세스. tmux / zellij 의존 없음 — 둘은 분석 레퍼런스(kodex 적재)일 뿐. |
 | 3 | VT 레이어 = **공개 크레이트** (경로 B-i): `vte`(escape-sequence 파서) + `portable-pty`(PTY 관리) + `ratatui`(패널 레이아웃·렌더). caucus가 직접 짜는 것은 grid `vte::Perform` 구현(~2-4k LOC) 하나뿐이며 zellij `zellij-server/src/panes/grid.rs`를 라인 단위 레퍼런스로 쓴다. zellij 크레이트 통째 vendor는 기각 — grid가 `output`/`tab`/`ui`/`route`/`screen`/`thread_bus` + `zellij-utils` ~140k LOC와 결합되어 깨끗한 추출 불가. |
-| 4 | **main worker** = caucus 패널 중 하나에서 도는 주(主) 에이전트(Claude Code). 사용자가 직접 대화한다. main은 작업을 sub-task로 분해해 — 간단한 건 자기 패널에서 직접 처리하고, 병렬화 이득이 있는 건 **caucus MCP 서버**의 16개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait`)로 sub-agent 패널을 띄워 분배·관리·병합한다. 구 'CEO' 명칭은 폐기 — 수동적 보스가 아니라 직접 일하며 sub-agent를 지휘하는 메인 워커. main 백엔드 CLI는 `--agent-cli claude\|codex`로 선택한다(기본 `claude`). codex를 고르면 caucus MCP 서버를 `-c mcp_servers.caucus.command/args/tool_timeout_sec`로 등록한다 — codex에는 `--mcp-config`가 없고 `[mcp_servers.<name>]` config로만 MCP를 받기 때문(claude는 `--mcp-config`를 쓴다). 어느 백엔드든 동일한 16개 툴로 sub-agent를 지휘한다. |
-| 5 | 턴 완료 신호 = Claude `Stop` hook이 **caucus 실행 프로세스의 소켓에 post**한다. 파일 sentinel(`*.sentinel.json`) + 폴링 watcher는 폐기. codex에는 Stop hook이 없으므로 codex 패널마다 `-c notify=[caucus, "signal", "codex-notify", …]`를 주입한다 — codex는 `agent-turn-complete`에 그 program을 호출하며 이벤트 JSON을 마지막 argv로 붙인다(실측 검증). `caucus signal codex-notify`가 그 JSON을 파싱해 claude Stop hook과 **동일한 `TurnSignal{Stop}`을 같은 소켓에 post**하므로, 두 백엔드가 단일 턴-완료 소유자(`handle_signal`)로 수렴한다. 이게 없으면 codex 패널은 영원히 `Working`으로 남아 그 워커는 정체 경보로만 main에 알려진다. |
+| 4 | **main worker** = caucus 패널 중 하나에서 도는 주(主) 에이전트(Claude Code). 사용자가 직접 대화한다. main은 작업을 sub-task로 분해해 — 간단한 건 자기 패널에서 직접 처리하고, 병렬화 이득이 있는 건 **caucus MCP 서버**의 21개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait` / `delegate` / `task_reply` / `task_cancel` / `task_get` / `task_list`)로 sub-agent 패널을 띄워 분배·관리·병합한다. 구 'CEO' 명칭은 폐기 — 수동적 보스가 아니라 직접 일하며 sub-agent를 지휘하는 메인 워커. main 백엔드 CLI는 `--agent-cli claude\|codex`로 선택한다(기본 `claude`). codex를 고르면 caucus MCP 서버를 `-c mcp_servers.caucus.command/args/tool_timeout_sec`로 등록한다 — codex에는 `--mcp-config`가 없고 `[mcp_servers.<name>]` config로만 MCP를 받기 때문(claude는 `--mcp-config`를 쓴다). 어느 백엔드든 동일한 21개 툴로 sub-agent를 지휘한다. |
+| 5 | 턴 완료 신호 = Claude `Stop` hook이 **caucus 실행 프로세스의 소켓에 post**한다. 파일 sentinel(`*.sentinel.json`) + 폴링 watcher는 폐기. codex에는 Stop hook이 없으므로 codex 패널마다 `-c notify=[caucus, "signal", "codex-notify", …]`를 주입한다 — codex는 `agent-turn-complete`에 그 program을 호출하며 이벤트 JSON을 마지막 argv로 붙인다(실측 검증). `caucus signal codex-notify`가 그 JSON을 파싱해 claude Stop hook과 동일한 `TurnSignal{Stop}`을 같은 소켓에 post한다. codex 패널은 Screen 모드라 그 Stop은 턴을 바꾸지 않고, 턴은 화면이 닫는다(§7.11). |
 | 6 | "라운드" 개념은 **폐지** — 파일 안건 broadcast + `response-*.md` 수집도, 여러 패널을 한 묶음으로 기다리는 배리어도 없다. main이 패널에 라이브로 키를 입력하면 caucus가 그 워커를 감시하고, §5의 턴 완료 신호로 **워커별로** 결과를 되돌린다(main이 바쁜 동안 정착한 워커들은 메시지 하나로 함께 간다). |
 | 7 | Role 정의: `~/.caucus/roles.toml` (전역) + `<repo>/.caucus/roles.toml` (프로젝트 오버라이드, 우선). |
 | 8 | 실행 단계 worktree per role 유지. Agent manifest 위치: `<repo>/.caucus/sessions/<session_id>/agents/<agent_id>.{md,json}`. `.gitignore`에 `.caucus/` 추가 권장. |
@@ -87,7 +87,7 @@ sync). 사용자는 main worker 패널과 대화하고, main worker는 작업을
 | **Round** | main worker가 여러 패널에 같은 안건을 라이브로 던지고 각 패널의 turn signal로 완료를 판정하는 한 묶음. |
 | **Manifest** | 한 agent의 LaneEvent 타임라인 + derived_state + commit_provenance 영속화. |
 | **Lane** | 한 agent의 작업 흐름. claw-code 용어 차용. |
-| **MCP 서버** | caucus가 main worker에게 노출하는 제어 인터페이스 — 16개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait`). |
+| **MCP 서버** | caucus가 main worker에게 노출하는 제어 인터페이스 — 21개 툴(`send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait` / `delegate` / `task_reply` / `task_cancel` / `task_get` / `task_list`). |
 | **Session record** | 한 세션의 패널 roster 영속 스냅샷(`.caucus/sessions/<id>/session.json`). `caucus resume`가 이를 읽어 패널을 재생성. |
 
 ---
@@ -115,7 +115,7 @@ caucus는 장기 실행 프로세스다. Session = 그 프로세스가 들고 �
 ```
 
 `spawning`은 CLI가 bracketed paste(`CSI ?2004h`)를 켜는 순간 `idle`로 끝난다 —
-그때부터 `deliver_text`의 paste + 별도 Enter가 제출된다. 첫 출력 바이트는 그
+그때부터 send의 paste와 따로 쓰는 Enter가 제출된다(§7.11 입력 lane). 첫 출력 바이트는 그
 신호가 아니다: boot 중에 쓴 입력의 tty echo일 수 있고, `?2004h` 전에 쓴 `\r`은
 유실된다(Claude Code는 첫 바이트 ~0.14 s 뒤에 `?2004h`를 낸다).
 
@@ -140,8 +140,9 @@ agent별 manifest는 `agents/`에 남지만, *roster*(어떤 role이 어떤 순�
 
 [`crate::session::Multiplexer`]는 패널 roster가 바뀔 때마다
 `.caucus/sessions/<session_id>/session.json`을 원자적으로 쓴다. 레코드에는
-세션 id·topic·repo 경로·생성 시각·레이아웃 모드, 그리고 패널별로 role·`agent_cli`·
-`model`·정렬 인덱스·worktree 브랜치·Claude 대화 id가 담긴다.
+세션 id·topic·repo 경로·생성 시각·레이아웃 모드·`--roles-file` 경로(§6, 있으면)·`--sock` 경로(§10.3,
+있으면), 그리고 패널별로
+role·`agent_cli`·`model`·정렬 인덱스·worktree 브랜치·Claude 대화 id가 담긴다.
 
 `caucus resume <session_id>`는 그 레코드를 읽어 패널을 재생성한다 — worktree
 브랜치에 worktree를 다시 attach하고(`worktree::manager::attach`), Claude 대화는
@@ -405,6 +406,35 @@ role의 system prompt가 되어 template을 대체한다(없으면 spec의 templ
 
 `<repo>/.caucus/roles.toml`로 프로젝트별 오버라이드 가능. 같은 role 이름이면 프로젝트가 우선.
 
+**roles 파일 (`caucus --roles-file <file>`).** 주면 role은 embedded preset 위에 그 파일 하나에서
+온다 — `~/.caucus/roles.toml`과 `<repo>/.caucus/roles.toml`은 읽지 않는다(`settings.toml`·
+`hosts.toml`은 그대로 레이어링). 형식은 roles.toml과 같고(`main`·`closed` 포함), 레이어와 달리 파일이
+없으면 로드 오류다. 그 안의 상대 경로 `mcp_config`·`system_prompt_template`은 cwd나 repo가 아니라
+파일이 있는 디렉터리 기준으로 로드 때 절대 경로가 된다(`RolesConfig::load_file`). 단, 내장 template
+이름(`roles/worker.md` 등)은 그대로 내장이다. 파일 경로는 절대 경로로 `Config::roles_file`과 session
+record에 남고, `caucus resume`은 `--roles-file`을 다시 주지 않으면 그 파일을, 주면 새 파일을 쓴다.
+빔라인 게이트는 시작할 때 이 파일을 만들어 caucus를 그 위에서 띄운다. 기존 `--roles`는 기동 roster(role
+이름 목록)이고 이 옵션과 별개다.
+
+**main 패널 role.** roles.toml 최상위 `main = "<role>"`이 main worker 패널의 role을
+정한다(기본 `main`). 정의되지 않은 role이면 config 로드 에러다. 프로젝트 값이 전역 값을
+대체한다.
+
+**닫힌 role 집합 (opt-in).** roles.toml 최상위에 `closed = ["main", "bl-daq", …]`를 두면
+레지스트리가 그 role만 담는다(`RoleRegistry::configured`) — 이름 없는 embedded preset도
+빠진다. 이때 모든 spawn은 `RoleRegistry::admit`에서 미등록 label, inline `prompt`,
+role과 다른 `model`·`agent_cli`를 거부한다(같은 값은 role을 바꾸지 않으므로 통과).
+판정 지점은 모든 spawn 경로가 지나는 `spawn_panel_inner` 하나이고, `spawn_role(worktree=true)`는
+거부될 role로 worktree를 만들지 않도록 worktree 생성 전에 같은 판정을 먼저 받는다. 기록된
+패널을 다시 띄울 때(`caucus resume`, restart, sub-host 복귀) 닫힌 집합에서는 기록된
+`model`·`agent_cli`가 아니라 role의 지금 spec을 쓴다(`relaunch_plan`) — override가 없으니
+기록은 spawn 당시의 spec일 뿐이고, 그 뒤 role을 고쳤다고 패널이 거부되면 안 된다. 대화를 잇는
+것(`--resume`)은 다시 띄울 backend가 claude일 때뿐이다 — 다른 backend로 바뀌었으면 새로 시작하므로,
+Task도 이어진 것으로 치지 않고 지시를 다시 보낸다. 목록의
+이름은 모두 정의돼 있어야 하고 main 패널 role(위 `main`)을 포함해야 한다(아니면 config 로드
+에러) — 예: `main = "bl-main"`, `closed = ["bl-main", "bl-daq", "bl-proc"]`. `closed`는 레이어 단위로 통째 바뀐다 — 프로젝트 목록이 전역 목록을 대체한다. 없으면
+지금처럼 free-form이다.
+
 **튜너블 — `settings.toml`의 `[settings]` 테이블.** 스크롤백 깊이·감시 fallback
 기본값·캡처 한도 등 예전엔 하드코딩이던 값을 `~/.caucus/settings.toml`(전역) +
 `<repo>/.caucus/settings.toml`(프로젝트, 우선)로 노출한다. roles.toml과 동일한
@@ -418,7 +448,7 @@ round_fallback_secs     = 600    # 워커 정체 경보까지의 화면 무변�
 capture_turn_limit      = 64     # 패널당 메모리에 유지하는 닫힌 턴 수
 capture_open_turn_bytes = 4194304 # 열린(진행 중) 턴 하나의 메모리 바이트 상한
 mouse                   = false  # 마우스 캡처: 기본 off면 터미널 네이티브 드래그-선택/복사 유지,
-                                 # on이면 스크롤 휠 = PageUp/PageDown 키(스크롤백)
+                                 # on이면 스크롤 휠이 caucus 페이저를 연다(스크롤백)
 prefix                  = "a"    # 예약 prefix 키(Ctrl-<letter>). --prefix/CAUCUS_PREFIX가
                                  # 우선하고, 미설정이면 기본 Ctrl-A — 단 바깥 tmux의
                                  # prefix가 Ctrl-A면 Ctrl-B로 자동 회피(input::effective_prefix)
@@ -446,10 +476,26 @@ in-band로 응답할 길이 없다(이것이 정확히 caucus가 피하려는 st
 
 따라서:
 
-- **실제 안전 경계는 tool allowlist 하나다.** agent가 *할 수 있는* 일은 role의
-  `allowed_tools`(claude `--allowedTools`/`--disallowedTools`)로만 제한된다 —
-  대화형 승인 게이트가 아니다. `Edit`/`Write`/`Bash`가 없는 `reviewer`는 파일을
-  바꿀 수 없다. allowlist를 보안 경계로 취급하라.
+- **`allowed_tools`는 경계가 아니다.** claude `--allowedTools`는 "프롬프트 없이
+  실행할 tool" 목록이라, 모든 프롬프트를 건너뛰는 패널에선 아무것도 막지 않는다 —
+  `Edit`/`Write`/`Bash`가 `allowed_tools`에 없는 내장 `reviewer`도 그 tool을 쓸 수
+  있다. tool을 *빼앗는* 것은 role의 선택 필드다:
+  - `tools = [...]` → `claude --tools <csv>`: agent가 가진 built-in tool 전체. `[]`는
+    `--tools ""`(built-in 없음). 생략하면 플래그 없음(CLI 기본 집합).
+  - `mcp_config = "<path>"` → `claude --mcp-config <path>`: repo root 기준 상대 경로
+    (절대 경로 가능). spawn 시 파일이 없으면 spawn 에러, sub-host에서는 거부(이
+    호스트의 파일이므로). main 패널에선 caucus 서버 config와 같은 `--mcp-config`
+    뒤에 붙는다.
+  - `strict_mcp_config = true` → `claude --strict-mcp-config`: `--mcp-config` 외의
+    사용자·프로젝트 MCP 설정을 무시.
+  - sub-agent의 `--disallowedTools AskUserQuestion`은 그대로 붙는다. `Task`는
+    `tools`에서도 제거된다(I-7). codex에는 대응 플래그가 없으므로 이 필드 중 하나라도
+    둔 role은 codex로 spawn되지 않는다(role 자체의 `agent_cli`든 override든 spawn 에러).
+  - 내장 role은 이 필드를 두지 않으므로 argv가 이전과 같다.
+  - `reports_via = "shell"`(기본) | `"tool:<name>"`: 패널이 caucus에 보고하는 길(§13.7).
+    shell이 없는 role(예: `blgate` MCP 하나만 보는 빔라인 역할)은 `"tool:task_update"`처럼
+    그 도구를 적는다. 그런 role에는 task contract와 리마인더가 그 도구를 말하고, note
+    contract(`caucus signal note`)는 붙지 않는다. 다른 값은 roles.toml 로드 오류다.
 - **`permission_mode`는 여기서 승인 게이트가 아니다.** claude에는 여전히
   `--permission-mode`로 전달되어 *행동* 효과는 남지만(특히 `plan`은 편집보다 계획
   우선), skip 플래그 위에 확인 단계를 더하지 않는다. `default` role도 허용된
@@ -459,8 +505,9 @@ in-band로 응답할 길이 없다(이것이 정확히 caucus가 피하려는 st
   else 가지)은 비프로덕션 fallback이다 — skip 플래그가 꺼졌을 때만 적용되는데
   라이브 spawn 경로는 그런 적이 없다.
 
-요지: caucus는 *신뢰하는* 저장소에서 돌리고, `allowed_tools`(+ execute-phase
-role의 패널별 worktree 격리)를 경계로 삼는다. 동작별 human-in-the-loop 확인은 없다.
+요지: caucus는 *신뢰하는* 저장소에서 돌리고, role의 `tools`/`mcp_config`/
+`strict_mcp_config`(+ execute-phase role의 패널별 worktree 격리)를 경계로 삼는다.
+동작별 human-in-the-loop 확인은 없다.
 
 ### 6.1 System prompt template (claw-code 4-제약 + role-specific)
 
@@ -524,7 +571,8 @@ agent가 한 턴을 마쳤음을 caucus가 *라이브로* 아는 메커니즘. �
 caucus는 기동 시 unix domain socket을 연다:
 `<repo>/.caucus/sessions/<session_id>/caucus.sock`. 패널을 spawn할 때 caucus는
 그 agent 프로세스에 env를 주입한다 — `CAUCUS_SESSION_ID`, `CAUCUS_PANEL_ID`,
-`CAUCUS_SOCK`, `CAUCUS_SESSION_DIR`.
+`CAUCUS_SOCK`, `CAUCUS_SESSION_DIR`, 그리고 그 패널을 띄운 caucus 바이너리의 절대
+경로 `CAUCUS_BIN`(서브호스트 패널은 그 호스트 daemon의 것, §7.3).
 
 주입과 함께 caucus는 패널 자식의 **터미널 신원**을 자기 것으로 바꾼다
 (`pty::PtyCommand::to_builder`, 단일 소유자): 패널의 터미널은 caucus의 vte
@@ -545,9 +593,12 @@ caucus가 tmux 안에서 돌든 밖에서 돌든 구성상 동일하고, 패널 
 **Claude `Stop` hook**. caucus는 이 hook을 `caucus init --install-hook`으로
 설치한다 — Claude `~/.claude/settings.json`에 merge하고 `.bak` 백업을 남긴다.
 ssh 서브호스트에서는 `caucus host bridge`가 연결될 때마다 같은 설치를 돌린다 —
-hook이 이미 최신이면 settings.json은 건드리지 않는다.
-같은 설치가 `PostCompact` / `SessionStart` hook도 함께 wire한다 — 스크립트는
-하나이고, 이벤트별 인자만 다르다 (§7.9). 설치는 `HOOK_EVENTS`가 나열한
+hook이 이미 최신이면 settings.json은 건드리지 않고, 스크립트는 없거나 그 빌드가 받는
+판보다 낮을 때만 쓴다(`HookScript::KeepCompatible`, §7.11): 그 머신의 다른 caucus
+빌드가 쓴, 맞는 스크립트는 그대로 둔다. `caucus init --install-hook`은 사용자가
+돌린 것이므로 언제나 이 빌드의 스크립트를 쓴다.
+같은 설치가 `PostCompact` / `SessionStart` / `UserPromptSubmit` hook도 함께
+wire한다 — 스크립트는 하나이고, 이벤트별 인자만 다르다 (§7.9, §7.11). 설치는 `HOOK_EVENTS`가 나열한
 이벤트만 남기고, settings.json에 있는 **다른 모든** 이벤트의 caucus hook은
 제거한다 — caucus가 은퇴시킨 이벤트(예: 미출시 빌드가 설치한 `PreCompact`)가
 이제는 받지 않는 인자로 스크립트를 계속 호출하는 것을 막는다.
@@ -570,29 +621,47 @@ hook을 실행하게 되어 어떤 패널도 신호를 보내지 못하고 어�
 
 ```sh
 #!/bin/sh
+# caucus-turn-signal v1
 # CAUCUS_* env는 caucus가 패널 spawn 시 주입. Claude hook payload는 stdin JSON.
 # $1은 hook 이벤트 인자: Stop 항목은 인자 없이(기본 stop), PostCompact/
-# SessionStart 항목은 post-compact / session-start를 넘긴다 (§7.9).
+# SessionStart 항목은 post-compact / session-start를 넘긴다 (§7.9),
+# UserPromptSubmit 항목은 prompt-submit을 넘긴다 (§7.11).
 kind="${1:-stop}"
 # PATH에 caucus가 없으면 main이 이 호스트에 둔 사본을 쓴다.
 command -v caucus >/dev/null 2>&1 || PATH="$HOME/.caucus/bin:$PATH"
 if [ -n "$CAUCUS_SOCK" ]; then
-  exec caucus signal post \
+  bin=caucus
+  [ -x "$CAUCUS_BIN" ] && bin="$CAUCUS_BIN"
+  "$bin" signal post \
     --sock    "$CAUCUS_SOCK" \
     --session "$CAUCUS_SESSION_ID" \
     --panel   "$CAUCUS_PANEL_ID" \
     --kind    "$kind"
+elif command -v caucus >/dev/null 2>&1; then
+  caucus signal post --discover --kind "$kind"
 fi
-command -v caucus >/dev/null 2>&1 || exit 0
-exec caucus signal post --discover --kind "$kind"
+exit 0
 ```
+
+패널 안의 hook은 그 패널을 띄운 caucus(`CAUCUS_BIN`)로 post한다. 이름으로 찾은
+`caucus`는 다른 설치일 수 있다: 이 머신에 구버전이 PATH에 있으면 그것은 모르는
+kind(`prompt-submit`)를 clap 규칙대로 exit 2로 거부한다. 이름은 `CAUCUS_BIN`이
+실행할 수 없을 때만 쓴다: 그것을 주입하기 전의 caucus가 띄운 패널(그 패널에는 그
+이름이 자기를 띄운 판이다), 또는 그 바이너리가 사라진 패널. caucus는 그 경로를
+프로세스가 시작할 때 `main`의 첫 동작으로 정한다(`running_caucus`) — 그 뒤 Linux의
+`current_exe`는 그사이 교체된 바이너리를 `<path> (deleted)`로 답한다.
+
+스크립트는 caucus가 무엇을 하든 0으로 끝난다. hook의 exit 2는 Stop을 막아 턴을
+잇게 하고 prompt 제출을 막으며, 그 밖의 실패 코드는 사용자에게 오류로 보인다. 잃은
+신호의 대가는 그 패널의 턴 추적뿐이고(lost-turn 재조정이 닫는다, §7.9), 막힌
+prompt의 대가는 그 머신의 모든 Claude Code 세션이다.
 
 env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus 패널이
 아니다"를 뜻하지 않기 때문이다(daemon re-host). 소켓이 어디 있는지는 바이너리만
 안다: 스크립트가 소켓을 미리 찾으면 소켓 위치가 바뀔 때 그 소켓을 건너뛴다.
-살아 있는 소켓이 없으면 post는 no-op이다. PATH에 caucus가 없으면 main이
-서브호스트에 두는 사본(`~/.caucus/bin/caucus`)을 쓰고, 그것도 없으면 조용히
-끝난다.
+살아 있는 소켓이 없으면 post는 no-op이다. env가 없으니 패널을 띄운 caucus도 알 수
+없어 이름으로 찾는다: PATH에 caucus가 없으면 main이 서브호스트에 두는
+사본(`~/.caucus/bin/caucus`)을 쓰고, 그것도 없으면 조용히 끝난다.
 
 `caucus signal post`는 stdin JSON에서 `last_message`를 추출해 소켓에 한 줄 JSON으로
 쓴다. 파일도, 폴링도 없다 — caucus 실행 프로세스가 소켓 read로 즉시 수신한다.
@@ -612,6 +681,24 @@ env가 없으면 `--discover`로 fallback한다(§7.8) — env 부재가 "caucus
 ```
 
 `kind`: `stop | tool_blocked | error`.
+
+`sends_taken`: Stop hook이 transcript에서 읽은, claude가 받아 돌린 caucus send의
+id(§7.11) — 프롬프트 텍스트를 담은 `user` 기록과 턴에 흡수된 `queued_command`
+attachment의 marker 줄에서. 하나도 없거나 읽지 못했으면 필드가 없다.
+
+`fired_ns`: hook이 발화한 때, 그 머신의 monotonic clock(`signal::mono_ns`) 나노초 —
+`caucus signal post`가 무엇을 읽기 전에 찍는다. 그 머신에서만 비교하고, 시각을 다른
+머신으로 옮기지 않는다. 패널이 도는 머신의 PTY writer는 `\r`을 실은 쓰기마다 그 쓰기가
+끝난 입력 offset(spawn부터 센 바이트)과, 쓰기가 시작한 시각과 끝난 시각을 같은 clock으로
+찍어 두고(`pty::EnterLog`), 신호가 오면 그 머신이 `fired_ns` 전에 쓴 마지막 Enter의
+offset을 답한다(`entered`). 어느 시각에 대는지는 hook 종류가 정한다
+(`SignalEvent::enter_edge`): 로컬 커맨드가 끝나며 내는 hook(수동 `PostCompact`,
+`clear`의 `SessionStart` — `LifecycleKind::ends_command`)은 그 커맨드의 Enter 자체가
+쓰기가 끝나기 전에 일으킬 수 있으므로 시작 시각에, 다른 hook은 끝난 시각에 댄다 — 그래서
+그 Enter를 쓰는 동안 발화한 앞 턴의 Stop은 그 뒤로 읽히지 않는다. 로컬 패널은 main이 `ingest_signal`에서, 서브호스트 패널은 그 daemon이
+신호를 받을 때 정해 `DaemonFrame::Signal.entered`(링크 프로토콜 9)로 보낸다. main은
+offset만 비교한다. 패널을 모르는 unbound 신호는 서브호스트에서 `entered`가 없다. 구버전
+poster의 줄에는 `fired_ns`가 없다. lifecycle·unbound 신호도 같은 필드를 싣는다.
 
 `transcript_path`는 hook payload의 동명 필드에서 `TurnSignal::now`가 승격한
 값 — agent의 대화 전체가 담긴 JSONL 경로다. main worker는 `list_panels`로
@@ -650,6 +737,7 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
 `SignalEvent`로 파싱된다 — turn signal과 note는 shape로 구분되며 충돌할 수
 없다(`kind` 어휘가 서로소이고, `raw_hook_payload` vs `body`로 각자 상대에게
 없는 필드를 요구한다). 따라서 기존 hook 라인은 변경 없이 그대로 파싱된다.
+`caucus task update`의 줄(§13.7)은 `kind` 없이 `report`를 요구하므로 역시 겹치지 않는다.
 
 수신(`Multiplexer::handle_note`)은:
 
@@ -662,7 +750,11 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
   (cap 32, drop-oldest)에 쌓이고, round 배달과 동일한 deliverability gate
   (main `Idle` + compose hold 없음, `main_deliverable`)에서 tick당 하나씩
   `send_keys`로 들어간다. main이 사라지면(패널 없음/`Exited`) 큐를 버린다 —
-  round 배달과 같은 규칙.
+  round 배달과 같은 규칙. 같은 큐(`pending_notices`)에 `broadcast`의 send가
+  답한 뒤에 실패한 것도 서는데, 그 notice는 main이 아니라 broadcast를 부른
+  패널에게 간다(§7.11 입력 lane). 큐의 notice는 받을 패널을 하나씩 가지며, 패널마다
+  tick당 하나씩 배달된다: main은 위 gate로, 다른 패널은 `Idle`이고 watch가 없고
+  화면이 막히지 않았고 사용자가 그 패널에 치는 중이 아닐 때(`compose_quiet`). 받을 패널이 사라진 notice는 경고와 함께 버린다.
 - notice의 안내 절은 **배달 시점의 패널 상태**를 보고한다. notice는 round
   push 뒤에서 main 턴 하나를 통째로 기다릴 수 있고(같은 push-per-tick 게이트),
   그 창에서 질문한 패널이 정착하거나 종료할 수 있다: `Working`이면 "mid-turn,
@@ -675,8 +767,9 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
   지연이 사라진다. idle-push 경로는 main이 reply 슬롯 없이 idle이 된 경우를
   위해 그대로 남는다.
 
-모든 sub-agent system prompt에는 note contract
-(`role::prompt::SUBAGENT_NOTE_CONTRACT`)가 부착된다 — question contract
+shell로 보고하는(`reports_via = "shell"`, §6) 모든 sub-agent system prompt에는 note contract
+(`role::prompt::SUBAGENT_NOTE_CONTRACT`)가 부착된다 — 도구로 보고하는 role은 `caucus signal`을 쓸 수
+없으므로 빠진다. question contract
 (막힌 질문은 턴을 끝내 round로 올린다)와의 역할 구분 포함: `question`
 노트는 답을 기다리며 **계속 일할 수 있는** 질문에만 쓴다.
 
@@ -689,9 +782,11 @@ caucus signal note --kind progress "sweep half done: 40/80 files"
 **해결**: main의 턴 경계에서 원자적으로 전달한다. Claude Stop hook이 stdout에
 `{"decision":"block","reason":"<텍스트>"}`를 내면 Claude는 **같은 턴 안에서**
 reason을 피드백으로 받아 계속한다(공식 문서 검증). due인 round의 요약과 대기
-중인 question notice들을 그 reason으로 실어 보낸다. 키스트로크 push는 강등되지 않는다 — main이 먼저 idle이
+중인 main notice들(question 노트, main이 부른 broadcast의 늦게 실패한 send)을 그 reason으로 실어 보낸다. 키스트로크 push는 강등되지 않는다 — main이 먼저 idle이
 된 흔한 경우는 여전히 push가 전달하며, hook-reply는 "round가 main 턴 도중
-완료"된 경우를 턴 경계에서 닫는 보완이다.
+완료"된 경우를 턴 경계에서 닫는 보완이다. A2A Task 보고는 싣지 않는다(§13.7). reason 줄이 hook
+클라이언트의 한도(`MAX_REPLY_LINE_BYTES`, 256 KiB)를 넘으면 hook이 버리므로 처음부터 키스트로크로
+보낸다(`signal::deliver_fits`).
 
 **능력 협상 = env, 스크립트 불변**: `~/.claude/hooks/caucus-turn-signal` 본문은
 바뀌지 않는다. caucus가 **claude main 패널에만** `CAUCUS_HOOK_REPLY=1`을
@@ -718,20 +813,20 @@ compose 중, 런타임 종료)가 코드 0줄로 allow에 정합한다. allow를
    hook이 배달을 소비하면 그 결과는 어디에도 전달되지 않는다; 닫혔으면 평범한
    stop으로 처리하고 배달은 키스트로크 push로 남는다).
 2. 신호의 패널이 main 패널이다.
-3. compose hold가 없다 (`main_compose_quiet` — "사람이 작성 중이면 자동 전달
+3. compose hold가 없다 (`compose_quiet(main)` — "사람이 작성 중이면 자동 전달
    없음" 규칙은 경로 불문이다; hold면 allow, 배달은 grace 해소 후 push가 전달).
 4. 배달할 것이 있다: 준비된 워커 (`take_ready_round_deliveries` —
    `collect_workers` pull을 hook reply로 일반화한 것: latch 갱신(I-9) → push와
    동일한 `watch_ready` 판정 → 준비된 워커마다 `render_watch_delivery` 후 그
    watch 제거(I-10))
-   **또는** 대기 중인 question notice (`take_question_notice_texts` — §7.5 큐
-   전체를 batch; push는 push마다 main 턴을 하나 여니까 tick당 1건이지만, reply는
+   **또는** 대기 중인 main notice (`take_main_notice_texts` — §7.5 큐에서
+   main에게 가는 것 전체를 batch; push는 push마다 main 턴을 하나 여니까 tick당 1건이지만, reply는
    하나의 이어지는 턴이라 나눠 보내면 notice가 main 턴 하나를 통째로 더
    기다린다). reason은 워커 요약이 앞(primary deliverable), notice들이 뒤.
 
 전달되면 main 턴은 계속되므로 Idle 전이를 생략하고 캡처 턴을 다시 연다
 (`reopen_turn_after_hook_delivery` — `note_prompt_delivered`의 형제:
-`begin_turn` + `Working` 유지 + `PromptDelivered` 기록. `main_compose_since`는
+`begin_turn` + `Working` 유지 + `PromptDelivered` 기록. `compose_since`는
 **지우지 않는다** — 제출된 입력 라인이 없었으므로).
 
 **타임아웃 사다리**: 런타임 정상 응답 1 이벤트루프 틱(4–20ms) ≪ 서버 oneshot
@@ -752,7 +847,7 @@ EOF, 크기 초과, 파싱 실패, 미지의 action — 아무것도 출력하�
 `dropped-rounds.log`에 남는다. 전체 리포트는 어느 경우든 이미 디스크에 있다
 (`rounds/<panel-id>-<n>.md`).
 
-**종결 논증**: block 1회 = 준비된 워커 전체 + question notice 큐 전체
+**종결 논증**: block 1회 = 준비된 워커 전체 + main에게 가는 notice 전체
 소비이므로, 연속 block은 그 사이 새로 도착한 deliverable(새로 정착한 워커 또는
 새 notice)이 있어야만 가능하다 — 종결은
 구조적이고 `stop_hook_active` 파싱이 필요 없다. Claude의 연속 block 8회 하드
@@ -833,7 +928,7 @@ resume`이 fork 이전 대화를 되살린다. env 상속을 끊는 **모든** �
 
 **구조적 해결**: 신원을 프로세스 상속이 아니라 **hook payload 자체**에서
 복원한다. payload에는 Claude가 스스로 아는 것 — `session_id`(conversation id),
-`transcript_path`, `cwd` — 이 이미 들어 있다.
+`transcript_path` — 이 이미 들어 있다.
 
 - **클라이언트** (`caucus signal post --discover`, §7.3 스크립트의 fallback):
   payload만으로 `UnboundSignal`(wire 마커 `unbound: true`, untagged
@@ -843,55 +938,30 @@ resume`이 fork 이전 대화를 되살린다. env 상속을 끊는 **모든** �
   앞부분과 해시로 줄임)에 브로드캐스트하고, 소켓당 응답
   한 줄을 읽는다. 소켓 파일이 곧 레지스트리다 — 별도 상태 파일 없음, 죽은
   소켓은 connect 실패로 자체 스킵. 첫 deliver reason이 이긴다(한 대화의 owner는 최대 하나).
+  싣는 것(`UnboundKind`)은 턴 종류(Stop 등)와 프롬프트 제출(`prompt_submit`, 프롬프트
+  텍스트 없이 marker만)이다. `PostCompact`·`SessionStart`는 싣지 않는다. 제출은
+  모든 소켓에 동시에(소켓마다 스레드 하나) 쓰고 쓰기 쪽을 닫은 뒤 서버마다의 답을
+  기다린다. 서버는 그 caucus가 신호를 받아 처리한 뒤에 답하므로, 보통은 소유자가 그
+  제출을 같은 claude의 다음 Stop보다 먼저 받는다. 전체는 `SUBMIT_POST_LIMIT`(200ms)를
+  넘지 않는다(`post_unbound`) — 그 hook은 이 머신의 모든 Claude Code 세션에서
+  발화하므로, 멈춘 서버나 그 종류를 모르는 옛 서버가 있어도 한 세션이 치르는 것은
+  많아야 200ms이고, 그 서버가 다른 서버로의 전달을 막지 않는다.
 - **서버**: unbound 라인은 항상 reply slot을 받는다(§7.6과 동일한 대기).
   런타임의 `Multiplexer::handle_unbound_signal`이 단일 owner로서 unbound→bound
-  변환을 수행한다. 해석 순서:
-  1. **정확 일치** — payload의 conversation id를 이 세션의 manifest가 이미
-     보유(env만 잃은 re-host).
-  2. **계보(lineage)** — id가 처음 보는 것(fork의 새 id)이면, transcript
-     JSONL 머리(4 MiB 캡)의 top-level `sessionId`/`session_id` 필드들에서
-     부모 conversation id를 수집한다 — fork transcript는 부모에서 복사한
-     레코드를 머리에 지니고, 각 레코드는 자기 conversation id를 새긴다.
-     정확히 한 패널의 알려진 id가 나타나면 그 패널의 대화가 이어진 것.
-  3. 그 외 — 우리 것이 아님: reply sender를 drop(→ allow), 아무것도 안 바꿈.
-- **치유**: 해석된 신호는 기존 단일 owner(`handle_signal_with_reply` →
-  `record_turn_completed`)를 그대로 통과하고, 그 경로가 payload의
-  `session_id`로 manifest의 conversation id를 이미 덮어쓴다(§7.4의 기존
-  동작). 따라서 fork의 **첫** unbound 신호가 곧 치유다: 다음 신호부터는 1번
-  정확 일치로 풀리고, `caucus resume`도 fork를 되살린다. 제2의 settle 경로는
-  만들지 않았다 — unbound는 기존 owner 앞단의 *신원 해석기*일 뿐이다.
+  변환을 수행한다. 규칙은 하나다: payload의 conversation id가, 그 신호가 온
+  호스트에서 도는 패널의 manifest가 지닌 id와 **정확히 같을 때만** 그 패널 자신의
+  claude 신호다(env만 잃은 re-host). 그 Stop은 패널을 settle시키고, 그 제출은 패널
+  자신의 제출로 센다(§7.11). 그 밖에는 우리 것이 아니다: reply sender를 drop(→
+  allow)하고 아무것도 바꾸지 않는다. transcript 계보 — fork의 새 id나 `/clear`가
+  시작한 대화의 transcript가 패널의 대화를 부모로 적은 것 — 는 증거가 아니라 추론이라
+  Stop이든 제출이든 세지 않는다: 같은 조상에서 갈라진 대화는 모두 그 조상의 id를
+  지니므로, 다른 대화의 Stop이 작업 중인 패널의 round를 일찍 settle시킬 수 있다.
+  해석된 신호는 기존 owner(`handle_signal_with_reply`, `handle_prompt_submit`)를
+  그대로 지난다 — unbound는 그 앞단의 *신원 해석기*일 뿐이다.
 
-비용 방어 두 겹, 정확성 방어 두 겹:
-
-- **cwd 게이트** (비용): payload `cwd`가 세션 repo 안도, 어떤 패널 워크트리
-  안도 아니면 transcript를 읽지 않고 not-ours로 캐시한다. `cwd` 없는
-  payload는 게이트를 건너뛴다 — 게이트는 비용 절약이지 정확성 조건이 아니다.
-- **not-ours 캐시** (비용): 완독한 lineage 스캔이 아무 패널도 못 찾은
-  conversation id는 `unbound_unclaimed`에 캐시 — 이 머신의 일반 Claude
-  세션(패널 아님)이 턴마다 transcript 읽기를 유발하지 않게. 정확 일치가
-  캐시보다 **먼저** 검사되므로 캐시가 나중에 스폰된 패널을 가릴 수 없고,
-  캡에 걸린 불완전 스캔은 캐시하지 않는다(다음 신호가 재시도).
-- **모호성 불청구** (정확성): 한 transcript 머리가 두 패널의 id를 지목하면
-  어느 쪽도 청구하지 않고 warn만 남긴다 — 잘못된 패널을 settle하느니 안 한다.
-  캐시하지 않아 이상 징후가 관측 가능하게 남는다.
-- **top-level 한정** (정확성): 레코드의 message 내용 안에 *언급된* id는
-  계보를 만들지 않는다 — main worker의 대화는 sub-agent들의 id를 일상적으로
-  인용한다.
-
-**미해결 (2026-07)**: lineage 규칙은 *증거*가 아니라 *추론*이다. 같은 조상에서
-갈라진 대화는 모두 그 조상의 id를 head에 지니므로, 살아 있는 패널의 대화가
-아닌 다른 fork의 Stop도 그 패널을 claim할 수 있다. claim은 곧바로
-`handle_signal_with_reply`로 들어가 무조건 턴을 끝내고 round를 settle시키므로,
-그 경우 작업 중인 worker의 done이 main에 조기 배달된다. payload만으로는 두
-경우를 가르는 정보가 없어 지금은 게이트를 걸지 않고 **관측만** 한다:
-`handle_unbound_signal`이 lineage claim마다 claim된 패널, 매치된 조상 id,
-transcript 경로, **claim 시점의 패널 상태**를 `warn`으로 남긴다. 작업 중인
-패널을 claim한 기록이 실제로 관측되면 그때 게이트의 형태가 정해진다.
-
-**알려진 한계**: 해석은 caucus가 그 패널의 conversation id를 한 번이라도
-학습했음을 전제한다(`--resume` spawn 또는 env 경로 신호 ≥1회 —
-`record_turn_completed`가 학습 지점). 첫 신호 전에 env가 끊긴 신생 패널은
-해석 불가로 남는다. 구버전 caucus 서버는 unbound 라인 파싱에 실패해 조용히
+**알려진 한계**: 새 conversation id로 옮겨 간 대화(`--fork-session` re-host,
+env 없는 `/clear`)는 어느 패널의 것도 아니다 — 그 패널의 턴은 Stop을 잃은 턴처럼
+lost-turn 재조정(`reconcile_lost_turn`, §7.9)이 닫는다. 구버전 caucus 서버는 unbound 라인 파싱에 실패해 조용히
 버리고, 클라이언트는 그 소켓의 read timeout(2.5s)을 기다린 뒤 fail-open한다 —
 fallback 경로에서만 나는 지연이라 수용한다.
 
@@ -937,21 +1007,25 @@ fallback 경로에서만 나는 지연이라 수용한다.
 2. **send_keys 분류(방어선)** — `send_keys(enter=true)`의 제출 텍스트 첫
    토큰이 로컬 슬래시 커맨드면 `note_prompt_delivered`를 건너뛴다. 이건
    미관 문제가 아니다: `note_prompt_delivered`는 capture turn을 열고 패널을
-   `Working`으로 올리며 **worker watch를 arm하고** outstanding prompt를
-   센다. 즉 분류에 실패하면 그 커맨드가 *작업으로 등록*되어, 재조정 뒤 그
+   `Working`으로 올리며 **worker watch를 arm한다**. 즉 분류에 실패하면 그 커맨드가 *작업으로 등록*되어, 재조정 뒤 그
    phantom watch가 정착해 **커맨드 자기 화면을 워커의 완료 보고로 main에
    배달**한다(실측: 워커 패널 `/model` → `watches=1` → main에 가짜 리포트).
 
    커맨드는 **무엇이 닫아주느냐**로 두 종류다
    (`classify_local_slash_command`):
-   - `HOOK_CLOSED_LOCAL_COMMANDS`(`/compact`·`/clear`) — lifecycle hook이
-     뒤따르므로 패널을 `local_commands_without_turn`에 **표시**한다. 그
-     마커만이 "지금 열려 있는 턴은 이 커맨드 것이 아니다"의 증거이고
-     `close_local_command`가 그걸 필요로 한다(1층).
+   - `HOOK_CLOSED_LOCAL_COMMANDS`(`/compact`·`/clear`) — 턴을 열지 않는다.
+     패널은 두 모드 가운데 하나이고 spawn 뒤 바뀌지 않는다. **Hook 모드**(caucus가
+     띄운 claude, §7.11)에서는 그것을 제출한 `\r`부터 lane이 커맨드를 돈다고 표시한다
+     (`Lane::command`, 시작 시각과 그 `\r`이 끝난 입력 offset). 끝은 넷 가운데 먼저
+     오는 것이다: 그 `\r` 뒤에 발화한 그 claude의 아무 hook(자기 lifecycle hook, 제출,
+     Stop — 패널이 도는 머신이 그 `\r`을 쓴 뒤 발화했다고 답한 것, `Event::Hook`의
+     `entered`가 그 offset 이상), 쓰인 Esc나 Ctrl-C, `COMMAND_LIMIT`(10분). `\r` 전에
+     발화해 늦게 온 hook(앞 턴의 Stop)이나 그 머신이 답하지 못한 hook은 끝내지 않는다. 실패하거나 취소된 `/compact`처럼 자기 hook이 끝내 오지 않아도
+     표시는 남지 않는다. **Screen 모드**(codex와 그 밖의 CLI)
+     에서는 커맨드를 추적하지 않고, 어떤 hook도 턴을 닫지 않는다. 묘비는 어디에도 없다.
    - `HOOKLESS_LOCAL_COMMANDS`(`/model`·`/status`·`/cost`·`/help`·`/config`
-     ·`/agents`·`/mcp`·… ) — 아무 hook도 오지 않는다. 마커를 남기면 아무도
-     소비하지 않아 영구히 남고, 나중에 손으로 친 `/compact`의 정당한 close를
-     억제한다. 그래서 **마커를 남기지 않는다**.
+     ·`/agents`·`/mcp`·… ) — 아무 hook도 오지 않는다. 표시를 남기면 끝낼
+     hook이 없으니 **표시를 남기지 않는다**.
 
    목록은 의도적으로 보수적이다. 두 실패 방향이 비대칭이기 때문이다 —
    **빠뜨리면** 3층 재조정이 늦게나마 복구하지만, **잘못 넣으면**(실제로 턴을
@@ -983,8 +1057,8 @@ fallback 경로에서만 나는 지연이라 수용한다.
    커맨드 계열과 유실 Stop을, main·워커 가리지 않고 한 번에 닫는다.
 
    재조정 owner `reconcile_lost_turn`은 **결과를 지어내지 않는다**: phantom
-   capture turn을 닫고, 그 패널의 `outstanding_prompts`를 비우고(phantom
-   프롬프트는 영영 Stop을 안 내므로), `Working → Idle`로 내린 뒤
+   capture turn을 닫고, 그 턴이 열리기 전에 paste한 send 기록을 버리고
+   (`SendBook::lost_turn`), `Working → Idle`로 내린 뒤
    `manifest::record_turn_reconciled`로 `TurnReconciled` lane event를 남긴다.
    `TurnCompleted`가 아니라 별도 이벤트인 이유: caucus는 idle을 *추론*했을 뿐
    턴 완료를 *관측*하지 않았으므로 타임라인이 완료를 주장해선 안 된다. I-2대로
@@ -1006,13 +1080,361 @@ quiescence 창으로 게이트되어 있어 제2의 자유 settle 경로가 아�
   다른 CLI가 있다면 창을 넘길 수 있다 — 그때는 진행 중 턴이 조기 재조정될 수
   있으므로 창 값은 보수적으로 크게 잡았다.
 
-- lifecycle 신호는 §7.8의 unbound 경로를 타지 못한다 — `UnboundSignal`이
-  `TurnKind`만 싣고, lifecycle 소비자가 아직 거기에 연결되어 있지 않다. env가
+- `PostCompact`·`SessionStart`는 §7.8의 unbound 경로를 타지 못한다 — env가
   끊긴 패널에서 `/compact`·`/clear`를 하면 이 절의 close는 발화하지 않고
   2번 방어선(send_keys 분류)만 남는다.
 - `PostCompact` hook을 방출하지 않는 구버전 Claude Code에서는 1번 층이 통째로
   발화하지 않는다. `caucus doctor`가 hook 설치 여부는 보지만 Claude Code 버전은
-  검증하지 않는다.
+  정보로 알릴 뿐 검증하지 않는다.
+
+### 7.10 신호의 주인 — 다른 claude가 띄운 claude의 신호는 세지 않는다
+
+**문제**: env 경로(§7.3)의 신호는 `CAUCUS_*` env로 패널을 지목한다. 그런데 env는
+agent가 띄우는 모든 프로세스에 상속된다 — 패널의 agent가 Bash로 `claude -p`를
+돌리면 그 중첩 claude의 hook도 같은 패널 id로 신호를 보낸다. 이전에는 그 신호가
+패널의 턴 종료로 처리되어 round가 중첩 실행의 답을 last message로 실은 채 조기
+배달됐고(실측), `record_turn_completed`가 패널의 `claude_session_id`를 중첩 대화
+id로 덮어썼다. main 패널이면 `CAUCUS_HOOK_REPLY=1`까지 상속돼 round가 중첩
+claude의 hook 응답으로 빠져나갈 수 있었다.
+
+**규칙**: hook을 실행한 claude 프로세스가 신호의 주인이다. **그 claude가 다른
+claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증거가 있을 때만 버리고,
+증거가 없으면 이 규칙 전(main)과 똑같이 다룬다.
+
+- Claude Code는 자기가 띄우는 모든 자식(hook, Bash 도구)의 env에 `CLAUDE_PID`를
+  자기 pid로 넣는다(2.1.246·2.1.346 바이너리에서 확인: `CLAUDE_PID:String(process.pid)`).
+  그래서 Bash 도구가 띄운 중첩 claude는 패널 claude의 `CLAUDE_PID`를 **자기 env에
+  지닌 채 태어나고**, 자기 hook에는 그 값을 자기 pid로 덮어 넘긴다. 실측(Linux,
+  2.1.346): 패널 claude의 hook은 `python3 → sh -c → claude(패널)`이고
+  `CLAUDE_PID`가 그 pid, Bash 도구로 띄운 `claude -p`(백그라운드 포함)의 hook은
+  `python3 → sh -c → claude -p → bash → claude(패널)`이고 `CLAUDE_PID`가 중첩
+  claude의 pid다. `/clear` 전후로 패널 claude의 pid는 같다.
+- `caucus signal post`(Stop·lifecycle)는 hook을 실행한 claude를 `claude`로 싣는다:
+  `pid`는 hook env의 `CLAUDE_PID`, `started_by`는 그 claude가 태어날 때 받은 env
+  (Linux `/proc/<pid>/environ`, macOS `sysctl(KERN_PROCARGS2)`)가 말하는 것이다 —
+  다른 claude의 `CLAUDE_PID`가 있으면 `claude: <pid>`, 없으면(자기 pid뿐이어도)
+  `no_claude`, env를 읽지 못했거나 env가 비었으면 비어 있다 — 빈 env는 증거가
+  아니다. hook이 도는 동안 claude는 살아 있으므로
+  post 시점에 읽는다. codex notify는 `claude`를 싣지 않는다.
+- 패널의 agent는 `CLAUDE_PID` 없이 태어난다 — PTY spawn이 지운다
+  (`OUTER_AGENT_VARS`, 로컬과 sub-host daemon 모두 `LocalPty::spawn`). caucus를
+  claude 안에서 띄워도 같다.
+- **판정은 단일 진입점** `Multiplexer::ingest_signal`(로컬 소켓·sub-host 공통)의
+  `signal_owner`, 셋 중 하나다.
+  - `Nested`: `started_by`가 다른 claude이거나, manifest가 패널의 agent를 claude가
+    아닌 것으로 적는다(codex 패널의 claude는 codex가 띄운 것). drop — reply sender도 drop(allow)되고
+    manifest·lane event 스트림·round 어디에도 닿지 않는다.
+  - `Panel`: manifest가 claude 패널로 적고 `started_by`가 `no_claude`. 패널의 신호다.
+  - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
+    읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 무엇을 하느냐는 패널의
+    모드가 정한다(`Multiplexer::turn_claim`, §7.11).
+- **claude 패널은 Hook 모드로만 있다.** caucus는 claude를 띄울 때 caucus의 hook이
+  설치되어 있기를(`hook::check_installed` — 파일을 읽을 뿐이다) 요구하고, 아니면 그
+  이유로 spawn을 곧바로 거부한다. claude를 실행해 판정하지 않는다: 판도 태생 env
+  읽기도 미리 보지 않고, 어떤 claude든 띄운다. restart는 옛 패널을 내리기 전에,
+  resume은 아무것도 복원하기 전에(`check_resume_claude`) 같은 확인을 하고 실패면
+  resume 전체를 거부한다. 서브호스트의 claude는 그 호스트의 daemon이 spawn이 올 때
+  같은 확인을 하고(spawn이 claude라고 적는다: link 프로토콜 11), welcome은 claude에
+  대해 아무것도 싣지 않는다(프로토콜 13). 거부한 패널은 이유를 출력에 남기고 끝나며
+  — 그 호스트의 다른 실행 실패와 같다 — `spawned` 답이 그 이유를 싣는다. 서브호스트
+  spawn은 모두 만들어질 때 무엇이었는지(`spawn_role`·restart·resume의 복원,
+  `host_spawn::SpawnKind`)와 함께 등록되고, 호스트의 답은 `settle_host_spawn` 하나가
+  다룬다. 제어 소켓의 `spawn_role`·`restart_panel`은 그 답을 기다려(링크 요청의 기한
+  `HOST_GIT_WAIT`까지) 답한다: 거부되거나 기한까지 답이 없으면 그 spawn을 여기서 실패한
+  spawn처럼 되돌린다 — 패널을 내리고, Task를 닫으며(restart는 "could not be
+  restarted", 복원은 그 이유와 함께), 그 이유를 도구 오류로 돌려준다. 규칙은 하나다
+  (`keep_lane`): 있던 lane을 잇는 spawn(restart·resume의 복원)은 그 lane의 기록을
+  지니고(`SpawnKind`), 시작되지 못하면 — 호스트가 거부했거나 답하지 않아 되돌리든
+  (`undo_host_spawn`), 호스트에 닿기 전에 곧바로 실패하든(`spawn_panel_inner`) — 그
+  기록을 다음 resume을 위해 `hosts.unrestored`로 옮기고 worktree는 지우되 branch는 남긴다. 새 lane(`spawn_role`)은 기록이 없어 아무것도 남기지
+  않고, 호스트가 거부했으면 agent가 돈 적이 없으니 만든 worktree를 branch째 지운다.
+  restart는 옛 패널을 내리기 전에 그 lane의 기록을 잡아 둔다. 패널을 내리는 것과 그
+  기록을 `unrestored`로 옮기는 것은 한 번의 이동이고 세션 기록은 그 뒤 한 번 쓴다:
+  기록은 살아 있는 패널과 `unrestored` 중 한 곳에만 있고, 패널을 내리지 못하면 모두
+  그대로 두고 다음 tick에 다시 시도한다. claude 패널은 `Panel`로 판정된 신호(턴·제출·lifecycle)만 세고
+  나머지는 모두 drop한다.
+- **패널의 귀속은 첫 신호가 한 번 정한다.** claude 패널마다 귀속 상태
+  (`Attribution`: `Unknown` → `Proven` | `Untracked`)가 있고, 중첩 claude의 것이 아닌
+  첫 신호가 정한 뒤로 바뀌지 않는다(`Multiplexer::owner_of`). 패널 자신의 claude는
+  뜨면서 `SessionStart`를 보내고 다른 claude는 턴 안에서만 띄울 수 있으므로 그 신호가
+  먼저 와서 정한다. 귀속은 claude 프로세스의 것이다. 정해지면 곧바로 세션 기록에
+  남고(`PanelRecord::attribution`), 아직 돌고 있는 그 claude를 re-adopt한 Hook 모드
+  claude 패널만 그 기록에서 시작한다(`adopt_panel`) — 턴 도중이라 자기
+  `SessionStart`가 다시 오지 않으므로, 기록이 없으면 중첩 claude의 신호가 먼저 와서
+  정할 수 있다. relaunch(`caucus resume`, restart)는 새 claude — 업데이트된 판일 수
+  있다 — 를 띄우므로 `Unknown`에서 시작해 그 claude의 첫 신호가 정한다.
+  - `Panel`이면 `Proven`: 그 뒤의 `Unproven` 신호는 패널의 claude가 띄운 claude(태생
+    env를 읽을 수 없는 sandbox 안 등)의 것이라 그 신호만 알리지 않고 drop한다.
+  - `Unproven`이면 `Untracked`: hook에 `CLAUDE_PID`를 주지 않는 claude(2.1.246 이전)나
+    태생 env를 읽지 못하는 환경이다. 그런 패널에서는 패널 자신의 신호와 그것이 띄운
+    claude의 신호를 가를 수 없다 — 옛 claude는 자식에게도 `CLAUDE_PID`를 주지 않아 그것이
+    띄운 claude가 `no_claude`로 읽힌다 — 그래서 `Panel`로 판정되는 신호든 env 없는
+    신호든 그 패널의 신호는 모두 drop하고(`SignalOwner::Untracked`), 대화 id를 옮기거나
+    턴을 끝내지 못한다. caucus는 이를 패널의 수명 동안 꼭 한 번 — 그 패널의 타임라인에
+    lane event(`HooksUnattributed`)로, main에 notice로 — 그 원인대로 알린다
+    (`Unattributable`): `CLAUDE_PID`가 없으면 "claude in panel <id> sends hook signals
+    caucus cannot attribute: Claude Code 2.1.246 or later is needed. Its turns are not
+    tracked; a round with it ends at its fallback.", 태생 env를 읽지 못했으면 "caucus
+    cannot read the environment claude <pid> was started with (platform or
+    permissions); its turns are not tracked." — 판을 올리라고 하지 않는다.
+  - notice는 그것이 말하는 패널에 보내지 않는다(`PanelNotice::to`). main이
+    `Untracked`면 main에 보내는 notice는 없고, 사용자가 볼 상태 줄이 그 자리에 선다:
+    TUI 상태 줄이 그동안 내내 "main의 claude가 2.1.246보다 낮아 caucus가 추적하지
+    못합니다 — claude를 업데이트하고 caucus를 다시 시작하세요"로 시작한다. 그런 main은
+    `Idle`로 보이는 일이 없으므로 main에 갈 것은 기다리지 않고 버린다
+    (`Multiplexer::main_reachable`): 끝난 worker의 round는 `dropped-rounds.log`로
+    쏟고, 대기 notice·resume notice·task notice는 버리며, main을 tenant로 하는
+    task는 거절한다. Screen 모드로 되돌리지 않는다 — 옛 claude는 지원하지 않는다.
+- **Screen 모드는 claude가 아닌 CLI(codex)뿐이다.** 턴은 화면이 정하고, Stop은
+  메시지만 알린다: 대화를 적지 않은 codex notify만 센다. 그 밖의 신호(lifecycle
+  포함)는 버리고, watch는 화면 캡처로 결과를 읽는다.
+- **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
+  자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
+  pid(놓치거나 wrapper가 claude를 다시 띄우면 낡는다)도 아니다. 증거는 신호를 낸
+  claude 자신의 태생 env뿐이라 wrapper·재시작·caucus 재시작 뒤 adopt 어느 것도
+  패널 자신의 신호를 drop으로 바꾸지 못한다. drop되는 것은 `CLAUDE_PID`를 지니고
+  태어난 claude와 claude 패널에서 증명되지 않은 신호뿐이고, 패널의 agent가 그렇게
+  태어나지 않음은 caucus가 spawn 때 보장한다.
+- **대화 id는 패널 자신의 신호를 따른다.** claude 패널은 새 대화면 caucus가 만든
+  UUID로 `claude --session-id <uuid>`, 재개면 `--resume <id>`로 뜨고, manifest의
+  `claude_session_id`는 첫 신호 전부터 그 id다(`agent::spawn::ClaudeSession`).
+  `Panel`로 판정된 `SessionStart`만 대화를 옮긴다(`follow_conversation` →
+  `manifest::record_conversation` + session record 재기록): source가 `clear`(새
+  대화)나 `resume`(이어 받은 대화)일 때, 또는 manifest에 기록된 대화가 없을 때뿐이다.
+  `startup`·`compact`는 기록된 대화를 옮기지 않는다. 패널의 Stop은 payload의 대화
+  id를 기록한다(main과 같다). `/clear`는 짝 맞추기도 transcript 읽기도 필요 없다 —
+  `SessionStart(clear)`가 도착하는 순간 패널의 것인지 정해진다. 바인딩된
+  대화와 `--resume`할 수 있는 대화는 다르다 — 턴이 한 번도 없으면 디스크에 대화가
+  없다. 그래서 restart·session record·`caucus resume`은 `resumable_session_id()`
+  (그 대화의 턴이 caucus에 도착했거나 resume으로 이어 받은 뒤에만 `Some`)를 쓴다.
+- env 없는 신호(§7.8)는 이 규칙을 쓰지 않는다 — 패널의 manifest가 지닌 대화 id와
+  정확히 같을 때만 그 패널 자신의 것이다. transcript 계보는 세지 않는다.
+
+**알려진 한계**
+
+- 2.1.246보다 오래된 Claude Code나 태생 env를 읽지 못하는 OS에서도 claude 패널은
+  뜨지만, 그 hook 신호는 귀속되지 않아 턴이 추적되지 않고 그것이 든 round는
+  fallback에서 끝난다. caucus는 패널마다 한 번 알릴 뿐 막지 않는다. main이면
+  caucus가 main에 전할 수 있는 것이 없다.
+- `caucus doctor`는 `claude --version`이 말하는 판을 정보 한 줄(`claude-version`)로
+  알릴 뿐, 판으로도 읽지 못한 것으로도 실패하지 않는다. 그 실행은
+  `child_output::output_within`을 쓴다: 자기 프로세스 그룹에서 돌고 두 파이프를 각자의
+  스레드가 읽어, 끝나면 파이프가 닫히기를 잠깐(`CLOSE_GRACE`) 기다린 뒤 그룹을 통째로
+  죽이고 그때까지 읽은 것을 쓴다 — 그것이 띄워 출력을 쥔 래퍼의 자식이나 업데이터가
+  답을 막지 않고 남지도 않는다. 5초 안에 끝나지 않으면 그룹을 죽이고 그때까지 쓴
+  것을 인용한다. doctor의 ssh와 hook 자가 검사도 같은 읽기를 쓴다.
+- `CLAUDE_PID`를 지우고 띄운 중첩 claude(`env -u CLAUDE_PID claude -p`, `env -i`)는
+  `no_claude`로 읽혀 패널의 신호로 센다. 패널을 멈추게 하지는 않는다.
+- 패널의 claude를 띄우기 전에 `CLAUDE_PID`를 스스로 export하는 launcher면 패널
+  자신의 신호가 모두 drop된다. caucus가 지운 변수를 launcher가 다시 넣어야만
+  생긴다.
+- macOS의 태생 env 읽기(`KERN_PROCARGS2`)는 CI에서 보통 프로세스로 검증했고, 실제
+  claude로는 실측하지 않았다. 읽지 못하면 claude spawn이 거부된다.
+- `caucus signal note`·`caucus task update`는 agent의 셸에서 쓰라고 만든 채널이라
+  상속 env를 그대로 신뢰한다(턴을 끝내지 않는다).
+
+### 7.11 제출 신호 (UserPromptSubmit) — 턴은 claude가 센다
+
+**문제**: caucus는 자기가 쓰거나 넘긴 `\r`로 프롬프트 제출을 세 왔다
+(I-9). 그런데 `\r`은 제출이 아닐 수 있고(선택 메뉴의 답,
+빈 Enter, 줄바꿈 키), 제출이어도 턴 하나와 짝지어지지 않는다. 같은 카운터에서
+세 번 연속 리뷰가 Enter 회계의 엣지를 찾았다.
+
+**실측**(claude 2.1.346, hook payload와 transcript 기록):
+
+- `UserPromptSubmit`는 타이핑한 프롬프트, paste+Enter, 턴 도중 큐에 넣은
+  프롬프트에 발화한다. 빈 Enter, Ctrl+J·Alt+Enter, 권한 메뉴 답, `/compact`·
+  `/clear`·`/status`, `!cmd` 셸 줄에는 발화하지 않는다. 모든 payload에
+  `prompt_id`가 있고 그것이 턴의 이름이다. 큐에 넣은 프롬프트의 제출은 넣는
+  순간, 돌고 있는 턴의 `prompt_id`로 발화한다.
+- 그래서 제출 수 ≠ Stop 수다. 도구 호출 중 큐에 넣은 프롬프트는 돌던 턴에
+  흡수된다(Stop 하나). 텍스트만 출력하는 중 넣은 것은 Stop 뒤 새 `prompt_id`의
+  턴으로 돈다(제출 없이). 둘을 넣으면 한 턴으로 함께 빠진다. Esc로 끊긴 턴은
+  Stop이 없다.
+- caucus가 send 끝에 단 marker 줄 `[caucus send <ULID>]`은 제출 신호의 `prompt`에
+  그대로 실린다: Enter를 늦춘 paste, 한 Enter로 함께 제출된 paste들(id가 모두 한
+  제출에), `<pasted_content>`로 감싼 긴 paste, paste 뒤에 사용자가 친 글, 입력창에
+  남아 있던 글 뒤의 paste. 텍스트와 `\r`을 bracketed paste 없이 한 번에 쓰면
+  claude는 그 묶음을 paste로 받아 `\r`이 제출하지 않았고, marker는 다음 Enter에
+  실려 갔다.
+- 턴 도중 흡수된 프롬프트에는 `user` 기록이 없다: 텍스트는 `queued_command`
+  attachment(`commandMode` `prompt`)에만 있다(그 밖에는 queue-operation의
+  `enqueue`·`remove`와 API 요청 기록). 흡수는 그 뒤 API 호출 한 번 이상 앞서므로
+  Stop 때는 이미 디스크에 있다. Stop 뒤 큐에서 꺼낸 프롬프트는 제출 신호 없이 턴을
+  열고, 그 `user` 기록(`promptSource` `queued`, 새 `promptId`)은 Stop hook 뒤에
+  쓰인다 — 그 턴의 Stop이 그것을 본다.
+- background task 알림도 큐에 들어가고, claude가 그것을 돌릴 때 marker 없는 제출
+  신호가 온다.
+- 턴을 도는 슬래시 커맨드(`/cmd args`) 뒤의 marker 줄은 인자로 남는다: 제출 신호의
+  `prompt`, `user` 기록의 `<command-args>`, 펼친 커맨드의 meta `user` 기록에 모두
+  있다. 턴 도중 넣은 슬래시 커맨드는 흡수되지 않고 큐에서 꺼내져 제 턴으로 돌며,
+  그 제출 신호는 넣을 때가 아니라 돌 때 새 `prompt_id`로 온다.
+- claude는 시작할 때 bracketed paste를 켠 뒤 끄지 않는다: 12초 도는 Bash 도구
+  동안에도, 선택 메뉴에서도 `?2004l`을 쓰지 않았고 Stop과 메뉴에서 `?2004h`를 다시
+  썼다.
+
+**규칙**: 패널의 모드는 spawn 때 정해지고 바뀌지 않는다(`Multiplexer::hook_mode`).
+claude 패널은 언제나 Hook 모드다 — caucus가 띄운 claude는 첫 바이트부터 caucus의
+hook을 돌린다. 그 신호를 귀속할 수 없는 claude도 띄우되 한 번 알린다(§7.10): caucus는
+claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고(`hook::check_installed` —
+스크립트가 실행 가능하고 `# caucus-turn-signal v<N>` 줄의 N이 이 빌드가 받는 최소판
+`TURN_SIGNAL_MIN` 이상이며 `settings.json`이 hook 이벤트마다 현재 명령을 돌리는지;
+서브호스트는 그 daemon이 spawn이 올 때 확인한다), 없으면 spawn을 거부한다(`caucus init
+--install-hook`). 판이 없거나 낮은 스크립트는 이름으로 찾은 다른 판의 caucus를 부르므로
+설치되지 않은 것과 같다. 더 높은 판, 곧 다른 빌드가 쓴 스크립트는 받는다 — 같은 머신의
+두 빌드가 서로의 스크립트 때문에 spawn을 거부하지 않는다. 확인 자체는 아무것도 쓰지
+않는다: `caucus init --install-hook`은 이 빌드의 스크립트를 쓰고, 서브호스트의 bridge는
+연결마다 그 스크립트가 이 확인을 통과하지 못할 때만 쓴다(§7.2).
+`caucus doctor`도 같은 확인을 `claude-hooks`로 보인다. `caucus resume`은 아무것도 복원하기 전에 이 확인을 한 번
+하고(`check_resume_claude`), 실패하면 그 안내와 함께 resume을 거부한다 — 패널을 하나씩
+실패시키거나 hook 때문에 Task를 닫지 않는다. 서브호스트의 claude 패널은 resume에서
+그 호스트가 연결되면 곧바로 spawn을 보낸다; 호스트가 거부하면(hook이 없으면) Task를 그 이유와 함께 닫으며 그 호스트를 고친 뒤 다시 resume하라고
+알리고, 패널은 다음 resume을 위해 세션 기록에 남는다(`hosts.unrestored`). hook을 `--settings`로 넘기지 않으므로 설치된 hook과
+겹쳐 한 이벤트가 두 번 오는 일이 없다. codex와 다른 CLI는 Screen 모드다: 어떤
+hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,
+턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상
+경로다). 대화를 적지 않은 codex notify(§7.10)가 말하는 것 — `last_message`, transcript,
+그 턴의 커밋, 맡은 Task의 리마인더 — 은 기록하되 턴을 끝내지 않는다(`manifest::record_turn_report`):
+`TurnCompleted` 대신 `TurnReported`를 남기고 `derived_state`를 건드리지 않는다.
+`last_message_since`는 둘 중 하나가 표시 뒤에 있어야 메시지를 새것으로 보므로, 화면이
+그 턴을 닫으면 watch는 그 메시지를 결과로 읽는다. Hook 모드 패널에서는 패널 자신의 claude로 증명된(§7.10의 `Panel`) 신호만
+패널의 것으로 세고, 그 밖의 신호는 버린다. Hook 모드에서:
+
+- **send는 스스로를 밝힌다**: claude가 `user` 기록에 프롬프트로 남길 줄이면,
+  그리고 그때만 caucus는 send에 marker를 달고 기록한다. claude 패널(manifest의
+  `agent_cli`가 claude)에 Enter로 제출하는 줄 가운데, 화면에 선택 메뉴·대화상자가
+  있을 때 쓴 답(claude는 도구 결과에 남긴다), 슬래시 커맨드, `!` 셸 줄을 뺀 모든
+  줄이다. 답인지는 그 send를 쓰는 순간의 화면으로 가른다. 슬래시 커맨드는 쉬는
+  claude에만 쓴다(아래 입력 lane): 턴 도중이면 claude가 그것을 큐에 넣었다가 Stop 뒤
+  새 `prompt_id`로 돌리므로, 쉬는 패널에 써서 그 자신의 제출이 턴을 열게 한다.
+  어떤 커맨드가 턴을 도는지 목록은 필요 없다. marker 줄 `[caucus send <id>]`은
+  줄 맨 앞에 있을 때만 센다. caucus는 claude 패널에 쓰는 글 속의 marker 여는 말을
+  `\[caucus send `로 바꾸므로(`[task`처럼) marker 줄은 caucus가 붙인 것뿐이다.
+- **입력 lane**(`session::runtime::lane`): 패널 PTY에 쓰는 모든 입력은 패널마다
+  하나인 `Lane`에 사건으로 들어가고, 순수 함수 `lane::step(lane, 사건, 시각, View)`
+  하나가 다음 lane, 쓸 바이트, 줄 답을 정한다. `View`는 그 순간 런타임이 본 패널이다.
+  규칙(MUST)은 모듈 문서에 있고, 참조 모델과 생성 입력으로 검사한다(`lane/spec.rs`).
+  요지: send·`send_key`는 온 순서대로 쓰고, 사용자의 키와 paste, `ctrl_c`,
+  `select_option`, 선택 메뉴가 떠 있을 때의 `send_key`는 곧바로 쓴다. 조건 판정·
+  marker·답인지·envelope 준비·슬래시 규칙은 모두 바이트를 쓰는 순간의 `View`로 정한다.
+  빚진 Enter는 paste와 그 Enter 사이(`submit_delay_for`, 100ms–2초)에만 있고, 그동안
+  다음 send는 기다린다 — 두 send가 한 Enter를 나누지 않는다. caucus는 자기 글을
+  입력창에 남기지 않는다: 입력줄은 비었거나, 사용자의 것이거나, Enter를 빚진 send의
+  paste를 쓴 그대로 지닌다(`Line`은 `Empty`·`User` 둘뿐). 그 줄의 맨 `\r`은 누가
+  눌렀든 그 send의 Enter다. 다른 키나 paste(Alt-Enter, Ctrl-J, 화살표, Forward Delete,
+  Esc까지 모두)는 줄을 통째로 사용자에게 넘긴다: send는 `Unsubmitted`로 답하고, lane은
+  `Note::Dropped`를 내어 그 marker 기록을 지우고 그 paste가 연 턴을 닫고, 그 paste가
+  무장한 watch를 거둔다 — 그 watch만, id로(`WatchId`): main이 그 뒤 `queue_tasks`로
+  설정한 watch는 새 id를 받아 main의 것이 되므로 남되, 그 시작 표시가 거둔 턴 뒤로
+  옮겨져(`watch_past_withdrawn_turn`) 그 턴의 어떤 것도 결과로 읽지 않는다 — 쉬는
+  패널에 건 watch처럼 곧 출력 없이 정착한다. 옮기지 않는 것은 시작 표시와 paste 때의
+  턴 표시(`PastedTurn::mark`) 사이에 턴이 끝난 watch뿐이다: 그 watch는 paste 전에 끝난
+  턴을 기다렸고, 그 턴이 결과다(`turn_ended_between`). Ctrl-C는 줄을
+  지우고 send를 `Interrupted`로 답하며 같은 note를 낸다. 선택 메뉴가 떠 있는 동안의
+  키는 메뉴에 답하고 줄은 그대로 둔다. Enter 없는 send는 쓴 글을 사용자에게 넘긴다.
+  키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다. 사용자가 친 글 위에는 붙인다: send는
+  사용자가 그 패널에 마지막으로 친 키 뒤 `COMPOSE_GRACE`(5초) 동안 기다렸다가
+  (`View::composing`, 패널마다) 그 위에 붙고, 그 Enter가 함께 제출한다. 기다릴 수 없는
+  send(`now_only`)는 그동안 거부한다. claude에는 슬래시 커맨드를 Enter와 함께 보낼 때만
+  받는다 — Enter 없는 `/…` send는 거부한다(나중에 따로 보낸 Enter가 제출하면 아무도 그
+  커맨드를 추적하지 않는다). 다른 CLI에는 텍스트로 쓴다. 슬래시 커맨드는 쉬는 claude가 로컬 커맨드를 돌리지 않고 선택 메뉴도 없을
+  때만 쓰고, 차례가 왔을 때 바쁘면 쥐지 않고 거부한다 — 뒤의 send를 막지 않는다.
+  hook이 닫는 로컬 커맨드(`/compact`·`/clear`)는 hook 모드 패널에서만, 그것을
+  제출한 Enter부터 그 Enter 뒤에 발화한 그 claude의 hook, 쓰인 Esc·Ctrl-C,
+  `COMMAND_LIMIT`(10분) 가운데 먼저 오는 것까지 돈다. hook 없는 것은 그 선택 화면이 떠 있는 동안 돈다. 기다리는 것은 셋뿐이다: 시작하지 않은 agent(
+  `Spawning`, 또는 bracketed paste가 꺼진 claude에 Enter로 제출하는 줄)에 보낸 send는
+  받아들인 때부터 `START_LIMIT`(10분)이 지나면 쓰지 않고 답하고, 사용자가 치는 패널에
+  보낸 send는 그 grace가 지나기를 기다리고, 빚진 Enter는 아래 조건부 send 규칙대로
+  쥔다. 답은 그것을 참으로 만드는 쓰기와 함께 준다: `send_keys`·
+  `send_key`의 답은 그때까지 기다린다. `broadcast`는 기다리지 않는다: 받아들인 순간
+  패널마다 send가 어디 있는지로 곧바로 답한다 — `written`(글이 쓰였다), `queued`(아직
+  아무것도 쓰이지 않았다), `refused`·`failed`(이유와 함께, 아무것도 쓰이지 않았다).
+  쓰이지 않은 것을 `ok`로 알리지 않는다. 그 뒤 실패한 send(시간 안에 쓰이지 않음, 제출되지
+  않음)는 broadcast를 부른 패널에 `[caucus]` notice로 알린다(`PanelNotice::Undelivered`).
+  부른 패널은 호출 줄의 `caller`다: `mcp-serve --caller <panel>`이 자기 호출마다 찍는다.
+  caller가 없으면(사용자의 `caucus ctl`) 로그에 남기고, main에 기본으로 보내지 않는다.
+- **사용자 paste는 paste mode가 꺼져 있으면 키다**: 에이전트가 bracketed paste를 켜지
+  않은 패널에 사용자가 붙여 넣은 글은 `\r`마다 끊어 키로 쓴다 — `\r` 하나는 그 앞 줄의
+  제출, 나머지는 편집. 키 하나의 `\r` 규칙(`lane::submits`)과 같은 판정이다.
+- **marker는 쓴 그대로의 줄에만 있다**: `\r`이 제출했다고 이름 대는 marker
+  (`Note::Submit`의 `sends`)는 자기 send의 것, 또는 그 Enter가 맡은 paste의 것뿐이다.
+  빚진 paste의 줄은 손대지 않은 그대로이므로 늘 그 marker를 지닌다. 사용자의 줄
+  (`Line::User`)은 marker를 지니지 않는다: 사용자가 가져간 paste의 기록은 지워졌으니,
+  그 marker를 실은 제출 신호는 사용자의 Work 턴을 연다.
+- **제출 신호는 marker id만 싣는다**: hook은 `prompt`를 지우고 그 안의 id만 보낸다.
+  id가 하는 일은 둘이다. 빚진 Enter의 paste가 그 제출에 있으면 맨 `\r`이 그것을
+  제출한 것이라 그 Enter를 정산한다(send에 `ok`, 쓰지 않음). 없으면 Enter는 빚진 채 남는다: 그 paste는 아직 입력창에 있다.
+  그리고 제출이 여는 턴의 종류를 정한다: caucus가 아는 send의 종류(작업 프롬프트가
+  task envelope을 이긴다), 아는 것이 없으면 사용자의 턴이다. 제출은 send를 소비하지
+  않는다 — claude는 큐에 넣는 프롬프트도 넣는 순간 제출하므로, 받아 돌렸다는 것은
+  Stop의 transcript만 말한다.
+- **send 기록**(`SendBook`): 기록은 claude 패널에 paste할 때 생기고, 상태는
+  둘이다. `Pasted`는 Enter를 아직 쓰지 않은 것,
+  `Entered`는 그 줄의 `\r`이 제출했거나 제출 신호가 그 marker를 실은 것이다.
+  Stop에서 패널을 `Working`에 두는 것은 `Entered` 기록뿐이다. 기록을 지우는 길은
+  넷뿐이다: 그것을 받았다고 보고한 Stop, 대화가 바뀐 것(`/clear`, `/resume`, 새
+  transcript — SessionStart가 다른 대화를 알리면 패널의 기록을 모두 버린다),
+  사용자가 Enter 전에 그 줄을 가져간 것(`Note::Dropped`), 그리고 lost-turn
+  reconcile. reconcile은 잃은 턴이 열리기 전에 paste한 기록만 버린다: 기록마다
+  paste할 때 패널이 연 capture turn 수를 적어 두고, 잃은 턴의 번호 이하인 것을
+  버린다. 그 턴이 도는 동안 paste한 send는 남아 제 턴을 기다린다. 패널이 없어지면
+  그 기록도 함께 없어진다.
+- **턴을 여는 것**: caucus send의 paste(지금처럼 — watch와 조건부 send가 "send가
+  곧 `Working`"을 전제한다), 또는 caucus가 보지 못한 프롬프트의 제출 신호. send의
+  턴이 Enter 전에 Stop으로 닫혔으면 그 제출이 같은 종류로 다시 연다. paste가 연 턴은
+  사용자가 그 줄을 가져가면 그 자리에서 닫힌다(`withdraw_pasted_turn`,
+  `TurnReconciled`) — 패널이 그 paste로 `Working`이 됐고 그 뒤 다른 턴이 열리지 않았을
+  때만. 이미 돌던 턴은 그대로 둔다.
+- **턴을 닫는 것**: Stop. Stop hook은 transcript 전체에서 claude가 받은 send의 id를
+  읽어(`sends_taken`) 싣고 — 프롬프트 텍스트를 담은 `user` 기록(도구 결과는 빼고)과
+  `queued_command` attachment에서만, 큐에 들어가 있을 뿐인 `enqueue`는 빼고 —
+  caucus는 그 send를 기록에서 지운다. 보고되지 않은 send가 남았으면 claude가 아직
+  돌리지 않은 것이라 `Working`을 유지하고 capture turn을 다시 연다. 돌지 않을
+  send는 lost-turn probe가 패널을 닫으며 버린다(위의 reconcile 규칙). 사용자가 턴 뒤에 큐에 넣은
+  프롬프트는 추적하지 않는다: 그 패널은 Stop에서 `Idle`이 되고, 큐에서 꺼낸 턴은
+  보이지 않는다. 다른 id의 제출은 그 턴이 Stop 없이 끊겼다는 뜻이라 capture turn을
+  닫고 새로 연다 — caucus는 패널마다 마지막 `prompt_id`만 둔다.
+- **`\r`은 아무것도 세지 않는다**: hook 패널에서 lane의 `Note::Submit`은 세지도
+  턴을 열지도 않는다(`apply_write`). 빚진 Enter가 있는 동안 쓰인 다른 맨 `\r`(사용자의
+  Enter, `send_key`)은 그 paste의 Enter이므로 lane이 그 Enter를 정산하고, 그
+  paste의 marker를 실은 제출도 정산한다.
+- 로컬 커맨드의 lifecycle close는 턴도 상태도 건드리지 않는다 — claude가 그
+  커맨드에 턴을 열지 않았다. hook-reply 배달이 이은 턴은 다음 Stop이 닫는다.
+
+**모드는 고르지 않는다**: spawn 때 정해진 모드 그대로다(위 규칙). env 없는
+Stop(§7.8)이 Hook 모드 패널로 해석되면 그 Stop도 transcript에서 읽은
+`sends_taken`을 싣고 env를 지닌 Stop처럼 처리되고, env 없는 제출도 같은 대화 id로
+해석되면 패널 자신의 제출로 센다.
+
+**알려진 한계**
+
+- codex는 Screen 모드다: 턴은 화면이 닫고, notify는 `last_message`와 커밋,
+  리마인더만 남긴다. codex 0.175에는 `UserPromptSubmit`/`Stop` hook이 있지만
+  `codex exec`에서 `-c hooks.*`로는 발화하지 않아 검증하지 못했다.
+- caucus의 hook이 설치되지 않은 호스트에서는 claude를 띄우지 않는다.
+- 손으로 친 `!cmd` 셸 줄은 제출 신호가 없어 hook 패널에서 `Working`으로 잡히지
+  않는다. caucus send의 `!` 줄은 paste가 턴을 연다.
+- background task 알림이 연 턴은 marker가 없어 사용자의 턴으로 열린다.
+- caucus send를 큐에서 입력창으로 되돌리면(`popAll`) 그 send는 보고되지 않아
+  패널이 `Working`에 남는다. 다시 제출되어 돈 턴의 Stop이나 lost-turn reconcile이
+  닫는다. caucus send의 제출을 사용자의 다른 `UserPromptSubmit` hook이 막은 때도
+  같다.
+- Enter 없이 쓴 텍스트에는 marker가 없다. 뒤에 따로 쓴 Enter가 그것을 제출하면
+  사용자의 턴으로 열린다.
+- 답인지는 화면 판독으로 가른다: 판독이 알아보지 못한 대화상자에 쓴 답은 marker가
+  붙고, 그 기록은 lost-turn reconcile이 버릴 때까지 패널을 `Working`에 둔다.
+- 대화가 바뀐 것은 SessionStart hook으로만 안다.
+- 빈 Enter도 send라 빚진 Enter 뒤에 쓰인다: 앞 send의 Enter가 줄을 이미 제출했으면
+  빈 줄을 제출하고 아무것도 세지 않는다.
+- hook이 닫는 로컬 커맨드가 실패해 그 hook이 오지 않으면, 화면이 쉬는 프롬프트로
+  돌아왔다고 판독될 때까지(최소 5초) 그 패널의 슬래시 커맨드는 거부된다.
+- marker 줄은 패널 화면과 transcript에 그대로 보인다.
+- Stop hook은 Stop마다 transcript 전체를 읽는다.
+- marker id를 싣지 않는 구버전 hook 바이너리(sub-host의 사본 등)와 짝지어지면
+  send가 보고되지 않아 매 턴을 lost-turn reconcile이 닫는다.
+- `list_panels`의 상태는 manifest의 lane event에서 나오고 Stop마다
+  `TurnCompleted`가 기록되므로, 큐에 있던 프롬프트의 턴 동안에도 `idle`로 보인다.
+  watch가 보는 패널 상태는 `Working`이다. 카운터 경로도 같다.
 
 ---
 
@@ -1070,6 +1492,10 @@ enum LaneEventKind {
                        // 상태 전이 없음, settle 의미론 없음
     WorktreeCreated { path: PathBuf },       // Multiplexer::spawn_panel_inner
     WorktreeRemoved { path: PathBuf },       // worktree::cleanup::record_removals
+    TaskReminded { task: String },
+                       // Multiplexer::remind_unreported_tasks — 맡은 A2A Task를
+                       // 보고 없이 둔 채 턴을 끝내 리마인더를 보냄 (§13.7).
+                       // Task 상태 전이 아님
 }
 ```
 
@@ -1137,6 +1563,12 @@ detach돼 manifest가 live 맵에서 사라졌고, 제거는 거부될 수도 �
 manifest에 append한다 — 의도가 아니라 결과를 적는다. 그 시점에 워커가 그 manifest의
 유일한 소유자라 경합이 없다.
 
+**발행.** persist된 lane event는 프로세스 broadcast(`agent::lane_bus`)로 나가고
+`subscribe_lane_events`(§10.3)가 그것을 흘린다. 유일한 publisher는 `manifest::to_disk`다:
+쓰기가 성공한 뒤 아직 발행하지 않은 event를 순서대로 내보내므로, stream은 어느 mutator가
+append했든(cleanup 워커 포함) 디스크의 timeline과 같고, 쓰기가 실패한 event는 다음 성공한
+쓰기 때 나간다. `manifest::read`로 읽은 기존 timeline은 다시 발행하지 않는다.
+
 ### 8.3 derived_state
 
 ```
@@ -1193,13 +1625,12 @@ snake_case와 동일, 테스트로 고정)을 단일 소스로 쓴다.
 것은 주로 하네스가 그리는 chooser(plan-mode 승인, codex 승인 프롬프트 등)다 —
 감지·응답 경로는 그 fallback으로 유지된다.
 
-**turn signal이 유일한 완료 신호다.** 지원 백엔드는 둘 다 신호를 낸다 — claude는
-`Stop` hook, codex는 `-c notify=[...]`가 `caucus signal codex-notify`를 호출해
-동일한 `TurnSignal{Stop}`을 post한다(§8.1, `agent::spawn`). grid를 프롬프트 복귀
-패턴으로 정규식 매치해 `idle`을 추정하는 fallback은 두지 않는다: 그런 백엔드가
-생기면 그때 *생산자와 함께* 도입한다. grid 관찰이 상태에 영향을 주는 유일한
+**완료 신호는 패널의 모드가 정한다**(§7.11). Hook 모드 claude는 `Stop` hook이다.
+Screen 모드 codex는 화면이다: `poll_lost_turns`가 쉬는 프롬프트를 보고 턴을
+닫는다. codex에 주입하는 `-c notify=[...]`(`caucus signal codex-notify`, §8.1)의
+`TurnSignal{Stop}`은 턴을 바꾸지 않고, 그 `last_message`·커밋·리마인더만 기록한다. grid 관찰이 상태에 영향을 주는 또 하나의
 경로는 `overlay_blocked_state`(chooser / `[y/n]` — turn signal이 아예 안 오는
-구간)뿐이고, 이는 `derive_agent_state` 바깥에서 읽는 시점에 덮어씌운다.
+구간)이고, 이는 `derive_agent_state` 바깥에서 읽는 시점에 덮어씌운다.
 
 ### 8.4 derive 함수
 
@@ -1268,6 +1699,7 @@ caucus/
     ├── lib.rs               (라이브러리 노출, 테스트용)
     ├── cli.rs               (init/doctor/signal/role/ctl/sessions/resume/mcp-serve 비-TUI 서브커맨드 dispatch)
     ├── ctl.rs               (`caucus ctl`: 제어 소켓 콜 1회, reply 줄을 stdout에 그대로 출력)
+    ├── a2a/                 (§13: model.rs = A2A 데이터 모델(ProtoJSON), store.rs = TaskStore, Task 상태의 단일 owner(I-11))
     ├── config/              (글로벌+프로젝트 config 병합, roles.toml 파싱)
     ├── session/
     │   ├── state.rs         (Session 상태머신, transition() 단일 owner)
@@ -1282,12 +1714,13 @@ caucus/
     ├── input/               (키 라우팅: `Ctrl-A` 프리픽스 키맵, focus·임의 키 → PTY, §9.2)
     ├── panel/
     │   └── lifecycle.rs     (Panel 구조체 + spawn/kill + 레이아웃 reflow, transition 단일 owner)
-    ├── mcp/                 (main worker용 MCP 서버: 16개 툴 — send_keys/send_key/broadcast/ctrl_c/read_panel/spawn_role/kill_panel/restart_panel/list_panels/list_hosts/queue_tasks/collect_workers/stop_watching/read_menu/select_option/wait)
+    ├── mcp/                 (main worker용 MCP 서버: 21개 툴 — send_keys/send_key/broadcast/ctrl_c/read_panel/spawn_role/kill_panel/restart_panel/list_panels/list_hosts/queue_tasks/collect_workers/stop_watching/read_menu/select_option/wait/delegate/task_reply/task_cancel/task_get/task_list)
     ├── signal/              (turn-signal 소켓 서버 + `caucus signal post` 클라이언트)
     ├── agent/
     │   ├── spawn.rs         (RoleSpec → 새 패널 + 새 AgentManifest)
     │   ├── manifest.rs      (AgentManifest 영속화: .json + .md 페어)
     │   ├── lane_event.rs    (LaneEvent enum + append)
+    │   ├── lane_bus.rs      (persist된 lane event의 프로세스 broadcast — `subscribe_lane_events`의 소스, §8.2)
     │   ├── derive_state.rs  (status + turn signal + blocker → DerivedState)
     │   └── provenance.rs    (extract_commit_sha + git rev-parse → LaneCommitProvenance)
     ├── worktree/
@@ -1308,6 +1741,7 @@ lifecycle이 아니라 main worker가 MCP 툴로 라이브 수행). worktree 생
 | Session state 전이 | `session::state::transition()` | 다른 모듈은 event만 emit |
 | Panel lifecycle 전이 | `panel::lifecycle::transition()` | 직접 status 변경 금지 |
 | AgentManifest 작성 | `agent::manifest::write()` | 외부 직접 write 금지 |
+| lane event publish | `agent::manifest::to_disk()` | 쓰기 성공 후 미발행분만. 다른 곳에서 `lane_bus::publish` 금지 |
 | PTY 생성 / 종료 | `pty::Pty::spawn()` / `kill()` | 직접 `openpty`/`fork` 금지 |
 | Panel 생성 / 종료 | `panel::lifecycle::spawn()` / `kill()` | 직접 PTY·패널 벡터 조작 금지 |
 | Grid 변경 | `term::Grid` (`vte::Perform`) | PTY 바이트만 입력, 외부 직접 셀 변경 금지 |
@@ -1324,9 +1758,11 @@ repo·느린 디스크에서 수백 ms가 걸려 단일 스레드 이벤트 루�
 그래서 라이브 제어 소켓 경로는 이를 워커 스레드로 미룬다: 요청 빌드(저렴)만 루프에서
 하고, `git worktree add`는 스레드에서 돌리며, MCP 툴 콜의 응답은 워크트리가 준비되고
 패널이 뜬 *나중* tick에 `poll_pending_spawns`가 보낸다(`session::runtime::spawn_async`).
-제어 프로토콜의 **지연 응답(deferred-reply)** 경로는 이것과, 바쁜 패널을 대상으로 한
+제어 프로토콜의 **지연 응답(deferred-reply)** 경로에는 이것과, 바쁜 패널을 대상으로 한
 `wait`(`session::runtime::wait` — 패널이 `working`/`spawning`을 벗어난 tick이나 timeout에
-`poll_waits`가 응답) 둘뿐이다 — 나머지 요청은 같은 tick에 동기 응답한다. 동시 같은-role spawn이 같은 브랜치명을 만들지
+`poll_waits`가 응답), 서브호스트에 패널을 띄운 `spawn_role`·`restart_panel`
+(`session::runtime::host_spawn` — 그 호스트가 spawn에 답한 tick이나 `HOST_GIT_WAIT`에
+`poll_host_spawns`가 응답)이 있다. 동시 같은-role spawn이 같은 브랜치명을 만들지
 않도록, 시퀀스 번호는 완료된 spawn(`role_counts`)에 in-flight spawn(`pending_spawns`)을
 더해 센다.
 
@@ -1354,7 +1790,7 @@ caucus는 단 하나의 **프리픽스 키** `Ctrl-A`를 자기 명령용으로 
 | (복사 모드) `y` / `Enter` | 선택 줄을 클립보드(OSC 52)로 복사 후 종료 |
 | (복사 모드) `Esc` | 복사 모드 취소 |
 | (페이저 열림) `Esc` / `q` | 페이저 닫기 |
-| 마우스 휠 ↑ / ↓ | `PageUp` / `PageDown` 키와 동일 — 라이브 뷰에선 focus 패널 PTY로, 페이저 열림 시 페이저 페이징 (`[settings] mouse`) |
+| 마우스 휠 ↑ / ↓ | 라이브 뷰에선 ↑가 페이저를 연다(↓는 아무것도 안 함), 페이저 열림 시 `PgUp` / `PgDn` — 패널로는 가지 않는다 (`[settings] mouse`) |
 | `Ctrl-A` 다음 `Ctrl-A` | 패널에 리터럴 `Ctrl-A` 전송 |
 
 프리픽스는 소비된다 — `Ctrl-A` 다음 키는 명령을 선택하고 forward되지 않으며,
@@ -1383,14 +1819,12 @@ PTY로는 한 바이트도 가지 않는다(`FocusRouter::scroll_open` 게이트
 뒤에 보인다. 소스는 bounded grid 스크롤백이며, unbounded 턴 로그/디스크 spill
 페이징(`Turn N` 구분자 포함)은 향후 확장이다.
 
-**마우스 휠은 독자 매핑을 갖지 않는다.** 휠 노치 한 번은 `PageUp`/`PageDown`
-키 하나이며, 일반 키 경로(`Multiplexer::handle_mouse` → `handle_key` →
-`FocusRouter::route`)로 그대로 흘러간다. 따라서 라이브 뷰에서 휠은 focus 패널
-PTY로 `ESC [ 5 ~` / `ESC [ 6 ~`를 보내 **agent 자신의 스크롤백**을 페이징하고
-(패널 프로그램이 다시 그리므로 스크롤한 내용이 그대로 보인다), 페이저가 열려
-있을 때만 페이저를 페이징한다. 페이저는 `Ctrl-A [`로만 진입한다 — 휠은 caucus의
-고정 스냅샷 뷰를 열지 않는다. 모달 게이트(close-confirm, 페이저 캡처)는 키
-라우터에서 그대로 상속된다.
+**마우스 휠은 caucus의 것이다.** 패널로는 한 바이트도 가지 않으므로 send의 입력줄을
+가져가지 않는다(§7.11 — 패널에 닿는 키는 모두 그 줄을 가져간다). 라이브 뷰에서 휠 ↑
+노치는 focus 패널의 페이저를 연다 — tmux의 휠이 copy mode를 여는 것과 같다. 휠 ↓는
+라이브 뷰 아래에 보여줄 것이 없어 아무것도 하지 않는다. 페이저가 열려 있으면 휠은 그
+안의 `PgUp`/`PgDn`이고, close-confirm이 떠 있으면 삼켜진다
+(`Multiplexer::handle_mouse` → `FocusRouter::route_wheel`, 결과는 caucus 명령뿐이다).
 
 페이저 안에서 `/`는 대소문자 무시 부분일치 검색을 열고(`Enter` 실행, `n`/`N`로
 매치 순회, 매치 줄 하이라이트), `v`는 줄 단위 **복사 모드**를 연다 —
@@ -1419,11 +1853,16 @@ caucus --roles architect,backend,reviewer
                                     # 기동 시 초기 패널 구성까지 (생략 시 main worker 패널만)
 caucus --topic "auth refactor"      # 세션 라벨 (caucus sessions 목록에 표시).
                                     # 생략 시 repo 디렉터리 이름이 기본값 (§3.1)
+caucus --roles-file <file> [resume <id>]
+                                    # role을 두 roles.toml 레이어 대신 이 파일에서 (§6).
+                                    # 세션에 저장돼 resume이 같은 파일을 쓴다
+caucus --sock <path> [resume <id>]  # 제어 소켓을 기본 temp 경로 대신 이 경로에 (§10.3).
+                                    # 세션에 저장돼 resume이 같은 경로에 묶는다
 
 caucus init [--install-hook]        # .caucus/ 생성. --install-hook 시
                                     # ~/.claude/hooks/caucus-turn-signal을 쓰고
                                     # Claude Stop hook을 ~/.claude/settings.json에 merge
-caucus doctor                       # caucus 버전(PATH 바이너리와 일치 여부)·git·git-repo·claude/codex·hook 경로 실재 + 시그널 E2E 셀프테스트 + role allowlist `Task` 점검
+caucus doctor                       # caucus 버전(PATH 바이너리와 일치 여부)·git·git-repo·claude/codex·claude 판(정보)·hook 경로 실재 + 시그널 E2E 셀프테스트 + role allowlist `Task` 점검
 caucus role list                    # 알려진 role 나열
 caucus role show <name>             # 한 role의 전체 spec 출력
 caucus sessions [--format json]     # resume 가능한 세션 나열 (최신순; §3.1)
@@ -1439,13 +1878,23 @@ caucus signal post --sock <s> --session <id> --panel <id> --kind stop
 caucus signal note [--kind progress|artifact|question] <body>
                                     # sub-agent가 턴 중에 호출 (§7.5). sock/session/
                                     # panel은 CAUCUS_* env에서 기본값
+caucus task update <id> --state <state> [--text <line>] [--artifact <text>]... [--artifact-file <path>]...
+                                    # 맡은 A2A Task를 보고 (§13.7). signal note처럼
+                                    # signal 소켓에 한 줄(서브호스트도 같다).
+                                    # sock/session/panel은 CAUCUS_* env.
+                                    # 보고가 틀리면 2, 소켓에 못 닿으면 3
 
-caucus mcp-serve --control-sock <p> # main worker용 stdio MCP 서버
+caucus mcp-serve --control-sock <p> [--caller <panel>]
+                                    # main worker용 stdio MCP 서버; --caller는
+                                    # 호출마다 `caller`로 찍는다. claude main은
+                                    # 이 설정을 `--mcp-config` 인라인 JSON으로 받는다
                                     # (main worker의 Claude Code가 spawn, 내부용)
-caucus ctl [--sock <p> | --session <id>] [--id <id>] <method> [<params-json>]
+caucus ctl [--sock <p> | --session <id>] [--id <id>] [--caller <panel>] <method> [<params-json>]
                                     # 실행 중인 세션의 제어 소켓에 콜 1회 (§10.3).
                                     # --session 기본값은 CAUCUS_SESSION_ID, --sock이
-                                    # 우선. reply 줄을 stdout에 그대로 출력
+                                    # 우선. reply 줄을 stdout에 그대로 출력.
+                                    # A2A 메서드용으로 --caller를 `caller`에,
+                                    # `A2A-Version: 1.0`을 serviceParams에 싣는다 (§13.4)
 ```
 
 TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MCP 툴로 sub-agent
@@ -1468,9 +1917,14 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
 
 ### 10.3 제어 소켓 프로토콜
 
-제어 소켓(`$TMPDIR/caucus-<session 끝 10자>-ctl.sock`)은 연결당 콜 하나, reply 한
-줄의 줄 단위 JSON이다(`subscribe_events`만 reply 뒤에 이벤트 줄이 이어진다).
+제어 소켓(`$TMPDIR/caucus-<session 끝 10자>-ctl.sock`, 또는 `caucus --sock <path>`로 준 경로)은 연결당
+콜 하나, reply 한 줄의 줄 단위 JSON이다(`subscribe_events`만 reply 뒤에 이벤트 줄이 이어진다).
 `mcp-serve`·`caucus ctl`·임의 스크립트가 같은 형식을 쓴다.
+`--sock`은 클라이언트(빔라인 게이트)가 caucus를 띄우기 전에 설정에 경로를 적어 둘 수 있게 한다. 경로는
+절대 경로로 session record에 남아 `caucus resume`이 `--sock`을 다시 주지 않으면 같은 경로에, 주면 새
+경로에 묶는다. 경로를 고를 수 있으므로 묶을 때 그 자리에 있는 것은 caucus가 비정상 종료하며 남긴 소켓만
+지운다: 다른 caucus가 응답하는 소켓이나 소켓이 아닌 파일이면 거부한다(`clear_stale`). `caucus ctl
+--session`은 기본 경로를 계산하므로 `--sock`으로 띄운 세션에는 `caucus ctl --sock <path>`로 콜한다.
 
 ```
 → {"id":"a1","method":"read_panel","params":{"panel":"<id>","mode":"screen"}}
@@ -1479,24 +1933,63 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
 ```
 
 - `method`는 MCP 툴 이름, `params`는 그 툴의 인자 그대로다(없거나 `null`이면 인자
-  없음). 디코딩은 메인 프로세스 한 곳(`ControlRequest::from_call`)에서만 하므로 MCP
+  없음). 디코딩은 메인 프로세스 한 곳(`ControlRequest::from_control_call`)에서만 하므로 MCP
   툴과 다른 클라이언트의 스키마가 갈라지지 않는다. 실행은 MCP 콜과 같은
   `drain_control` → `execute_control` 경로다.
 - `id`는 필수 문자열이고 reply에 그대로 돌아온다. 콜로 읽히지 않는 줄이면 `id`를
   최대한 건져서, 못 건지면 `null`로 답한다.
 - `result.type`: `ok` / `panel`(`text`) / `spawned`(`panel`) / `panels`(`panels`) /
-  `subscribed`(`seq`, `panels`).
+  `subscribed`(`session_id`, `seq`, `panels`) / `a2a`(`response`).
+- A2A 메서드(`SendMessage` …)와 `task_update`는 같은 줄에 `caller`·`serviceParams`를 더 싣는다 — §13.4.
 - `error.code`: `invalid_request`(JSON 아님·한도 초과·`id` 없음·모르는 method·잘못된
   params — 아무것도 실행 안 됨), `failed`(실행했고 실패), `unavailable`(멀티플렉서
-  종료 중이라 답 없음), `events_lost`(아래 구독이 링보다 뒤처짐).
+  종료 중이라 답 없음), `events_lost`(아래 구독이 링보다 뒤처짐),
+  `condition_failed`(조건부 `send_keys`가 거부됨 — `state`·`role`을 함께 싣는다). A2A 오류 코드
+  (`task_not_found` …)는 §13.4.
+
+**paste 본문에는 ESC가 없다.** 패널에 쓰는 텍스트는 모두 `lane::step`의 `paste`를 지나고,
+bracketed paste로 감쌀 때 본문의 ESC는 보이는 `␛`(U+241B)로 쓴다. 보내는 쪽이 누구든 본문 안의
+`ESC[201~`로 paste를 일찍 닫고 나머지를 키 입력으로 넣을 수 없다. 키는 `send_key`·`ctrl_c`·
+`select_option`만 보낸다.
+
+**조건부 `send_keys`.** `if_state`(상태 이름 배열, 비면 안 됨)·`if_role`(문자열) 중
+하나라도 주면 그 패널이 `list_panels`의 `state`·`role`로 조건을 만족할 때만 쓴다.
+판정과 쓰기는 모든 패널 입력을 직렬화하는 이벤트 루프의 같은 `lane::step` 안에서
+일어나 사이에 패널이 바뀔 수 없다. 조건은 받아들일 때가 아니라 텍스트를 쓰는 때에
+한 번 판정한다(§7.11 입력 lane). 턴은 텍스트가 PTY에 실제로 쓰일 때 열린다 — 기다린
+send가 거부되면 열린 턴도 없다. bracketed paste에서 따로 보내는 제출 `\r`은 조건을
+다시 보지 않는다. paste를 쓴 화면과 지금 화면이 다를 때만 쥔다 — `\r`이 옵션을 고르기
+때문이다. 입력줄에 쓴 paste 위로 선택 메뉴가 뜨면 메뉴가 닫힐 때까지 얼마든 쥐고, 닫히면
+쓴다. 메뉴에 쓴 답이면 그 메뉴가 닫힌 뒤 2분(`ENTER_HOLD_LIMIT`)까지 쥐고, 시간이
+지나면 `\r`을 버리고 `failed`로 알린다(텍스트는 메뉴와 함께 사라졌다). caucus는 자기
+텍스트를 입력창에 남기지 않는다. `\r`이 빚진 동안 사용자가 그 줄에 `\r` 말고 다른 키를
+치거나 붙여 넣으면 그 줄은 통째로 사용자의 것이 되고, send는 제출되지 않은 것으로
+실패한다(`failed`; caucus 안에서는 `ControlResponse::Unsubmitted`). 그 paste가 연 턴은
+그 자리에서 닫히고(`TurnReconciled`), 그 paste가 무장한 watch는 — 패널이 이미 일하던 중이라 턴을
+열지 않았어도 — 거두며(`disarm_worker_watch`), marker 기록도 지운다 — 사용자가 나중에 그 줄을
+제출하면 submit hook이 그 marker를 이름 대도 기록이 없으니 사용자의 Work 턴이다.
+그 줄의 맨 `\r`은 누가 눌렀든 그 send의 Enter다. `ctrl_c`는 그 줄을 지우고 send를
+`failed`(interrupted)로 답한다. Enter 없는 send는 쓴 그대로 사용자에게 넘긴다. 쥔 `\r`
+뒤의 send는 기다린다. reply는 입력이 `\r`까지 다 쓰였을 때 `ok`, 텍스트를 쓰기 전에
+거부되면 그때의 상태로 `condition_failed`(아무것도 쓰지 않음)다. 패널이 사라지거나 종료하거나
+caucus가 종료하면 `failed`로 답한다.
+
+```
+→ {"id":"g1","method":"send_keys","params":{"panel":"<id>","text":"[gate] …","enter":true,
+    "if_state":["idle","working"],"if_role":"bl-main"}}
+← {"id":"g1","error":{"code":"condition_failed","message":"…","state":"awaiting_selection",
+    "role":"bl-main"}}
+```
 
 `subscribe_events`(params 없음)만 연결을 유지한다. MCP 툴이 아니라 제어 소켓에서만
 부를 수 있다. reply의 `panels`는 `list_panels` 행, `seq`는 그 행이 반영한 마지막
-이벤트 번호이고, 이후 `seq`가 그보다 큰 이벤트가 한 줄씩 온다.
+이벤트 번호이고, 이후 `seq`가 그보다 큰 이벤트가 한 줄씩 온다. `session_id`는 이 세션의
+id로, lane event의 `session_id`·shim의 `CAUCUS_SESSION_ID`와 같다 — 행에는 없으므로
+행을 세션과 묶으려는 클라이언트는 여기서 읽는다.
 
 ```
 → {"id":"s1","method":"subscribe_events"}
-← {"id":"s1","result":{"type":"subscribed","seq":4,"panels":[...]}}
+← {"id":"s1","result":{"type":"subscribed","session_id":"…","seq":4,"panels":[...]}}
 ← {"id":"s1","event":{"type":"panel_updated","seq":5,"panel":{...}}}
 ← {"id":"s1","event":{"type":"panel_removed","seq":6,"panel_id":"<id>"}}
 ← {"id":"s1","error":{"code":"events_lost","message":"..."}}
@@ -1513,6 +2006,31 @@ TUI 안에서 사용자는 main worker 패널과 대화하고, main worker가 MC
   없으므로 `events_lost` 에러 한 줄을 받고 연결이 닫힌다. 클라이언트는 다시 구독해
   새 snapshot에서 시작한다.
 - 클라이언트가 연결을 닫거나 write 쪽을 닫으면(half-close 포함) 구독이 끝난다.
+
+`subscribe_lane_events`(params 없음)도 연결을 유지하고 MCP 툴이 아니다. 행 최신값이
+아니라 이 세션이 persist하는 lane event(§8.2)를 하나씩 흘린다 — 감사 로그처럼 timeline
+전체가 필요한 클라이언트용이다.
+
+```
+→ {"id":"l1","method":"subscribe_lane_events"}
+← {"id":"l1","result":{"type":"ok"}}
+← {"id":"l1","event":{"session_id":"…","panel_id":"…","agent_id":"…","agent_name":"worker-1",
+    "role":"worker","index":3,"lane_event":{"kind":{"kind":"turn_completed"},"ts":"…"},
+    "transcript_path":"/…/conv.jsonl","host":"local"}}
+← {"id":"l1","error":{"code":"events_lost","message":"..."}}
+```
+
+- `index`는 그 agent timeline에서의 위치(`Started`가 0)로 agent마다 빈틈이 없다.
+  `lane_event`는 manifest JSON의 `lane_events` 항목과 같은 모양이다.
+- `transcript_path`는 그 event가 persist될 때 manifest가 알던 트랜스크립트 경로다.
+  `turn_completed`에서는 방금 끝난 턴의 트랜스크립트라, 클라이언트는 그때 스냅샷을 뜬다.
+- `host`는 패널이 도는 호스트(`list_hosts` 이름, 이 머신이면 `"local"`)이고
+  `transcript_path`는 그 호스트의 경로다. manifest가 패널을 설치할 때 PTY에서 받아
+  적어 둔다.
+- 구독 콜은 큐에 넣기 전에 lane bus를 구독하고 멀티플렉서는 `ok`로만 답한다(snapshot
+  없음). 구독 이전 event는 재생하지 않는다 — manifest JSON에 있다.
+- bus는 4096개(`BUS_CAPACITY`)다. 뒤처지면 `events_lost` 한 줄 뒤 연결이 닫히고,
+  클라이언트는 다시 구독한 뒤 agent별 다음 `index`부터 manifest JSON으로 메운다.
 
 ---
 
@@ -1675,35 +2193,41 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
 - **MUST NOT (정착 트리거)**: 턴을 **연 주체만** 그 턴을 닫는다. `poll_worker_watch`는 패널이
   `Working`을 벗어난 것만 보고 정착시키므로, 자기가 열지 않은 턴을 닫는 경로는 곧 오탐 latch다.
   두 경로가 이를 위반했다.
-- **MUST (미결 프롬프트 회계)**: 턴이 이미 열려 있는 패널에 프롬프트를 보내면 agent CLI가
+- **MUST (큐에 넣은 프롬프트)**: 턴이 이미 열려 있는 패널에 프롬프트를 보내면 agent CLI가
   **큐에 넣을 뿐** 턴을 시작하지 않는다 — `begin_turn`은 no-op, `arm_worker_watch`도 이미 감시
   중이라 no-op이므로 caucus에는 그 프롬프트의 흔적이 남지 않았다. 그래서 **앞선 턴의 Stop**이
   큐에 대기 중인 프롬프트의 경계로 오인되어, 패널이 `Idle`이 되고 watch가 앞 턴 출력을 latch해
   main에 배달했으며(오탐), 배달로 watch가 소멸해 **뒤 프롬프트의 진짜 결과는 영영 보고되지
-  않았다**. `outstanding_prompts`가 이를 닫는다: forward는 프롬프트를 실제로 제출하는
-  `note_prompt_delivered`(+ hook-reply 형제)만, reverse는 실제 턴 경계의
-  `consume_outstanding_prompt`만 수행한다. 잔량이 남으면 그 경계는 턴 사이가 아니라 **큐에 대기
-  중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시 다시 연다
-  (열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이 사라진다).
-- **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅(`close_local_command`)은
-  **caucus가 분류해 턴을 열지 않은 경우**(`local_commands_without_turn` 마커) 턴도 패널 상태도
-  건드리지 않는다. 그러지 않으면 compact 진행 중 도착해 CLI 큐에 대기 중인 프롬프트의 턴을
-  compact 완료가 닫아버리고, watch는 그 프롬프트가 하지도 않은 작업의 **직전 턴 출력**을
-  latch해 main에 배달한다(실제 발생한 오탐). 마커가 없는 패널은 사람이 직접 친 경우로,
-  분류가 불가능해 턴이 열려 있고 Stop 훅도 오지 않으므로 이 훅이 유일한 owner다.
+  않았다**. Hook 모드 패널(§7.11)에서는 Stop이 아직 받았다고 보고하지 않은 caucus
+  send(`sends`의 `Entered` 기록)가 이를 닫는다: 그것이 남으면 그 경계는 턴 사이가 아니라
+  **큐에 대기 중인 프롬프트 사이**이므로, 패널을 `Working`으로 유지하고 capture turn을 즉시
+  다시 연다(열린 턴이 없으면 `OutputCapture::push`가 바이트를 버려 뒤 프롬프트의 출력이
+  사라진다). Screen 모드 패널에는 턴을 닫는 hook이 없다: 턴은 화면이 쉬는 프롬프트를 보일
+  때까지 열려 있고(`poll_lost_turns`), 큐의 프롬프트를 도는 동안 화면은 쉬지 않는다.
+- **MUST NOT (로컬 커맨드)**: 로컬 슬래시 커맨드(`/compact`, `/clear`)의 lifecycle 훅
+  (`close_local_command`)은 턴도 패널 상태도 건드리지 않는다. Hook 모드 패널(§7.11)에서는
+  claude가 그 커맨드를 — 손으로 친 것이든 caucus가 보낸 것이든 — 제출하지 않아 열린 턴이
+  없으므로 완료(`LocalCommandCompleted`)만 기록한다. Screen 모드 패널에서는 아무것도 하지
+  않는다. 훅이 턴을 닫으면 compact 진행 중
+  도착해 CLI 큐에 대기 중인 프롬프트의 턴을 compact 완료가 닫아버리고, watch는 그 프롬프트가
+  하지도 않은 작업의 **직전 턴 출력**을 latch해 main에 배달한다(실제 발생한 오탐).
 - **Enforcement**: `WorkerWatch.settled` / `.captured`는 private 필드이고 `poll_worker_watch`만
   쓴다. `watch_ready`는 latch(`settled`)와 정체 경보 시계(`stall`)만 읽고 `self.panels`의 상태로
   재판정하지 않는다(gone 판정 제외). `stall`은 `poll_worker_watch`(패널 grid generation이 바뀌면
   재무장), `after_handoff`(경보를 넘기면 `Alarmed`), `queue_tasks`의 `fallback_secs`(창 재설정)만
-  쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. `local_commands_without_turn`은 분류 지점(`send_keys`)에서만 삽입되고
-  `close_local_command`에서만 소비된다. `outstanding_prompts`의 증가는
-  `note_prompt_outstanding`, 감소는 `consume_outstanding_prompt` 단 하나씩이며, 두 맵 모두
-  `detach_panel`에서 패널과 함께 사라진다.
+  쓴다 — 그래서 화면이 움직이는 패널은 경보가 없고, 한 번의 침묵에는 경보가 한 번뿐이다. lane의
+  로컬 커맨드 표시는 `step`만 바꾼다: hook 모드 패널에 hook이 닫는 로컬 커맨드를 제출한
+  `\r`을 쓸 때 켜고, 그 `\r` 뒤에 발화한 `Event::Hook`(그 claude의 아무 hook —
+  `Multiplexer::hook_came`), 쓰인 Esc·Ctrl-C, `COMMAND_LIMIT`, 패널을 잃은 것에 끈다.
+  Hook 모드 패널의 `\r`은 `apply_write`에서 턴을 열지 않는다. `sends` 기록은 paste가 만들고,
+  그것을 받았다고 보고한 Stop, 대화의 변경, `reconcile_lost_turn`만 지우며, `detach_panel`에서
+  패널과 함께 사라진다.
 - **Tests**: latch 후 패널을 다시 `Working`으로 깨워도 watch가 미정착으로 돌아가지 않고 기여가
   남는지; latch 후 도착한 `Stop` 훅이 리포트의 `last_message`를 덮지 못하는지; 정체 경보가 와도 backlog가
-  유지되고 다음 idle에 급여되는지. 미결 카운트의 경계마다 한 케이스씩 — 잔량
-  `> 0`(첫 Stop은 정착시키지 않고 capture turn을 다시 연다)과 `== 0`(큐 프롬프트 자신의 Stop이
-  정착시킨다); 손으로 친 `/compact`의 close가 자기 프롬프트를 소비해 카운트가 0으로 돌아오는지.
+  유지되고 다음 idle에 급여되는지. Stop이 보고하지 않은 send의 경계마다 한 케이스씩 — 남은
+  것이 있을 때(첫 Stop은 정착시키지 않고 capture turn을 다시 연다)와 없을 때(큐 프롬프트 자신의
+  Stop이 정착시킨다); Hook 모드 claude에 손으로 친 `/compact`가 턴을 열지 않고 그 `PostCompact`가
+  완료를 기록하는지.
 
 ### Invariant I-10: 감시 중인 각 워커는 정확히 한 번 배달된다 (push, pull 또는 hook-reply)
 - **배리어 없음(streaming)**: watch는 패널 하나짜리다. 한 워커가 정착(I-9로 latch)하는 즉시
@@ -1734,11 +2258,29 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
   보이게 해, poll 안에서 일어나는 백로그 급여(`note_prompt_delivered` 재진입)가 같은 패널에
   두 번째 watch를 무장하지 못하게 한다. 사라진(gone) 패널은 `retire_gone_round_panels`가 조용히
   watch를 버려 영원히 남지 않게 한다.
+
+### Invariant I-11: Task 상태는 caucus 하나가 쓴다
+- **Owner**: `a2a::store::TaskStore` — `Multiplexer`가 하나만 갖는다(§13).
+- **MUST**: Task 생성·상태 전이·메시지 추가·Artifact 추가·패널 id 이전은 `TaskStore` 메서드로만
+  한다. 메서드는 디스크에 먼저 쓰고, 성공한 뒤에만 메모리를 바꾸며, 바뀐 것을 A2A
+  `StreamResponse` 목록으로 돌려준다. 그 목록을 이벤트 피드에 내고 전달·task watch를 무장하는
+  것은 `Multiplexer::apply_task_delta` 하나다.
+- **MUST NOT**: 끝난 Task(COMPLETED·FAILED·CANCELED·REJECTED)를 바꾸지 않는다. 맡은 패널이 아닌
+  주체의 상태 보고, 맡긴 쪽·사용자가 아닌 주체의 취소·이어지는 메시지를 받지 않는다. 패널의
+  화면이나 마지막 메시지를 Task 결과로 쓰지 않는다.
+- **Enforcement**: 저장소 항목은 `Open`/`Closed` 두 타입이고 상태를 바꾸는 메서드는 `Open`에만
+  있다. 끝난 상태로 가는 전이는 `Open`을 소비해 `Closed`를 만든다 — `Closed`에는 바꾸는 메서드가
+  없다. 맡은 패널의 보고 타입(`Report`)에는 SUBMITTED·CANCELED가 없다: SUBMITTED는 생성자만,
+  CANCELED는 `cancel`만 만든다. 필드는 `a2a::store` 밖에서 private이고 밖으로는 A2A `Task` 복사본만
+  나간다.
+- **Tests**: 합법 전이 전부와 불법 전이(끝난 Task에 보고·메시지·취소, 다른 패널의 보고, 맡은
+  패널의 취소) 거부; 디스크 쓰기 실패 시 상태 불변; 다시 읽은 저장소에서 같은 전이가 같은 답.
+
 ### 스코프 안에 들어 있는 것 (v0 + v1)
 - caucus 멀티플렉서 TUI — 풀스크린, 패널별 PTY(`portable-pty`), `vte` 기반 grid, `ratatui` 렌더
 - 패널 동적 spawn / kill + 레이아웃 reflow
 - 입력 라우팅 — focus 패널 전환, `Enter` / `Ctrl-C` / 임의 키, 완전 양방향 인터랙티브 입력(로그인·OAuth 흐름 포함)
-- main worker용 MCP 서버 — 16개 툴: `send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait`
+- main worker용 MCP 서버 — 21개 툴: `send_keys` / `send_key` / `broadcast` / `ctrl_c` / `read_panel` / `spawn_role` / `kill_panel` / `restart_panel` / `list_panels` / `list_hosts` / `queue_tasks` / `collect_workers` / `stop_watching` / `read_menu` / `select_option` / `wait` / `delegate` / `task_reply` / `task_cancel` / `task_get` / `task_list`
 - 레이아웃 제어 — `Ctrl-A` 프리픽스 키맵, 4종 레이아웃 모드 순환, transcript 오버레이 + 스크롤백 페이저(§9.2)
 - 세션 영속화 & resume — `session.json` 레코드, `caucus sessions` / `caucus resume`(§3.1)
 - agent 백엔드 다중화 — `claude` / `codex`, role별 `model`·`agent_cli` override, main worker 자체 판단 지정
@@ -1761,3 +2303,333 @@ main worker → (자기 MCP 툴박스로) Notion / kodex 동기화 — caucus �
 - **범용 멀티플렉서(tmux / zellij)의 대체가 아님.** 일반 터미널 멀티플렉싱이 필요하면 그쪽을 그대로 씀.
 - **dmux의 대체가 아님.** dmux의 "사람이 멀티 agent 병렬 운영" 모델이 필요하면 dmux 그대로 씀.
 
+
+---
+
+## 13. A2A — 패널 사이의 일 맡기기 (Agent2Agent v1.0)
+
+패널끼리 일을 맡기고 진행 상태와 결과를 돌려받는 정본 경로는 A2A Task다(A2A v1.0.1 사양,
+`specification/a2a.proto`). caucus가 Task 저장·상태 전이·전달의 단일 owner다(I-11). 패널의 화면이나
+마지막 메시지는 Task 결과가 아니다 — 결과는 맡은 패널이 보고한 Artifact다. 키 입력(`send_keys`)은
+깨우기 알림과 사람의 관찰·개입에 남는다.
+
+### 13.1 데이터 모델 (caucus가 쓰는 A2A)
+
+JSON은 ProtoJSON이다: camelCase 필드, enum은 proto 이름 문자열(`TASK_STATE_WORKING`), 타임스탬프는
+UTC ISO 8601 밀리초(`2026-12-14T09:00:00.000Z`).
+
+- **Task** `{id, contextId, status, artifacts?, history?}`. `id`·`contextId`는 caucus가 만든 UUID v4다
+  (OS 난수 122비트 — 추측할 수 없다). 새 Task의 메시지에 `contextId`가 있으면 그대로 쓴다. `taskId`와
+  그 Task의 것이 아닌 `contextId`를 함께 주면 거부한다(§3.4.3). `metadata`는 쓰지 않는다.
+- **TaskStatus** `{state, message?, timestamp}`. `message`는 맡은 패널이 보고한 한 줄(질문, 실패
+  이유, 진행 상황)이고 `role: ROLE_AGENT`다.
+- **TaskState**. 열린 상태: `SUBMITTED`·`WORKING`·`INPUT_REQUIRED`·`AUTH_REQUIRED`. 끝난 상태:
+  `COMPLETED`·`FAILED`·`CANCELED`·`REJECTED`. `UNSPECIFIED`는 쓰지 않는다.
+- **Message** `{messageId, role, parts, taskId?, contextId?, referenceTaskIds?}`. 맡긴 쪽 메시지는
+  `ROLE_USER`만 받는다. `history`에는 맡긴 쪽 메시지와 맡은 패널의 상태 메시지가 순서대로 남는다.
+- **Part**. 메시지는 `text`, `data`(JSON 값), `url`을 받는다. 패널은 터미널이라 `raw` 바이트는 넣을
+  수 없다(`content_type_not_supported`). Artifact의 Part는 `text`이고, 파일에서 왔으면 `filename`과
+  `mediaType`이 붙는다.
+- **Artifact** `{artifactId, name?, parts}`. `artifactId`는 caucus가 만든다.
+
+### 13.2 상태 전이와 호출자
+
+```
+SUBMITTED ──► WORKING ⇄ INPUT_REQUIRED / AUTH_REQUIRED          (맡은 패널이 보고)
+열린 상태 ──► COMPLETED / FAILED / REJECTED                     (맡은 패널이 보고)
+INPUT_REQUIRED ──► WORKING                                      (맡긴 쪽·사용자의 답장)
+열린 상태 ──► CANCELED                                          (맡긴 쪽·사용자)
+열린 상태 ──► FAILED                                 (caucus: 맡은 패널이 kill되거나 되살지 못함)
+```
+
+| 주체 | 연산 | 결과 |
+|---|---|---|
+| 누구든 | 새 Task (`SendMessage`, `taskId` 없음) | SUBMITTED. 호출자가 맡긴 쪽(delegator)이 된다. 자기 자신에게는 못 맡긴다 |
+| 맡은 패널 | `task_update` | 열린 상태에서 WORKING·INPUT_REQUIRED·AUTH_REQUIRED·COMPLETED·FAILED·REJECTED로. 같은 열린 상태를 다시 보고하면 진행 메시지다 |
+| 맡긴 쪽·사용자 | 이어지는 메시지 (`SendMessage`, `taskId`) | INPUT_REQUIRED는 WORKING으로. 다른 열린 상태는 그대로 두고 메시지만 전달 |
+| 맡긴 쪽·사용자 | `CancelTask` | CANCELED |
+| caucus | 맡은 패널이 kill됨, restart·resume에서 되살지 못함 | FAILED, 상태 메시지 `caucus: <이유>` |
+
+끝난 상태는 최종이고, 불법 전이는 API 모양이 막는다(I-11의 `Open`/`Closed`, `Report`).
+
+AUTH_REQUIRED는 이어지는 메시지로 풀리지 않는다: 승인이 대화 밖에서 오는 상태이고, 맡은 패널(또는 그
+도구 채널)이 WORKING을 보고해 푼다. 빔라인 게이트가 이것에 기댄다 — 승인 카드가 뜨면 그 패널로
+`auth_required`("승인 대기")를 보고하고 카드가 닫히면 `working`을 보고하므로, 맡긴 쪽의 답장이 승인 전에
+Task를 WORKING으로 돌리면 안 된다. 그 사이 Task는 정착 상태라 리마인더도 바쁨도 없다.
+
+**호출자.** 제어 소켓에서 호출자는 주장이다 — 신호 소켓의 `CAUCUS_PANEL_ID`와 같은 신뢰 수준이고,
+경계는 소켓에 닿을 수 있느냐다. 콜 줄의 `caller`(패널 id)가 있으면 그 패널, 없으면 사용자다.
+
+**정착(settle).** 중단 상태(INPUT_REQUIRED·AUTH_REQUIRED)와 끝난 상태를 정착이라 한다 — 맡긴 쪽이
+무언가 하거나 알아야 하는 상태로, blocking `SendMessage`가 돌아오는 상태(§3.2.2)와 같다.
+
+### 13.3 저장
+
+Task마다 `<session_root>/tasks/<task id>.json` 하나: A2A Task에 caucus 필드(`tenant` = 맡은 패널,
+`tenantRole` = 만들 때 그 패널의 role — 패널이 사라진 뒤에도 보고가 그 이름으로 간다,
+`delegator` = 패널 id 또는 `user`, 전달·리마인더 표시, 생성 번호 `createdSeq`)를 더한 것이다. 생성 번호는
+store가 만든 앞선 모든 Task보다 하나 크다: ms 단위인 `created_at`과 무작위 id로는 같은 ms에 만든 두
+Task의 순서를 가르지 못하므로, 지시·리마인더·보고는 이 번호로 순서를 정한다. 바꿀 때마다 임시 파일 +
+rename으로 먼저 쓰고 성공한 뒤에만 메모리를 바꾼다 — 쓰기가 실패하면 그 호출은 `failed`로 답하고
+상태는 그대로다. 예외는 이미 일어난 일의 표시(전달, 보고, 리마인더)다: 쓰기가 실패해도 메모리는 받아서
+같은 프로세스에서 같은 envelope을 다시 치지 않고, 파일은 그 Task의 다음 쓰기에서 따라잡는다(그 전에
+죽으면 한 번 더 갈 뿐이다). `caucus resume`은 이 디렉터리를 읽어 Task를 되살린다.
+
+패널 id는 resume과 `restart_panel`에서 바뀐다. session record의 패널 항목에 이전 패널 id를 남기고,
+resume은 패널을 다시 띄운 뒤 Task의 `tenant`·`delegator`를 새 id로 옮긴다. `restart_panel`도 같다.
+새 패널이 이전 대화를 잇지 못하면(이을 대화 id가 없어 새 대화로 뜨면) 맡은 열린 Task의 지시를 하나도
+보지 못한 것이므로, 전달·리마인더 기록을 0으로 돌려 지시를 다시 보낸다. 옮길 때 이전 패널에 타이핑
+중이던 envelope은 버린다 — 그 send의 답은 이전 패널에 관한 것이라 새 패널의 Task에 표시하지 않고,
+지시나 보고는 새 패널에 다시 간다.
+kill된 패널, 에이전트가 스스로 끝나 `Exited`가 된 패널, 또는 restart·resume에서 다시 뜨지 못한 패널에
+맡겨진 열린 Task는 FAILED가 된다 — 맡긴
+쪽이 영원히 기다리지 않게. 그 패널이 맡긴 열린 Task는 caucus가 CANCELED로 닫고, 그 Task를 본 맡은
+패널에는 취소 envelope(`from caucus`)이 간다. 그 패널에게 빚진 보고는 읽을 쪽이 없으므로 표시하고
+끝낸다. 한 주인이 셋을 한다(`TaskStore::close_tasks_of`). 세션 종료(shutdown)는 Task를 그대로 둔다.
+`Exited` 패널의 Task를 열어 두면 아무도 하지도 보고하지도 않는데 맡긴 쪽은 바쁜 채로 남아(리마인더가
+멈추고 blocking 호출이 끝나지 않는다), `restart_panel`로 되살린 패널은 그 Task를 다시 받지 않는다 —
+맡긴 쪽이 FAILED 보고를 받고 다시 맡긴다. resume은 로컬 패널을 모두 되살린 뒤,
+열린 Task가 가리키는 패널 중 화면에도 없고 아직 돌아올 sub-host 패널도 아닌 것의 Task를 같은 주인으로
+닫는다(`close_orphaned_tasks`). 재바인딩(resume, `restart_panel`, sub-host 복원)은 언제나 Task 파일을
+먼저 쓰고 session record를 나중에 쓰므로, 그 사이에 caucus가 죽으면 Task는 새 id를, record는 옛 id를
+가리킨다. 그래서 재바인딩은 Task를 옮기기 전에 `(옛 id, 새 id)`를 `tasks/rebinds`에 적고, session record가
+쓰이면 그 기록을 지운다(`confirm_rebinds`). resume은 패널을 되살리기 전에 남은 기록을 새 것부터 거꾸로
+보며, record가 새 id를 이미 적고 있지 않은 것만 Task를 옛 id로 되돌린다(`undo_unconfirmed_rebinds`) — 그
+사이 새 id로 만들어진 Task까지. record는 썼는데 기록을 지우기 전에 죽었으면 record가 새 id를 적고 있으므로
+건드리지 않는다. 그래서 Task는 record가 적은 id를 가리키고, 이어지는 resume이 거기서 다시 옮긴다. 기록은
+다음 record 쓰기 때 지운다. 끊긴 resume을 다시 하면 Task를 되찾는다. 다만 `Exited` 패널은 그 id로 다시 돌지
+않으므로(재시작은 Task가 옮겨 가는 새 패널이다) envelope을 보내지 않고 새 Task도 받지 않는다 —
+화면에 없는 패널과 같다(`takes_envelopes`). 새 Task도, 열린 Task에 이어지는 메시지도
+`invalid_request`("has exited", 화면에 없으면 "is not on screen")로 거부된다(`takes_work`) — 아무것도 닿지
+않고, blocking 호출은 재시작이나 kill까지 기다리게 되므로.
+
+### 13.4 바인딩: 제어 소켓 위의 A2A
+
+custom binding이고 URI는 `urn:caucus:a2a:control-socket:v1`이다(§5.8). TCP는 열지 않는다. §9 JSON-RPC
+바인딩(HTTP + SSE)이 아니라, 그 메서드 이름과 데이터 모델을 제어 소켓의 줄 단위 JSON(§10.3)에 올린
+것이다: 연결당 콜 하나, reply 한 줄, 스트림 메서드는 reply 뒤에 이벤트 줄. 디코딩은 다른 제어 콜과 같은
+`ControlRequest::from_control_call` 한 곳이다.
+
+```
+→ {"id":"g1","method":"SendMessage","caller":"<panel id>","serviceParams":{"A2A-Version":"1.0"},
+   "params":{"tenant":"<맡을 panel id>",
+             "message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"text":"…"}]},
+             "configuration":{"returnImmediately":true}}}
+← {"id":"g1","result":{"type":"a2a","response":{"task":{"id":"…","contextId":"…",
+     "status":{"state":"TASK_STATE_SUBMITTED","timestamp":"…"}}}}}
+← {"id":"g1","error":{"code":"task_not_found","message":"…"}}
+```
+
+- `caller` — 호출 주체 패널 id, 없으면 사용자. A2A 메서드와 `task_update`만 읽는다.
+- `serviceParams` — §3.2.6 서비스 파라미터, 키는 대소문자를 가리지 않는다. A2A 메서드에는
+  `A2A-Version`이 필수이고 `1.0`만 받는다. 비어 있으면 0.3으로 읽어야 하므로(§3.6.2)
+  `version_not_supported`다. 버전을 알아내는 `GetAgentCard`와 caucus 자체 콜 `task_update`는 받지
+  않는다.
+- `params` — 그 메서드의 A2A 요청 메시지 그대로. `tenant`는 대상 패널 id다.
+- `result` — `{"type":"a2a","response":<그 메서드의 A2A 응답 메시지>}`.
+
+| 메서드 | params → response | 동작 |
+|---|---|---|
+| `SendMessage` | `SendMessageRequest` → `SendMessageResponse` (`{"task":…}`) | `message.taskId`가 없으면 새 Task(`tenant` 필수, 호출 패널 자신이면 `unsupported_operation`), 있으면 이어지는 메시지. `returnImmediately`가 false(기본)면 Task가 정착할 때까지 reply를 붙잡는다. `historyLength` 적용 |
+| `SendStreamingMessage` | 같은 요청 → 첫 줄 `StreamResponse{task}` | 이후 `SubscribeToTask`와 같은 스트림 |
+| `GetTask` | `GetTaskRequest` → `Task` | `tenant`를 주면 맡은 패널과 같아야 한다 |
+| `ListTasks` | `ListTasksRequest` → `ListTasksResponse` | `tenant` = 맡은 패널 필터, `contextId`·`status`·`statusTimestampAfter` 필터. 상태 시각 내림차순, `pageSize` 1–100(기본 50), 커서 `pageToken`(마지막 페이지면 `nextPageToken: ""`), `includeArtifacts` 기본 false(그때 `artifacts` 필드 없음) |
+| `CancelTask` | `CancelTaskRequest` → `Task` | 맡긴 쪽·사용자만. 끝난 Task면 `task_not_cancelable` |
+| `SubscribeToTask` | `SubscribeToTaskRequest` → 첫 줄 `StreamResponse{task}` | 이후 `{"id":…,"event":<StreamResponse>}` 줄(`statusUpdate`·`artifactUpdate`). 끝난 상태의 `statusUpdate` 뒤에 연결을 닫는다. 끝난 Task면 `unsupported_operation` |
+| `GetAgentCard` | `{"tenant":…}` → `AgentCard` | 이 바인딩의 발견 방법(well-known URI 대신, §8.2). A2A 코어 메서드가 아니다. `tenant`이 이 세션의 패널이면 지금 일을 받지 못해도(종료, 보고할 수 없는 role) 카드를 준다 |
+| `GetExtendedAgentCard` | | `unsupported_operation` (`extendedAgentCard: false`) |
+| push 설정 4종 | | `push_notification_not_supported` |
+
+스트림은 패널 이벤트와 같은 링(`EVENT_RING`)을 쓰고, 뒤처지면 `events_lost` 한 줄 뒤 닫힌다.
+
+**맡은 패널의 보고 — `task_update` (A2A 밖).** A2A에는 서버 안의 에이전트가 자기 Task 상태를 쓰는
+연산이 없다. caucus에서는 이것이 맡은 패널의 몫이다:
+
+```
+→ {"id":"u1","method":"task_update","caller":"<맡은 panel id>",
+   "params":{"task":"<id>","state":"TASK_STATE_COMPLETED","text":"한 줄 상태",
+             "artifacts":[{"name":"report.md",
+               "parts":[{"text":"…","filename":"report.md","mediaType":"text/markdown"}]}]}}
+← {"id":"u1","result":{"type":"a2a","response":<Task>}}
+```
+
+`state`는 WORKING·INPUT_REQUIRED·AUTH_REQUIRED·COMPLETED·FAILED·REJECTED 중 하나다. `caller`가 그
+Task의 맡은 패널이 아니면 `permission_denied`. 패널의 도구 통로인 게이트가 그 패널 id로 보낸다.
+`caucus task update`(13.7)는 같은 params(`a2a::store::ReportParams`)를 signal 소켓으로 보낸다. 둘 다
+`ReportParams::decode` 하나로 풀고 `Multiplexer::report_task` 하나로 적용한다.
+
+**오류 매핑** (§5.4):
+
+| A2A 오류 | `error.code` |
+|---|---|
+| TaskNotFoundError | `task_not_found` |
+| TaskNotCancelableError | `task_not_cancelable` |
+| PushNotificationNotSupportedError | `push_notification_not_supported` |
+| UnsupportedOperationError (끝난 Task에 메시지·구독, 확장 카드, 자기 패널에 위임, 보고할 수 없는 role에 위임) | `unsupported_operation` |
+| ContentTypeNotSupportedError (`raw` part) | `content_type_not_supported` |
+| VersionNotSupportedError | `version_not_supported` |
+| 권한 오류 (맡은 패널이 아닌 보고, 맡긴 쪽·사용자가 아닌 취소·답장) | `permission_denied` |
+| JSON-RPC -32600 / -32601 / -32602 (모르는 메서드, 잘못된 params, 없는 `tenant` 패널) | `invalid_request` |
+| JSON-RPC -32603 (Task 파일 쓰기 실패) | `failed` |
+
+InvalidAgentResponseError·ExtendedAgentCardNotConfiguredError·ExtensionSupportRequiredError는 caucus가
+내지 않는다.
+
+**자기 패널에 위임.** 새 Task의 `tenant`가 호출 패널(`caller`, main의 `delegate`면 main) 자신이면
+UnsupportedOperationError(`unsupported_operation`)다 — 요청은 모양이 맞고 `tenant`도 살아 있는 패널이지만,
+caucus가 지원하지 않는 "요청의 한 측면"(A2A §3.3.2)이다. 맡긴 쪽과 맡은 쪽이 같으면 보고가 자기에게
+돌아오고 리마인더가 자기 위임을 재촉하므로, 그 일은 그 턴에 하거나 다른 패널에 맡긴다. 판정은 Task를
+만드는 단 한 곳 `TaskStore::create`(`TaskError::SelfDelegation`)이고 거부는 아무것도 쓰지 않는다 —
+blocking·streaming `SendMessage`와 `delegate`가 같은 답을 받는다. 사용자(`caller` 없음)는 패널이 아니므로
+해당하지 않는다.
+
+**보고할 수 없는 role에 위임.** `reports_via = "shell"` role의 `tools`가 Bash를 빼면 그 패널은 `caucus task
+update`를 실행할 수 없어 Task를 영영 보고하지 못한다(plan mode나 `allowed_tools`는 Bash를 막지 못한다 —
+모든 패널이 `--dangerously-skip-permissions`로 돈다). 그런 패널에 새 Task나 이어지는 메시지를 보내면
+`unsupported_operation`이다(`takes_work`, `RoleSpec::can_report_tasks`). Task를 받지 않는 그런 role은 그대로
+쓸 수 있으므로 로드 때 거부하지 않는다. Task를 맡기려면 role에 Bash를 주거나 `reports_via = "tool:<이름>"`을
+쓴다.
+
+### 13.5 Agent Card
+
+패널마다 하나이고 `GetAgentCard {tenant}`로 읽는다:
+
+```json
+{"name":"worker-1","description":"worker: <role description>","version":"<caucus 버전>",
+ "supportedInterfaces":[{"url":"unix:///tmp/caucus-…-ctl.sock",
+   "protocolBinding":"urn:caucus:a2a:control-socket:v1","tenant":"<panel id>","protocolVersion":"1.0"}],
+ "capabilities":{"streaming":true,"pushNotifications":false,"extendedAgentCard":false},
+ "defaultInputModes":["text/plain","application/json"],"defaultOutputModes":["text/plain"],
+ "skills":[{"id":"worker","name":"worker","description":"<role description>","tags":["worker"]}]}
+```
+
+`skills`는 roles.toml에서 그 역할의 `skills`(`[[roles.<r>.skills]]` — `id`·`name`·`description`·
+`tags`·`examples`)이고, 없으면 역할 이름 하나짜리 기본 skill이다. 실행 중에 등록하는 API는 없다 —
+skills는 역할 정의와 함께 roles.toml에 둔다.
+
+### 13.6 이벤트 (`subscribe_events`)
+
+Task가 바뀌면 그 순간 `subscribe_events` 피드에 한 줄이 나간다. 패널 행과 같은 `seq` 수열이지만, 행처럼
+최신값으로 합치지 않고 변화마다 하나다:
+
+```
+← {"id":"s1","event":{"type":"task","seq":12,"tenant":"<맡은 panel>","by":"<panel id>|user|caucus",
+    "update":{"task":{…}}}}                                              새 Task (history 포함)
+← {…"update":{"message":{…}}}                                            이어지는 메시지
+← {…"update":{"statusUpdate":{"taskId":"…","contextId":"…","status":{…}}}}
+← {…"update":{"artifactUpdate":{"taskId":"…","contextId":"…","artifact":{…},"lastChunk":true}}}
+```
+
+`update`는 A2A `StreamResponse`이고 `by`는 그 변화를 일으킨 주체다(`caucus`는 kill·되살리기 실패 처리). 디스크에
+쓰인 변화만 나간다. 구독 전 변화는 재생하지 않는다: 다시 붙는 구독자는 먼저 구독하고 그다음
+`ListTasks{statusTimestampAfter}`로 놓친 Task를 읽는다.
+
+리마인더(13.7)는 상태 전이가 아니므로 맡은 패널의 lane event `task_reminded {task}`로 남는다
+(`subscribe_lane_events`).
+
+### 13.7 전달과 깨우기
+
+**envelope.** 새 Task, 이어지는 메시지, 취소는 맡은 패널에 `[task <id> from <보낸 쪽 role | user>]
+<text>`로 들어간다. text는 Part를 이어 붙인 것이다(`data`는 JSON, `url`은 `<url>`). 본문 안의
+`[task `는 `\[task `로 바꾼다 — envelope 모양을 caucus 하나가 정하므로 escape도 caucus가 하고, 보내는
+쪽은 escape하지 않는다. 보낸 쪽 이름과 본문의 제어 문자(C0 중 `\n`·`\t` 말고 전부, DEL, C1)와 서식
+문자 전부(Unicode 일반 범주 Cf — U+200B–200F, U+202A–202E, U+2066–2069, U+FEFF, U+061C, U+2060–2064,
+U+00AD, 태그 문자 U+E0001·U+E0020–E007F 등), 줄·문단 구분자(Zl·Zp, U+2028·U+2029)는 `\u{1b}`처럼
+보이는 escape로 쓴다(`runtime::visible::visible`, Unicode 15.0 기준). 알려진 악용 문자 목록이 아니라
+범주 하나로 정한다. 받는 쪽은 보낸 것을 보고, 그중 어느 것도 동작하지 않는다.
+정착 보고도 envelope이라 같은 규칙을 타지만 머리가 다르다: `[task <id> report from <맡은 패널 role>]`.
+Task를 받기도 하고 맡기기도 하는 패널(main, 위임하는 빔라인 패널)이 보고를 자기에게 온 일로 읽지 않게,
+두 머리는 모양으로 갈린다. caucus가 main에 넣는 다른 글 — 워커 배달(push·pull·hook
+reply 공용), question notice, broadcast 실패 notice, blocked-prompt notice, stranded nudge, resume notice — 도 조립하는 자리에서
+같은 함수를 지난다. `[task ` escape도 그 함수(`visible`) 안에 있으므로, 워커의 마지막 메시지나 질문이
+`[task … report from …]` 줄을 지어내도 main에는 `\[task `로 보인다. 읽는 쪽에게 같은 머리로 보이는
+변형도 escape한다: `[` 뒤에 공백(탭·NBSP 포함)이 얼마든 오고 대소문자 상관없이 `task`가 오면 그 `[`를
+`\[`로 쓴다. 보내기는 조건부 send(§10.3) `if_state=[idle, working]`다: chooser가 떠 있으면
+거부되고 다음 tick에 다시 시도한다. 사용자가 `\r` 전에 그 줄을 가져가 제출되지 않은 지시
+envelope(`Unsubmitted`)은 다시 치지 않는다 — 그 줄은 사용자 것이 되어 사용자가 직접 제출할 수 있으므로,
+다시 치면 두 번 전달될 수 있다. 그것이 Task의 첫 지시면 caucus가 그 Task를 "the user took its
+line; not delivered"로 실패시키고(`TaskStore::fail_undelivered`), 맡긴 패널은 그 실패 보고를
+받는다. 이어지는 메시지면 Task는 그대로 두고 그 메시지를 전달된 것으로 넘기며, 맡긴 패널에만
+전달되지 않았다고 알린다(`[task … from caucus]`). main에는 다른 caucus→main push처럼 `main_deliverable`(idle, 사람이
+입력 중이 아님)일 때만 보낸다. 패널마다 한 번에 하나씩, 생긴 순서대로 보낸다. 지시(새 Task, 이어지는
+메시지)와 정착 보고, 리마인더는 send가 쓰인 뒤에야 전달로 기록되고(Task 파일), 알림 큐(취소,
+리마인더)는 메모리에만 있다 — 세션 재시작으로 잃은 취소는 Task 자체가 다시 말해 주고(닫힌 Task에 대한
+보고는 거부된다), 잃은 리마인더는 기록되지 않았으므로 다음 Stop에 다시 간다. send가 쓰이지 않은 알림은
+(거부든 오류든) 큐 맨 앞으로 돌아가 다시 간다. 알림은 패널이 envelope을
+받을 수 없는 동안 기다리고, `restart_panel`·resume으로 Task가 새 id로 옮겨 가면 함께 옮겨 간다(타이핑
+중이던 알림도). 새 대화로 뜬 패널에는 버린다 — 알림이 말하는 Task를 본 적이 없다. 영영 사라진 패널의
+알림도 버린다(`close_tasks_of`). 한 패널에는 지시, 정착 보고,
+알림 순으로 보낸다. 취소 알림은 맡은 패널이 그 Task를 받은 적이 있을 때만 간다.
+
+지시와 알림(취소, 리마인더, 거부)은 패널 watch(§4)를 무장하지 않는다. 패널이 맡은 Task에 관한
+것이고 그 결과는 Task로 돌아오므로, 같은 턴의 화면 텍스트까지 main에 배달하면 같은 일이 두 번, 다른
+모양으로 보고된다. 정착 보고는 맡긴 패널 자신의 일을 잇는 턴을 연다: 그 패널이 정착하지 않은 Task를
+맡고 있으면 결과가 그 Task로 돌아오므로 무장하지 않고, 아니면(키로 일을 받고 그중 일부를 위임한 패널)
+보통의 일이므로 무장한다 — 그 패널의 최종 결과가 main에 닿게. 거꾸로, 키로 받은 일을 watch가 아직
+지켜보는 패널에는 어떤 envelope(지시, 정착 보고, 알림)도 보내지 않고 그 일이 배달될 때까지 기다린다
+(`envelope_ready`): 그 사이 들어간 envelope의 턴이 지켜보던 턴 안에서 열리면 그 결과가 watch 배달로도
+main에 가서, Task의 일이 두 번 보고된다. 턴·`Working`·미결 프롬프트
+회계(I-9)는 다른 프롬프트와 같다.
+
+**계약.** 모든 패널의 시스템 프롬프트에 task contract(`role::prompt::task_contract`)가 붙는다: `[task …]`
+메시지를 받으면 보고하고, 마지막 메시지는 결과가 아니다. main도 받는다 — 다른 sub-agent 계약은 받지 않지만
+Task는 맡는다(빔라인 게이트의 뿌리 Task가 bl-main에 간다).
+보고하는 길은 role의 `reports_via`(§6)가 정한다: `shell`이면 아래 명령, `tool:<name>`이면 그
+도구(task id, 상태, 한 줄 text, Artifact). 리마인더 문구(`role::prompt::task_reminder`)도 같은
+값을 따른다. ad-hoc role은 `worker` 프리셋의 값을 쓴다.
+
+```
+caucus task update <id> --state working|input-required|auth-required|completed|failed|rejected
+    [--text <한 줄>] [--artifact <텍스트>]... [--artifact-file <경로>]...
+```
+
+이 명령은 `caucus signal note`와 같은 통로로 간다: `CAUCUS_SOCK`의 signal 소켓에 한 줄
+`{"session_id","panel_id","ts","report":<task_update params>}`(`signal::TaskReportSignal`)을 쓴다. 서브호스트
+패널의 `CAUCUS_SOCK`은 그 호스트 daemon의 소켓이고, daemon은 다른 신호처럼 번호를 붙여 main에 넘긴다 —
+호스트가 어디든 보고 경로는 하나다. 신호처럼 그 패널이 도는 호스트를 거쳐 온 줄만 받는다. 이 신호와
+명령이 없는 이전 caucus의 daemon은 보고를 조용히 버리므로, 링크 프로토콜 버전을 4로 올렸다
+(`host::proto::PROTO_VERSION`) — 버전이 다른 호스트는 링크 때 거부되고 그 호스트의 caucus를 올려야 한다. 명령은 줄을
+쓴 뒤 서버가 연결을 닫을 때까지(최대 2초) 기다린다. 서버는 줄을 큐에 넣은 뒤에야 닫으므로, 턴 안에서
+쓴 보고는 그 턴의 Stop 신호보다 먼저 같은 큐에 있고 리마인더 판정이 그것을 본다. 판정 결과는 기다리지
+않으므로 caucus는 거부된 보고를 그 패널에 `[task <id> from caucus] your report was refused: <이유>`
+envelope으로 알린다. 명령이 직접 거부하는 것은 보고 자체가 틀린 경우뿐이다:
+task id 꼴이 아님, 읽을 수 없거나 UTF-8이 아닌 파일, 1 MiB 넘는 줄. `--artifact-file`은 파일 내용을
+UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
+
+**리마인더.** 패널의 턴이 Stop 신호로 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
+Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 끝낸 것이다 — 리마인더 envelope 하나를
+보낸다. Task마다 지시(새 Task 또는 이어지는 메시지) 하나에 한 번뿐이다: 큐에 기다리는 동안 다시 넣지
+않고, send가 쓰인 뒤에 Task 파일의 리마인더 표시와 `task_reminded`를 기록한다.
+리마인더의 글은 보낼 때 쓴다: 큐에서 기다리는 사이 Task가 정착했거나 다른 패널로 옮겨 갔으면 보내지
+않고 버린다(`Notice::Reminder`) — 이미 닫힌 Task를 보고하라고 하지 않게.
+자기가 맡긴 Task가 아직 정착하지 않은(SUBMITTED·WORKING) 패널은 그것을 기다리는 중이므로 리마인더를 받지 않는다(맡긴 Task가 입력·승인을 물으면 그쪽이 이 패널을 기다리는 것이므로 리마인더를 막지 않는다). caucus는 결과를
+지어내지 않는다.
+
+**맡긴 쪽에게.** 패널이 맡긴 Task가 정착 상태(§13.2)의 status를 새로 가질 때마다, 맡긴 패널은 그
+status의 보고를 한 번 받는다. 빚은 저장된 Task에서 나온다: status는 설정될 때마다 번호(`status_seq`)를
+하나씩 올리고, Task 파일의 `reported`가 지금 번호와 다르면 보고할 빚이 있다(`TaskStore::owed_reports`).
+보고가 전해지면 `mark_reported(task, seq)`가 보낸 status의 번호를 적는다. 그 사이 status가 바뀌었으면 새
+status가 다시 빚이 된다. 맡긴 쪽이 스스로 취소한 CANCELED는 빚이 아니다 — `cancel`이 그 번호를 바로
+적는다. 사용자가 취소했으면 맡긴 패널에 보고한다. 시각(`status_at`)은 ms 단위라 한 ms 안의 두 status를 가르지 못하므로 쓰지 않는다. 별도의 watch나 메모리
+큐가 없으므로 재시작해도 보고는 잃지도, 두 번 가지도 않는다. 보고는 envelope `[task <id> report from
+<맡은 패널 role>] <상태>[: <상태 메시지>]`에 Artifact마다 1 KiB teaser(전체는 `task_get`)를 붙인 것이고 패널
+화면이 아니다. 경로는 둘이다: envelope send(위 규칙, main에는 `main_deliverable`일 때)와 main의
+`collect_workers` pull. pull은 main에게 빚진 보고를 전부 가져가며, 지금 타이핑 중인 하나는 건너뛴다.
+main의 Stop hook 답(§7.6)은 보고를 싣지 않는다: hook의 block은 Claude Code가 "Stop hook reported a
+problem"으로 보여 주므로, 보고는 main의 턴이 끝나 idle이 된 뒤 다른 맡긴 패널처럼 Task 메시지로
+타이핑된다. 작업 중인 main에 들어가는 길이 hook뿐인 것도 아니다 — 보고는 그 턴이 끝나기를 기다리면 된다.
+맡긴 패널 자신의 blocking `SendMessage`가 그 status로 답을 받았으면 그것이 보고다. 답(blocking 답, pull
+답)에 실린 보고는 그 답 줄이 실제로 쓰였을 때만 표시된다 — 제어 서버가 `ControlJob::written`으로
+알린다. 쓰였는지 모르는 동안에는 표시도 envelope도 없고 다른 답도 그 보고를 가져가지 않는다. 쓰이지 않았으면(읽는 쪽이 이미 끊김) 보고는 빚으로 남아 다음 경로로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
+Task를 `task(s) still running`으로 함께 보여 준다. 정착하지 않은 Task를 맡은 패널이 `Working`이면 main은
+stranded가 아니다(§7.6의 nudge 대상에서 빠진다) — 그 보고가 깨우는 경로다.
+
+**main의 MCP 도구.** `delegate(panel, text)`, `task_reply(task, text)`, `task_cancel(task)`,
+`task_get(task)`, `task_list(state?, panel?)`. `decode_tool`이 각각을 A2A 호출(SendMessage, SendMessage
+on task, CancelTask, GetTask, ListTasks)로 풀고(`ControlRequest::MainTask`), caucus가 `main_panel_id`를
+caller로 실행한다 — 제어 소켓 A2A와 같은 경로다. 보내는 둘은 `returnImmediately: true`,
+`historyLength: 0`이고, `task_list`는 history와 Artifact 없이 돌려준다. `task_list`의 `state`는
+`input-required`처럼 쓴다(`TaskState::from_name`).
+
+`register_round`는 이 트리에 없다 — `d81b888`이 라운드 도구를 패널 단위 watch로 바꿨다. 그 자리는 위
+보고 규칙이 맡는다: 등록 없이 맡기는 순간 빚이 생길 수 있다. 기존 패널 watch는 그대로다.

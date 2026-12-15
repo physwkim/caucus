@@ -41,6 +41,11 @@ pub struct Session {
     /// `<repo>/.caucus/sessions/<session_id>/` — session-scoped storage root.
     pub root_dir: PathBuf,
     pub created_at: DateTime<Utc>,
+    /// The control socket path given with `caucus --sock`, absolute; `None`
+    /// for the default ([`Self::control_sock_path`]). The session record
+    /// keeps it, so a resume binds the same path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_sock: Option<PathBuf>,
 }
 
 impl Session {
@@ -58,6 +63,7 @@ impl Session {
             repo_path,
             root_dir,
             created_at: Utc::now(),
+            control_sock: None,
         }
     }
 
@@ -78,7 +84,16 @@ impl Session {
             repo_path: record.repo_path.clone(),
             root_dir,
             created_at: record.created_at,
+            control_sock: record.control_sock.clone(),
         }
+    }
+
+    /// Where the session's control socket is bound: the `--sock` path, or
+    /// `$TMPDIR/caucus-<id suffix>-ctl.sock`.
+    pub fn control_sock_path(&self) -> PathBuf {
+        self.control_sock
+            .clone()
+            .unwrap_or_else(|| super::runtime::control_socket_path(self.id))
     }
 
     /// Current state. Read-only accessor; mutation goes through `transition`.

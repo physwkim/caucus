@@ -18,6 +18,8 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use crate::session::id::PanelId;
+
 use super::jsonrpc::{ToolHandler, ToolOutcome};
 use super::protocol::{ControlCall, ControlReply, ControlResponse, ReplyError};
 
@@ -25,38 +27,50 @@ use super::protocol::{ControlCall, ControlReply, ControlResponse, ReplyError};
 /// nothing to correlate, so it only names the caller.
 const MCP_CALL_ID: &str = "mcp-serve";
 
-/// A client of the main process's control socket.
+/// A client of the main process's control socket, calling as `caller`.
 pub struct ControlClient {
     sock_path: PathBuf,
+    caller: Option<PanelId>,
 }
 
 impl ControlClient {
-    /// Build a client for the control socket at `sock_path`.
-    pub fn new(sock_path: impl Into<PathBuf>) -> Self {
+    /// Build a client for the control socket at `sock_path` whose calls are
+    /// made as panel `caller` (`None`: the user).
+    pub fn new(sock_path: impl Into<PathBuf>, caller: Option<PanelId>) -> Self {
         Self {
             sock_path: sock_path.into(),
+            caller,
         }
     }
 }
 
-/// One control-socket call on a fresh connection. The outer `Err` is a
-/// transport failure; the inner one is the error the server replied with.
+/// One control-socket call on a fresh connection, made as the user. The
+/// outer `Err` is a transport failure; the inner one is the error the server
+/// replied with.
 pub async fn call(
     sock_path: &Path,
     id: &str,
     method: &str,
     params: &Value,
 ) -> Result<Result<ControlResponse, ReplyError>> {
+    call_as(sock_path, id, method, params, None).await
+}
+
+/// [`call`], made as panel `caller`.
+async fn call_as(
+    sock_path: &Path,
+    id: &str,
+    method: &str,
+    params: &Value,
+    caller: Option<PanelId>,
+) -> Result<Result<ControlResponse, ReplyError>> {
     let stream = UnixStream::connect(sock_path)
         .await
         .with_context(|| format!("connect to caucus control socket {}", sock_path.display()))?;
     let (read_half, mut write_half) = stream.into_split();
 
-    let call = ControlCall {
-        id: id.to_string(),
-        method: method.to_string(),
-        params: params.clone(),
-    };
+    let mut call = ControlCall::new(id, method, params.clone());
+    call.caller = caller.map(|panel| panel.to_string());
     let mut line = serde_json::to_string(&call).context("serialise control call")?;
     line.push('\n');
     write_half
@@ -89,6 +103,10 @@ fn render_response(resp: ControlResponse) -> ToolOutcome {
             Ok(text) => ToolOutcome::Ok(text),
             Err(err) => ToolOutcome::Err(format!("serialise panel list: {err}")),
         },
+        ControlResponse::Broadcast { sends } => match serde_json::to_string_pretty(&sends) {
+            Ok(text) => ToolOutcome::Ok(text),
+            Err(err) => ToolOutcome::Err(format!("serialise broadcast: {err}")),
+        },
         ControlResponse::Hosts { hosts } => match serde_json::to_string_pretty(&hosts) {
             Ok(text) => ToolOutcome::Ok(text),
             Err(err) => ToolOutcome::Err(format!("serialise host list: {err}")),
@@ -97,13 +115,25 @@ fn render_response(resp: ControlResponse) -> ToolOutcome {
         ControlResponse::Subscribed { .. } => {
             ToolOutcome::Err("subscribe_events streams; it is not an MCP tool".to_string())
         }
-        ControlResponse::Error { message } => ToolOutcome::Err(message),
+        ControlResponse::A2a { response } => match serde_json::to_string_pretty(&response) {
+            Ok(text) => ToolOutcome::Ok(text),
+            Err(err) => ToolOutcome::Err(format!("serialise A2A response: {err}")),
+        },
+        // mcp-serve lists no streaming A2A tool, so this is not reached.
+        ControlResponse::TaskStream { .. } => {
+            ToolOutcome::Err("a task stream is not an MCP tool".to_string())
+        }
+        // Never a `result`: a reply decodes them as errors.
+        ControlResponse::Error { message }
+        | ControlResponse::Unsubmitted { message }
+        | ControlResponse::Refused { message, .. }
+        | ControlResponse::Fault { message, .. } => ToolOutcome::Err(message),
     }
 }
 
 impl ToolHandler for ControlClient {
     async fn call(&self, name: &str, args: &Value) -> ToolOutcome {
-        match call(&self.sock_path, MCP_CALL_ID, name, args).await {
+        match call_as(&self.sock_path, MCP_CALL_ID, name, args, self.caller).await {
             Ok(Ok(response)) => render_response(response),
             Ok(Err(error)) => ToolOutcome::Err(error.message),
             Err(err) => ToolOutcome::Err(format!("caucus control socket: {err:#}")),
@@ -134,9 +164,10 @@ mod tests {
         let mut server = crate::mcp::control_server::ControlServer::bind(
             &sock,
             crate::mcp::events::EventFeed::new().subscriber(),
+            crate::session::id::SessionId::new(),
         )
         .unwrap();
-        let client = ControlClient::new(&sock);
+        let client = ControlClient::new(&sock, None);
         let panel = PanelId::new();
         let call = tokio::spawn(async move {
             client

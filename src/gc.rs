@@ -240,6 +240,8 @@ mod tests {
             layout_mode: LayoutMode::Tiled,
             panels: Vec::new(),
             role_counts: std::collections::HashMap::new(),
+            roles_file: None,
+            control_sock: None,
         };
         rec.write(&session_root(repo, id)).unwrap();
         set_record_mtime(repo, id, when);

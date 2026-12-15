@@ -175,6 +175,7 @@ fn a_bridge_starts_the_daemon_once_and_runs_panels_behind_it() {
             cols: 80,
             rows: 24,
             trust_codex_cwd: false,
+            claude: false,
         },
     });
     first.send(&ClientFrame::Input {
@@ -185,7 +186,7 @@ fn a_bridge_starts_the_daemon_once_and_runs_panels_behind_it() {
     let mut out = Vec::new();
     while !String::from_utf8_lossy(&out).contains("hello-bridge") {
         match first.recv() {
-            DaemonFrame::Spawned { panel: p } => assert_eq!(p, panel),
+            DaemonFrame::Spawned { panel: p, .. } => assert_eq!(p, panel),
             DaemonFrame::Output { panel: p, data, .. } if p == panel => out.extend(data.0),
             other => panic!("unexpected frame {other:?}"),
         }
@@ -437,6 +438,7 @@ impl CopiedDaemon {
             state_dir: dir.join("state"),
             control_sock: dir.join("ctl").join("daemon.sock"),
             signal_sock: dir.join("signal.sock"),
+            claude_dir: None,
         };
         let child = Command::new(&bin)
             .args(["host", "serve", "--state-dir"])
@@ -545,6 +547,7 @@ fn an_idle_daemon_steps_aside_for_its_upgraded_caucus() {
             cols: 80,
             rows: 24,
             trust_codex_cwd: false,
+            claude: false,
         },
     });
     assert!(matches!(main.recv(), DaemonFrame::Spawned { .. }));

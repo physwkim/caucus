@@ -9,6 +9,12 @@
 //! agent_cli = "claude"
 //! model = "opus"
 //! ```
+//!
+//! A top-level `main = "<role>"` names the main worker panel's role (default
+//! `main`). A top-level `closed = ["main", ...]` makes those roles the whole
+//! role set (`RoleRegistry::configured`): nothing else spawns, and a spawn may
+//! not change them. Absent, roles are open — any label spawns as an ad-hoc
+//! role.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::role::spec::{AgentCli, RoleSpec};
+use crate::a2a::model::AgentSkill;
+use crate::role::spec::{AgentCli, ReportsVia, RoleSpec};
 
 /// On-disk representation of a `roles.toml` file. One entry per role.
 ///
@@ -28,6 +35,10 @@ use crate::role::spec::{AgentCli, RoleSpec};
 #[serde(default, deny_unknown_fields)]
 pub struct RolesConfig {
     pub roles: BTreeMap<String, RoleEntry>,
+    /// The main worker panel's role, if this layer names one.
+    pub main: Option<String>,
+    /// The closed role set, if this layer declares one.
+    pub closed: Option<Vec<String>>,
 }
 
 /// One `[roles.<name>]` table.
@@ -49,6 +60,18 @@ pub struct RoleEntry {
     pub agent_cli: AgentCli,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub mcp_config: Option<PathBuf>,
+    #[serde(default)]
+    pub strict_mcp_config: bool,
+    /// `[[roles.<name>.skills]]`: the role's A2A agent-card skills.
+    #[serde(default)]
+    pub skills: Vec<AgentSkill>,
+    /// `reports_via = "shell" | "tool:<name>"`.
+    #[serde(default)]
+    pub reports_via: ReportsVia,
 }
 
 fn default_permission_mode() -> String {
@@ -105,10 +128,37 @@ impl RolesConfig {
         }
     }
 
+    /// Read the roles file `caucus --roles-file` names, which stands in for
+    /// both `roles.toml` layers. Unlike a layer, it must exist. Its relative
+    /// `mcp_config` and `system_prompt_template` paths name files beside it,
+    /// so they are made absolute against its directory here; a template that
+    /// names a shipped default stays the shipped default.
+    pub fn load_file(path: &Path) -> Result<Self, RolesError> {
+        let text = std::fs::read_to_string(path).map_err(|source| RolesError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        let mut cfg: Self = toml::from_str(&text).map_err(|source| RolesError::Toml {
+            path: path.to_owned(),
+            source,
+        })?;
+        let base = path.parent().unwrap_or(Path::new("/"));
+        for entry in cfg.roles.values_mut() {
+            if let Some(mcp) = &entry.mcp_config {
+                entry.mcp_config = Some(base.join(mcp));
+            }
+            let template = &entry.system_prompt_template;
+            if !template.is_empty() && !crate::role::prompt::is_embedded(template) {
+                entry.system_prompt_template = base.join(template).to_string_lossy().into_owned();
+            }
+        }
+        Ok(cfg)
+    }
+
     /// Convert into [`RoleSpec`]s.
     ///
     /// The forbidden `Task` tool (`docs/design.md` §0 #13, Invariant I-7) is
-    /// stripped from every role's `allowed_tools` here, with a `warn!` per
+    /// stripped from every role's `allowed_tools` and `tools` here, with a `warn!` per
     /// offending role — a nested in-session sub-agent would be invisible to
     /// caucus, so it never reaches a spawned agent's allowlist.
     pub fn into_specs(self) -> Vec<RoleSpec> {
@@ -116,6 +166,7 @@ impl RolesConfig {
             .into_iter()
             .map(|(name, entry)| {
                 let allowed_tools = strip_task(&name, entry.allowed_tools);
+                let tools = entry.tools.map(|tools| strip_task(&name, tools));
                 RoleSpec {
                     name,
                     description: entry.description,
@@ -124,16 +175,28 @@ impl RolesConfig {
                     system_prompt_template: entry.system_prompt_template,
                     agent_cli: entry.agent_cli,
                     model: entry.model,
+                    tools,
+                    mcp_config: entry.mcp_config,
+                    strict_mcp_config: entry.strict_mcp_config,
+                    skills: entry.skills,
+                    reports_via: entry.reports_via,
                 }
             })
             .collect()
     }
 
     /// Override `self` with entries from `other` — roles defined in `other`
-    /// fully replace the version in `self` (project beats global).
+    /// fully replace the version in `self`, and a `main` or `closed` in
+    /// `other` replaces `self`'s (project beats global).
     pub fn override_with(mut self, other: Self) -> Self {
         for (name, entry) in other.roles {
             self.roles.insert(name, entry);
+        }
+        if other.main.is_some() {
+            self.main = other.main;
+        }
+        if other.closed.is_some() {
+            self.closed = other.closed;
         }
         self
     }
@@ -184,8 +247,15 @@ mod tests {
                     system_prompt_template: "g/backend.md".into(),
                     agent_cli: AgentCli::Claude,
                     model: None,
+                    tools: None,
+                    mcp_config: None,
+                    strict_mcp_config: false,
+                    skills: Vec::new(),
+                    reports_via: Default::default(),
                 },
             )]),
+            main: None,
+            closed: None,
         };
         let project = RolesConfig {
             roles: BTreeMap::from([(
@@ -197,13 +267,96 @@ mod tests {
                     system_prompt_template: "p/backend.md".into(),
                     agent_cli: AgentCli::Claude,
                     model: None,
+                    tools: None,
+                    mcp_config: None,
+                    strict_mcp_config: false,
+                    skills: Vec::new(),
+                    reports_via: Default::default(),
                 },
             )]),
+            main: None,
+            closed: None,
         };
         let merged = global.override_with(project);
         let specs = merged.into_specs();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].permission_mode, "acceptEdits");
+    }
+
+    /// A project `closed` list replaces the global one whole; a project layer
+    /// without one keeps the global list.
+    #[test]
+    fn project_closed_list_replaces_the_global_one() {
+        let parse = |text: &str| -> RolesConfig { toml::from_str(text).unwrap() };
+        let global = parse("closed = [\"main\", \"bl-daq\"]");
+        assert_eq!(
+            global.clone().override_with(parse("")).closed,
+            Some(vec!["main".to_string(), "bl-daq".to_string()])
+        );
+        assert_eq!(
+            global.override_with(parse("closed = [\"main\"]")).closed,
+            Some(vec!["main".to_string()])
+        );
+    }
+
+    /// A project `main` replaces the global one; a project layer without one
+    /// keeps the global one.
+    #[test]
+    fn project_main_role_replaces_the_global_one() {
+        let parse = |text: &str| -> RolesConfig { toml::from_str(text).unwrap() };
+        let global = parse("main = \"bl-main\"");
+        assert_eq!(
+            global.clone().override_with(parse("")).main.as_deref(),
+            Some("bl-main")
+        );
+        assert_eq!(
+            global
+                .override_with(parse("main = \"ops\""))
+                .main
+                .as_deref(),
+            Some("ops")
+        );
+    }
+
+    /// The tool-restriction keys parse, and `Task` is stripped from `tools`
+    /// as from `allowed_tools` (Invariant I-7).
+    #[test]
+    fn parses_a_tool_restriction() {
+        let cfg: RolesConfig = toml::from_str(
+            r#"
+                [roles.bl-daq]
+                system_prompt_template = "roles/worker.md"
+                tools = ["Task"]
+                mcp_config = "gate/daq.json"
+                strict_mcp_config = true
+            "#,
+        )
+        .unwrap();
+        let spec = cfg.into_specs().remove(0);
+        assert_eq!(spec.tools, Some(Vec::new()));
+        assert_eq!(spec.mcp_config, Some(PathBuf::from("gate/daq.json")));
+        assert!(spec.strict_mcp_config);
+        assert_eq!(spec.reports_via, ReportsVia::Shell, "shell unless set");
+    }
+
+    /// `reports_via` reads `shell` or `tool:<name>`; anything else fails the
+    /// load instead of leaving a role told to use a shell it lacks.
+    #[test]
+    fn parses_how_a_role_reports() {
+        let parse = |value: &str| {
+            toml::from_str::<RolesConfig>(&format!(
+                "[roles.bl-daq]\nsystem_prompt_template = \"roles/worker.md\"\nreports_via = \"{value}\"\n"
+            ))
+            .map(|cfg| cfg.into_specs().remove(0).reports_via)
+        };
+        assert_eq!(
+            parse("tool:task_update").unwrap(),
+            ReportsVia::Tool("task_update".into())
+        );
+        assert_eq!(parse("shell").unwrap(), ReportsVia::Shell);
+        for bad in ["tool:", "tool:a b", "mcp", "Shell"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -19,14 +19,14 @@ use super::{HostPaths, private_dir};
 const DAEMON_START_WAIT: Duration = Duration::from_secs(5);
 
 /// Install this user's turn-signal hook
-/// ([`install_home_hook`](crate::init::install_home_hook)), then connect to
-/// the daemon (starting it if needed) and copy bytes both ways until either
-/// side closes.
+/// ([`install_home_hook`](crate::init::install_home_hook)), keeping a script
+/// that serves this caucus, then connect to the daemon (starting it if
+/// needed) and copy bytes both ways until either side closes.
 pub fn run(paths: &HostPaths) -> Result<()> {
     // Panels here post their turn signals through this host's own Stop hook.
     // Without it they only go quiet, so a failure to install it is said, not
     // fatal.
-    if let Err(err) = crate::init::install_home_hook() {
+    if let Err(err) = crate::init::install_home_hook(crate::init::HookScript::KeepCompatible) {
         eprintln!("caucus: cannot install the turn-signal hook: {err:#}");
     }
     // Ends a line the login profile printed without one, so the daemon's

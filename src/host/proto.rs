@@ -30,8 +30,18 @@ use crate::pty::PtyCommand;
 use crate::session::id::{PanelId, SessionId};
 
 /// Bumped on any incompatible frame change; a daemon refuses a client
-/// speaking another version instead of misreading its frames.
-pub const PROTO_VERSION: u32 = 3;
+/// speaking another version instead of misreading its frames. 5: a signal
+/// names what started its claude as `no_claude` or `{claude: pid}`, where a
+/// build of 4 may send a bare pid, which fails the whole signal. 6: a
+/// `prompt_submit` lifecycle signal, a kind a build of 5 fails to read. 7:
+/// the welcome says whether the host's claude hooks are installed. 8: a
+/// signal carries how long ago its hook fired, on the host's clock. 10: the
+/// welcome says whether a claude started there proves its hook signals. 11:
+/// a spawn says it starts a claude, which the daemon starts only once it
+/// proves its hook signals. 12: the daemon tells a change of that proof. 13:
+/// the welcome says nothing of claude; the daemon checks a claude spawn when
+/// it comes and `spawned` says whether it refused it.
+pub const PROTO_VERSION: u32 = 13;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's
@@ -75,6 +85,10 @@ pub struct SpawnSpec {
     /// (`agent::codex_trust`); main cannot write that file.
     #[serde(default)]
     pub trust_codex_cwd: bool,
+    /// It starts a claude, which runs only where caucus's hooks are
+    /// installed; one where they are not is refused with the reason.
+    #[serde(default)]
+    pub claude: bool,
 }
 
 impl SpawnSpec {
@@ -104,6 +118,7 @@ impl SpawnSpec {
             cols,
             rows,
             trust_codex_cwd: false,
+            claude: false,
         })
     }
 
@@ -226,10 +241,12 @@ pub enum DaemonFrame {
     Report(HostReport),
     /// The host's load, sent after the welcome and then periodically.
     Load(HostLoad),
-    /// The daemon now owns `panel` (a failed launch included: its error is in
-    /// the output and an `exited` follows).
+    /// The daemon now owns `panel`. One it did not start says why; that is
+    /// also in its output, and an `exited` follows.
     Spawned {
         panel: PanelId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
     },
     /// `data` is the panel's output starting at byte `offset`.
     Output {
@@ -259,6 +276,11 @@ pub enum DaemonFrame {
         panel: Option<PanelId>,
         seq: u64,
         line: String,
+        /// The panel's input offset past the last Enter this host wrote
+        /// before the signal's hook fired, both on this host's clock
+        /// ([`crate::signal::TurnSignal::entered`]). `None`: not known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entered: Option<u64>,
     },
     /// The answer to worktree request `req`: the worktree's absolute path on
     /// the host, or why the request failed.

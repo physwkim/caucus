@@ -19,21 +19,12 @@ impl Multiplexer {
     /// [`ControlResponse::Error`] so the main worker sees the message in-band.
     pub fn execute_control(&mut self, request: ControlRequest) -> ControlResponse {
         match request {
-            ControlRequest::SendKeys { panel, text, enter } => {
-                match self.send_keys(panel, &text, enter) {
-                    Ok(()) => ControlResponse::Ok,
-                    Err(err) => ControlResponse::error(err),
-                }
-            }
-            ControlRequest::SendKey { panel, key } => match self.send_key(panel, &key) {
-                Ok(()) => ControlResponse::Ok,
-                Err(err) => ControlResponse::error(err),
-            },
-            ControlRequest::Broadcast {
-                panels,
-                text,
-                enter,
-            } => self.broadcast(&panels, &text, enter),
+            // Answered once written, so `drain_control` parks the reply.
+            ControlRequest::SendKeys { .. }
+            | ControlRequest::SendKey { .. }
+            | ControlRequest::Broadcast { .. } => ControlResponse::error(
+                "send_keys, send_key and broadcast are answered only through the control socket",
+            ),
             ControlRequest::CtrlC { panel } => match self.ctrl_c(panel) {
                 Ok(()) => ControlResponse::Ok,
                 Err(err) => ControlResponse::error(err),
@@ -87,7 +78,10 @@ impl Multiplexer {
                 fallback_secs,
                 selection_hints,
             } => self.queue_tasks(panel, tasks, read_mode, fallback_secs, selection_hints),
-            ControlRequest::CollectWorkers => self.collect_workers(),
+            // Its settle reports are told only once its line is written.
+            ControlRequest::CollectWorkers => ControlResponse::error(
+                "collect_workers is answered only through the control socket",
+            ),
             ControlRequest::StopWatching { panel } => self.stop_watching(panel),
             ControlRequest::ReadMenu { panel } => match self.read_menu(panel) {
                 Ok(text) => ControlResponse::Panel { text },
@@ -109,8 +103,18 @@ impl Multiplexer {
                 // seq, and they go stale while no one is subscribed.
                 self.refresh_event_feed();
                 let (seq, panels) = self.events.snapshot();
-                ControlResponse::Subscribed { seq, panels }
+                ControlResponse::Subscribed {
+                    session_id: self.session.id,
+                    seq,
+                    panels,
+                }
             }
+            // The control server streams from the lane bus; there is no
+            // snapshot to answer with.
+            ControlRequest::SubscribeLaneEvents => ControlResponse::Ok,
+            // `drain_control` parks a blocking `SendMessage`.
+            ControlRequest::A2a { caller, call } => self.a2a_now(caller, call),
+            ControlRequest::MainTask(call) => self.main_a2a(call),
         }
     }
 
@@ -136,19 +140,29 @@ impl Multiplexer {
     /// panels, on the same thread that pumps PTYs (Invariant I-5).
     ///
     /// Most requests are answered immediately via
-    /// [`Multiplexer::execute_control`]. Two are deferred.
+    /// [`Multiplexer::execute_control`]; a `spawn_role` or `restart_panel`
+    /// that starts a panel on a sub-host waits for that host's answer
+    /// (`Multiplexer::answer_when_started`). Three more are deferred.
     /// `spawn_role(worktree=true)`: its `git worktree add` (on a sub-host, the
     /// push and the daemon's checkout) is slow enough to freeze the
     /// single-threaded loop, so it is deferred off the loop
     /// (`Multiplexer::begin_spawn_role_worktree`) and its reply is sent later
     /// from `Multiplexer::poll_pending_spawns`. `wait` on a busy panel is
     /// parked (`Multiplexer::begin_wait`) and answered from
-    /// `Multiplexer::poll_waits`. `register_round` is
+    /// `Multiplexer::poll_waits`. `send_keys` and `send_key` are answered when
+    /// the panel's lane writes or refuses their input
+    /// (`Multiplexer::begin_send_keys`); `broadcast` is answered at once with
+    /// where each send stands (`Multiplexer::begin_broadcast`). `register_round` is
     /// non-blocking in a different way: it acks now and the round is delivered
     /// later by the caucus→main push in [`Multiplexer::poll_worker_watches`].
     pub fn drain_control(&mut self, server: &mut ControlServer) {
         for _ in 0..CONTROL_DRAIN_LIMIT {
-            let Ok(ControlJob { request, reply }) = server.jobs().try_recv() else {
+            let Ok(ControlJob {
+                request,
+                reply,
+                written,
+            }) = server.jobs().try_recv()
+            else {
                 break;
             };
             match request {
@@ -171,37 +185,30 @@ impl Multiplexer {
                     panel,
                     timeout_secs,
                 } => self.begin_wait(panel, timeout_secs, reply),
+                ControlRequest::SendKeys {
+                    panel,
+                    text,
+                    enter,
+                    condition,
+                } => self.begin_send_keys(panel, &text, enter, condition, reply),
+                ControlRequest::SendKey { panel, key } => self.begin_send_key(panel, &key, reply),
+                ControlRequest::Broadcast {
+                    panels,
+                    text,
+                    enter,
+                    caller,
+                } => self.begin_broadcast(&panels, &text, enter, caller, reply),
+                ControlRequest::A2a { caller, call } => {
+                    self.begin_a2a(caller, call, reply, written)
+                }
+                ControlRequest::CollectWorkers => {
+                    let _ = reply.send(self.collect_workers(written));
+                }
                 other => {
                     let response = self.execute_control(other);
-                    // A dropped reply channel means the control-socket
-                    // connection closed before we answered — nothing to do.
-                    let _ = reply.send(response);
+                    self.answer_when_started(response, reply);
                 }
             }
-        }
-    }
-
-    /// Type the same `text` into every panel in `panels` — a round's fan-out
-    /// (`docs/design.md` §4). Each panel is driven exactly as the MCP
-    /// `send_keys` tool would drive it: the text is written, a `\r` appended
-    /// when `enter`, and on `enter` [`Multiplexer::note_prompt_delivered`]
-    /// opens a capture turn and flips the panel to `Working`.
-    ///
-    /// A panel id that does not exist (or whose write fails) is reported, not
-    /// fatal — the remaining panels still receive the text. The reply is
-    /// always [`ControlResponse::Panels`]: the post-broadcast [`PanelSummary`]
-    /// of each targeted id that exists, the same shape `list_panels` /
-    /// `register_round` return. A bad id is visible by its absence from that
-    /// list, so the main worker can tell which panels a typo missed while the
-    /// good ones still ran.
-    fn broadcast(&mut self, panels: &[PanelId], text: &str, enter: bool) -> ControlResponse {
-        for &panel in panels {
-            // Per-panel failures (no such panel, write error) are non-fatal:
-            // the other panels in the round still get the text.
-            let _ = self.send_keys(panel, text, enter);
-        }
-        ControlResponse::Panels {
-            panels: self.panel_summaries(panels),
         }
     }
 
@@ -237,6 +244,7 @@ mod tests {
                 panel: ghost,
                 text: "hi".into(),
                 enter: true,
+                condition: None,
             },
             ControlRequest::SendKey {
                 panel: ghost,
@@ -275,7 +283,14 @@ mod tests {
             .map(|_| {
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 let request = ControlRequest::ListPanels;
-                queue.send(ControlJob { request, reply }).unwrap();
+                let written = tokio::sync::oneshot::channel().1;
+                queue
+                    .send(ControlJob {
+                        request,
+                        reply,
+                        written,
+                    })
+                    .unwrap();
                 answer
             })
             .collect();
@@ -291,6 +306,49 @@ mod tests {
         }
     }
 
+    /// `drain_control` hands a conditional `send_keys` its reply to answer
+    /// from the delivery; `execute_control`, which cannot hold one, refuses it.
+    #[tokio::test]
+    async fn a_conditional_send_keys_is_answered_from_drain_control() {
+        use crate::mcp::protocol::SendCondition;
+        let tmp = TempDir::new().unwrap();
+        let session = Session::new("test", tmp.path().to_path_buf());
+        let config = Config::load(tmp.path()).unwrap();
+        let (mut mux, _signal, mut control) =
+            Multiplexer::new(session, config, area(), 'a', LaunchMode::Fresh).unwrap();
+        let ghost = PanelId::new();
+        let request = ControlRequest::SendKeys {
+            panel: ghost,
+            text: "hi".into(),
+            enter: true,
+            condition: Some(SendCondition {
+                states: Some(vec!["idle".into()]),
+                role: None,
+            }),
+        };
+        assert!(matches!(
+            mux.execute_control(request.clone()),
+            ControlResponse::Error { .. }
+        ));
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        control
+            .queue_directly()
+            .send(ControlJob {
+                request,
+                reply,
+                written: tokio::sync::oneshot::channel().1,
+            })
+            .unwrap();
+        mux.drain_control(&mut control);
+        match answer.await.unwrap() {
+            ControlResponse::Error { message } => {
+                assert!(message.contains("no such panel"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        mux.shutdown();
+    }
+
     #[tokio::test]
     async fn list_panels_control_request_is_empty_for_a_fresh_mux() {
         use crate::mcp::protocol::{ControlRequest, ControlResponse};
@@ -302,10 +360,9 @@ mod tests {
         }
     }
 
-    /// `execute_control(Broadcast{..})` fans the same text into every panel:
-    /// each real panel that exists is flipped to `Working` (with `enter`) and
-    /// appears in the `Panels` reply; a non-existent id is non-fatal and is
-    /// simply absent from the reply.
+    /// `broadcast` fans the same text into every panel and answers at once:
+    /// each real panel's send is written or queued, and a non-existent id
+    /// fails without stopping the others.
     ///
     /// Spawning a panel needs a real agent CLI; the test is skipped (not
     /// failed) when none is on PATH, matching `tests/mcp_integration.rs`.
@@ -321,32 +378,37 @@ mod tests {
         let b = mux.spawn_panel("reviewer", None, None, None).unwrap();
         let ghost = PanelId::new();
 
-        let resp = mux.execute_control(ControlRequest::Broadcast {
-            // The ghost is interleaved between the two real ids — it must not
-            // stop `b` from receiving the text.
-            panels: vec![a, ghost, b],
-            text: "the agenda".into(),
-            enter: true,
-        });
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        // The ghost is interleaved between the two real ids — it must not
+        // stop `b` from receiving the text.
+        mux.begin_broadcast(&[a, ghost, b], "the agenda", true, None, tx);
 
-        match resp {
-            ControlResponse::Panels { panels } => {
-                // Only the two real panels come back; the ghost is omitted.
-                assert_eq!(panels.len(), 2, "ghost id must be reported by absence");
-                let ids: Vec<PanelId> = panels.iter().map(|s| s.panel_id).collect();
-                assert!(ids.contains(&a) && ids.contains(&b));
-                assert!(!ids.contains(&ghost));
-            }
-            other => panic!("expected Panels, got {other:?}"),
-        }
-
-        // `enter=true` opened a capture turn and flipped each real panel to
-        // `Working`; the ghost did nothing.
+        // Each real panel took the text with `enter=true`: written and its
+        // turn opened (`Working`), or held whole for an agent still booting,
+        // whose turn opens when it is written. The ghost did nothing.
         for id in [a, b] {
-            assert_eq!(
-                mux.panels().iter().find(|p| p.id == id).unwrap().state(),
-                PanelState::Working,
+            let state = mux.panels().iter().find(|p| p.id == id).unwrap().state();
+            let held = mux.lanes.get(&id).is_some_and(|lane| lane.queued() > 0);
+            assert!(
+                state == PanelState::Working || state == PanelState::Spawning && held,
+                "{state:?}"
             );
+        }
+        use crate::mcp::protocol::SendStatus;
+        match rx.try_recv().unwrap() {
+            ControlResponse::Broadcast { sends } => {
+                let got: Vec<_> = sends.iter().map(|s| (s.panel, s.status)).collect();
+                assert_eq!(got.len(), 3);
+                assert_eq!(got[1], (ghost, SendStatus::Failed));
+                for (i, id) in [(0, a), (2, b)] {
+                    assert_eq!(got[i].0, id);
+                    assert!(
+                        matches!(got[i].1, SendStatus::Written | SendStatus::Queued),
+                        "{got:?}"
+                    );
+                }
+            }
+            other => panic!("expected Broadcast, got {other:?}"),
         }
 
         mux.shutdown();
@@ -369,11 +431,15 @@ mod tests {
         assert_eq!(mux.events.snapshot().0, 0, "no subscriber, no publish");
 
         let mut rx = mux.events.subscriber().subscribe();
-        let ControlResponse::Subscribed { seq, panels } =
-            mux.execute_control(ControlRequest::SubscribeEvents)
+        let ControlResponse::Subscribed {
+            session_id,
+            seq,
+            panels,
+        } = mux.execute_control(ControlRequest::SubscribeEvents)
         else {
             panic!("expected Subscribed");
         };
+        assert_eq!(session_id, mux.session.id);
         assert_eq!(seq, 1);
         assert_eq!(panels, mux.list_panels());
         assert_eq!(rx.try_recv().unwrap().seq(), 1);

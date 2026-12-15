@@ -96,6 +96,11 @@ fn mcp_serve_lists_the_tools_over_stdio() {
             "read_menu",
             "select_option",
             "wait",
+            "delegate",
+            "task_reply",
+            "task_cancel",
+            "task_get",
+            "task_list",
         ],
         "tools/list must return exactly the caucus tools"
     );

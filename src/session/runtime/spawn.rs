@@ -1,10 +1,12 @@
+use super::host_spawn::{HostSpawn, OnHost, SpawnKind};
 use super::*;
 use crate::agent::lane_event::{LaneEvent, LaneEventKind};
 use crate::agent::manifest::{self};
-use crate::agent::spawn::{CaucusMcp, SpawnRequest};
+use crate::agent::spawn::{CaucusMcp, ClaudeSession, SpawnRequest};
 use crate::mcp::McpError;
 use crate::panel::lifecycle;
 use crate::render::Layout;
+use crate::role::registry::{Admission, RoleRejected, SpawnOverrides};
 use crate::role::spec::{AgentCli, RoleSpec};
 use crate::session::id::{AgentId, PanelId};
 use crate::worktree::cleanup::{CleanupJob, WorktreeOwner};
@@ -24,19 +26,14 @@ struct SpawnPanelOpts<'a> {
     model: Option<String>,
     worktree_path: Option<PathBuf>,
     worktree_branch: Option<String>,
-    mcp_config_path: Option<PathBuf>,
     resume_session_id: Option<String>,
     /// Inline system prompt for a free-form role (`docs/design.md` §6). When
     /// `Some`, it *is* the role's instructions and replaces the spec's prompt
     /// template; when `None`, the template is resolved as before.
     inline_prompt: Option<String>,
     /// caucus MCP server registration — set only for the main worker panel, so
-    /// a codex-backed main worker can drive the sub-agents (codex registers it
-    /// via `-c mcp_servers.caucus.*`; claude uses `mcp_config_path`). `None` for
-    /// every sub-agent panel.
+    /// it can drive the sub-agents. `None` for every sub-agent panel.
     caucus_mcp: Option<CaucusMcp>,
-    /// The `hosts.toml` sub-host the panel runs on; `None` runs it here.
-    host: Option<String>,
 }
 
 /// The worktree a [`Multiplexer::detach_panel`] left behind, for the caller to
@@ -45,11 +42,11 @@ struct SpawnPanelOpts<'a> {
 /// path disposes of it. `worktree_path` is `None` for a panel sharing the main
 /// checkout.
 #[derive(Clone)]
-struct DetachedPanel {
+pub(super) struct DetachedPanel {
     /// The sub-host the panel ran on, which its worktree is on.
-    host: Option<String>,
-    worktree_path: Option<PathBuf>,
-    worktree_branch: Option<String>,
+    pub(super) host: Option<String>,
+    pub(super) worktree_path: Option<PathBuf>,
+    pub(super) worktree_branch: Option<String>,
     /// The agent that occupied the panel. Carried out of the detach because the
     /// detach itself drops the manifest from the live map, and whoever disposes
     /// of the worktree still has to credit its removal to this agent's timeline
@@ -88,6 +85,17 @@ impl Orphan {
     }
 }
 
+/// What [`Multiplexer::relaunch_plan`] brings a recorded panel back on.
+pub(crate) struct Relaunch {
+    pub(crate) agent_cli: Option<AgentCli>,
+    pub(crate) model: Option<String>,
+    /// It runs claude, which starts only where caucus's hooks are installed.
+    pub(crate) claude: bool,
+    /// The conversation it continues. Only claude resumes one: on any other
+    /// backend the panel starts fresh, and is owed what it was sent.
+    pub(crate) resume: Option<String>,
+}
+
 impl Multiplexer {
     /// Spawn a panel for `role`, optionally with a CLI/model override and a
     /// pre-created worktree.
@@ -102,18 +110,19 @@ impl Multiplexer {
         model: Option<String>,
         worktree_path: Option<PathBuf>,
     ) -> Result<PanelId> {
-        let id = self.spawn_panel_inner(SpawnPanelOpts {
-            role,
-            agent_cli,
-            model,
-            worktree_path,
-            worktree_branch: None,
-            mcp_config_path: None,
-            resume_session_id: None,
-            inline_prompt: None,
-            caucus_mcp: None,
-            host: None,
-        })?;
+        let id = self.spawn_panel_inner(
+            SpawnPanelOpts {
+                role,
+                agent_cli,
+                model,
+                worktree_path,
+                worktree_branch: None,
+                resume_session_id: None,
+                inline_prompt: None,
+                caucus_mcp: None,
+            },
+            None,
+        )?;
         self.persist_record();
         Ok(id)
     }
@@ -150,39 +159,23 @@ impl Multiplexer {
         resume_session_id: Option<String>,
         agent_cli: Option<AgentCli>,
     ) -> Result<PanelId> {
-        // The caucus MCP server registration — both backends need it, delivered
-        // through their own mechanism. codex consumes `caucus_mcp` directly;
-        // claude needs an on-disk `.mcp.json` it is pointed at with
-        // `--mcp-config`, so write that file only for a claude main worker (a
-        // codex main ignores it).
         let caucus_mcp = CaucusMcp {
             caucus_bin: caucus_bin.to_path_buf(),
             control_sock: self.control_sock_path.clone(),
         };
-        let mcp_config_path = if agent_cli == Some(AgentCli::Codex) {
-            None
-        } else {
-            Some(
-                crate::mcp::serve::write_mcp_config(
-                    &self.session.root_dir,
-                    caucus_bin,
-                    &self.control_sock_path,
-                )
-                .context("write main worker panel .mcp.json")?,
-            )
-        };
-        let id = self.spawn_panel_inner(SpawnPanelOpts {
-            role,
-            agent_cli,
-            model: None,
-            worktree_path: None,
-            worktree_branch: None,
-            mcp_config_path,
-            resume_session_id,
-            inline_prompt: None,
-            caucus_mcp: Some(caucus_mcp),
-            host: None,
-        })?;
+        let id = self.spawn_panel_inner(
+            SpawnPanelOpts {
+                role,
+                agent_cli,
+                model: None,
+                worktree_path: None,
+                worktree_branch: None,
+                resume_session_id,
+                inline_prompt: None,
+                caucus_mcp: Some(caucus_mcp),
+            },
+            None,
+        )?;
         // The main worker panel is caucus's round-delivery target.
         self.main_panel_id = Some(id);
         Ok(id)
@@ -197,9 +190,10 @@ impl Multiplexer {
     /// replaces the spec's prompt template (`docs/design.md` §6); `None` keeps
     /// the template-resolved prompt. The resume path passes `None` (a restored
     /// agent keeps its preset role's prompt). `host` names the sub-host to run
-    /// the panel on (`None`: this machine).
+    /// the panel on (`None`: this machine) and what the spawn is, kept until
+    /// the host answers it ([`Multiplexer::settle_host_spawn`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_panel_resume(
+    pub(crate) fn spawn_panel_resume(
         &mut self,
         role: &str,
         agent_cli: Option<AgentCli>,
@@ -208,55 +202,97 @@ impl Multiplexer {
         worktree_branch: Option<String>,
         resume_session_id: Option<String>,
         inline_prompt: Option<String>,
-        host: Option<String>,
+        host: Option<OnHost>,
     ) -> Result<PanelId> {
-        self.spawn_panel_inner(SpawnPanelOpts {
-            role,
-            agent_cli,
-            model,
-            worktree_path,
-            worktree_branch,
-            mcp_config_path: None,
-            resume_session_id,
-            inline_prompt,
-            caucus_mcp: None,
+        self.spawn_panel_inner(
+            SpawnPanelOpts {
+                role,
+                agent_cli,
+                model,
+                worktree_path,
+                worktree_branch,
+                resume_session_id,
+                inline_prompt,
+                caucus_mcp: None,
+            },
             host,
-        })
+        )
     }
 
-    /// Shared spawn path. `mcp_config_path` is set only for the main worker
-    /// panel; `worktree_branch` / `resume_session_id` only on the resume path.
-    fn spawn_panel_inner(&mut self, opts: SpawnPanelOpts<'_>) -> Result<PanelId> {
+    /// Shared spawn path, on `host` when given. A sub-host spawn's kind is
+    /// settled here whatever comes of it: a started panel's waits on its
+    /// host's answer ([`Self::settle_host_spawn`]), and one that failed
+    /// before reaching its host keeps the lane it carried on, as one undone
+    /// after does ([`Self::keep_lane`]).
+    fn spawn_panel_inner(
+        &mut self,
+        opts: SpawnPanelOpts<'_>,
+        host: Option<OnHost>,
+    ) -> Result<PanelId> {
+        let started = self.start_panel(opts, host.as_ref().map(|on| on.name.as_str()));
+        match (started, host) {
+            (Ok(panel), Some(on)) => {
+                self.hosts.spawning.insert(panel, HostSpawn::new(on.kind));
+                Ok(panel)
+            }
+            (Err(err), Some(on)) => {
+                if self.keep_lane(on.kind) {
+                    self.persist_record();
+                }
+                Err(err)
+            }
+            (started, None) => started,
+        }
+    }
+
+    /// [`Self::spawn_panel_inner`]'s panel. `caucus_mcp` is set only for the
+    /// main worker panel; `worktree_branch` / `resume_session_id` only on the
+    /// resume path.
+    fn start_panel(&mut self, opts: SpawnPanelOpts<'_>, host: Option<&str>) -> Result<PanelId> {
         let SpawnPanelOpts {
             role,
             agent_cli,
             model,
             worktree_path,
             worktree_branch,
-            mcp_config_path,
             resume_session_id,
             inline_prompt,
             caucus_mcp,
-            host,
         } = opts;
 
         // A sub-host panel runs in the host's checkout (or a worktree made
         // there) and reaches the signal socket, session dir and caucus binary
         // of that host's daemon.
-        let remote = host
-            .as_deref()
-            .map(|name| self.remote_target(name))
-            .transpose()?;
+        let remote = host.map(|name| self.remote_target(name)).transpose()?;
 
         // `role` is a free-form label (`docs/design.md` §6): a known preset
         // reuses its spec (tool allowlist + permission mode), any other name is
         // an ad-hoc role built on the generic `worker` defaults under that
         // label. So the main worker is never limited to the fixed roster — it
-        // names a role on the fly and defines it with an inline prompt.
-        let spec = match self.config.roles.get(role) {
-            Ok(s) => s.clone(),
-            Err(_) => self.generic_role_spec(role),
-        };
+        // names a role on the fly and defines it with an inline prompt. A
+        // closed role set refuses both, and any override of a registered role;
+        // every spawn path passes here, so none can bypass it.
+        let mut spec =
+            match self.admit_role(role, agent_cli, model.as_deref(), inline_prompt.is_some())? {
+                Admission::Registered(s) => s.clone(),
+                Admission::AdHoc => self.generic_role_spec(role),
+            };
+
+        // A role's MCP config is a file on this host, named relative to the
+        // repo root: resolve it here, where a worktree cwd cannot change what
+        // it names, and refuse a sub-host, where it does not exist.
+        if let Some(path) = &spec.mcp_config {
+            if remote.is_some() {
+                anyhow::bail!(
+                    "role '{role}' names an MCP config file on this host; it cannot run on a sub-host"
+                );
+            }
+            let path = self.session.repo_path.join(path);
+            if !path.is_file() {
+                anyhow::bail!("role '{role}': MCP config {} not found", path.display());
+            }
+            spec.mcp_config = Some(path);
+        }
 
         // The role's system prompt. An inline prompt (a free-form role's
         // instructions) wins outright and replaces the template; otherwise the
@@ -276,6 +312,16 @@ impl Multiplexer {
                     })?
             }
         };
+
+        // A claude runs in Hook mode for life: its hooks must report its
+        // submits, turns and local commands from its first byte. A sub-host's
+        // daemon checks its own as the spawn reaches it.
+        if agent_cli.unwrap_or(spec.agent_cli) == AgentCli::Claude
+            && remote.is_none()
+            && let Err(why) = self.claude_may_start_here()
+        {
+            anyhow::bail!("cannot start claude for role '{role}': {why}");
+        }
 
         let count = self.role_counts.entry(role.to_string()).or_insert(0);
         *count += 1;
@@ -306,10 +352,12 @@ impl Multiplexer {
             session_dir,
             sock_path: Some(sock_path),
             // Panels are non-interactive for the agent's own prompts; the
-            // role allowlist remains the real boundary (`SpawnRequest` doc).
+            // role's tool restriction is the boundary (`SpawnRequest` doc).
             skip_permissions: true,
-            mcp_config_path,
-            resume_session_id,
+            claude_session: match resume_session_id {
+                Some(id) => ClaudeSession::Resume(id),
+                None => ClaudeSession::new_conversation(),
+            },
             system_prompt,
             caucus_mcp,
             caucus_bin,
@@ -336,32 +384,38 @@ impl Multiplexer {
         )?;
         let panel_id = panel.id;
 
-        // Persist the manifest (Invariant I-2). A worktree panel opens its
-        // timeline with the worktree it owns: the directory already exists by
-        // now (`create_role_worktree` ran before the spawn), so the event is a
-        // fact at the manifest's first write rather than an intention recorded
-        // earlier and hoped for.
+        // Persist the manifest (Invariant I-2) once the panel has joined, so
+        // its first write already names the host it runs on. A worktree panel
+        // opens its timeline with the worktree it owns: the directory already
+        // exists by now (`create_role_worktree` ran before the spawn), so the
+        // event is a fact at the manifest's first write rather than an
+        // intention recorded earlier and hoped for.
         let mut mf = outcome.manifest;
         mf.worktree_path = worktree_path;
         let created = mf
             .worktree_path
             .clone()
             .map(|path| LaneEvent::now(LaneEventKind::WorktreeCreated { path }));
-        if let Err(err) = manifest::write(&mut mf, &self.session.root_dir, created) {
+        self.install_panel(panel, mf, worktree_branch);
+        if let Some(mf) = self.manifests.get_mut(&panel_id)
+            && let Err(err) = manifest::write(mf, &self.session.root_dir, created)
+        {
             warn!(panel = %panel_id, error = %err, "manifest write failed");
         }
-        self.install_panel(panel, mf, worktree_branch);
         Ok(panel_id)
     }
 
     /// Take over `manifest`'s panel, which `link`'s host still runs for this
     /// session from before this caucus started (`caucus resume`). The agent
-    /// keeps its manifest, its panel id and its worktree.
+    /// keeps its manifest, its panel id and its worktree, and, being the same
+    /// claude still running, the `attribution` its lane was recorded with: a
+    /// panel any other way starts a claude whose own first signal decides it.
     pub(super) fn adopt_panel(
         &mut self,
         link: &crate::host::HostLink,
         manifest: AgentManifest,
         worktree_branch: Option<String>,
+        attribution: crate::session::record::Attribution,
     ) -> Result<PanelId> {
         let mut ids: Vec<PanelId> = self.panels.iter().map(|p| p.id).collect();
         ids.push(manifest.panel_id);
@@ -371,18 +425,23 @@ impl Multiplexer {
         let panel = lifecycle::adopt(&manifest, rect, &self.config.settings, link)?;
         let panel_id = panel.id;
         self.install_panel(panel, manifest, worktree_branch);
+        if attribution != crate::session::record::Attribution::Unknown && self.hook_mode(panel_id) {
+            self.attribution.insert(panel_id, attribution);
+        }
         Ok(panel_id)
     }
 
     /// Put a panel just created by `panel::lifecycle` on screen, with its
-    /// agent's manifest.
-    fn install_panel(
+    /// agent's manifest. Every panel joins here, so this is where a panel
+    /// that was owed task envelopes while away gets them looked up again.
+    pub(super) fn install_panel(
         &mut self,
         mut panel: Panel,
-        manifest: AgentManifest,
+        mut manifest: AgentManifest,
         worktree_branch: Option<String>,
     ) {
         let panel_id = panel.id;
+        manifest.host = panel.pty.host().map(str::to_owned);
         // Turn-segmented capture spills to `<session>/panels/<panel>.log`
         // (`docs/design.md` §8.5).
         panel.set_capture_log_path(
@@ -400,6 +459,7 @@ impl Multiplexer {
         }
 
         self.panels.push(panel);
+        self.outbox_recheck();
         if self.focus.focused().is_none() {
             self.focus.set_focus(Some(panel_id));
         }
@@ -425,8 +485,15 @@ impl Multiplexer {
         if self.main_panel_id == Some(panel_id) {
             anyhow::bail!("cannot kill the main worker panel");
         }
+        self.remove_panel(panel_id, "was killed")
+    }
+
+    /// Kill and detach `panel_id`, retire its worktree (its branch kept) and
+    /// close its tasks with `why`.
+    pub(super) fn remove_panel(&mut self, panel_id: PanelId, why: &str) -> Result<()> {
         let detached = self.detach_panel(panel_id)?;
         self.retire_worktree(&detached);
+        self.close_tasks_of(panel_id, why);
         Ok(())
     }
 
@@ -437,7 +504,7 @@ impl Multiplexer {
     /// Every exit path that leaves a panel's worktree ownerless — a
     /// [`Self::kill_panel`], or a [`Self::restart_panel`] that fails *after*
     /// its teardown — routes the orphan through here, so none can leak on disk.
-    fn retire_worktree(&mut self, detached: &DetachedPanel) {
+    pub(super) fn retire_worktree(&mut self, detached: &DetachedPanel) {
         let Some(path) = detached.worktree_path.clone() else {
             return;
         };
@@ -529,20 +596,46 @@ impl Multiplexer {
             .get(&panel_id)
             .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
         let role = manifest.role.clone();
-        let agent_cli = Some(manifest.agent_cli);
-        let model = manifest.model.clone();
-        let resume_session_id = manifest.claude_session_id().map(str::to_string);
+        let relaunch = self.relaunch_plan(
+            &role,
+            manifest.agent_cli,
+            manifest.model.clone(),
+            manifest.resumable_session_id().map(str::to_string),
+        );
+        let resumed = relaunch.resume.is_some();
         // A restarted panel stays on its host. A host that cannot take the
-        // replacement now refuses the restart before the old panel is torn
-        // down.
+        // replacement now, or a claude that may not start on this machine,
+        // refuses the restart before the old panel is torn down.
         let host = self
             .panels
             .iter()
             .find(|p| p.id == panel_id)
             .and_then(|p| p.pty.host().map(str::to_string));
-        if let Some(host) = &host {
-            self.remote_target(host)?;
+        let remote = host
+            .as_deref()
+            .map(|host| self.remote_target(host))
+            .transpose()?;
+        if relaunch.claude
+            && remote.is_none()
+            && let Err(why) = self.claude_may_start_here()
+        {
+            anyhow::bail!("cannot start claude for role '{role}': {why}");
         }
+        // The lane as recorded now: a replacement that does not start on
+        // its host, refused there or failing before, leaves it for the next
+        // resume.
+        let on_host = match host {
+            Some(name) => {
+                let lane = self
+                    .panel_record(panel_id)
+                    .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
+                Some(OnHost {
+                    name,
+                    kind: SpawnKind::Restart(Box::new(lane)),
+                })
+            }
+            None => None,
+        };
 
         // Tear down through the single owner. The worktree it leaves behind is
         // now ownerless and MUST reach a disposition on every exit path below:
@@ -554,15 +647,15 @@ impl Multiplexer {
 
         let new_id = match self.spawn_panel_resume(
             &role,
-            agent_cli,
-            model,
+            relaunch.agent_cli,
+            relaunch.model,
             detached.worktree_path,
             detached.worktree_branch,
-            resume_session_id,
+            relaunch.resume,
             // A restarted panel keeps its preset role's prompt; the inline
             // prompt is a live-`spawn_role` concern only.
             None,
-            host,
+            on_host,
         ) {
             Ok(id) => id,
             Err(err) => {
@@ -571,9 +664,11 @@ impl Multiplexer {
                 // as a kill — directory reclaimed, branch + commits kept), then
                 // surface the spawn failure.
                 self.retire_worktree(&orphan);
+                self.close_tasks_of(panel_id, "could not be restarted");
                 return Err(err);
             }
         };
+        self.rebind_tasks(Some(panel_id), new_id, resumed);
         // The worktree goes on under a new agent; the turns the old one left
         // unrecorded are still its own.
         if let (Some(host), Some(branch)) = (orphan.host, orphan.worktree_branch) {
@@ -601,11 +696,21 @@ impl Multiplexer {
     /// teardown in one place while leaving the worktree disposition explicit at
     /// each call site.
     fn detach_panel(&mut self, panel_id: PanelId) -> Result<DetachedPanel> {
+        let detached = self.take_panel(panel_id)?;
+        self.persist_record();
+        Ok(detached)
+    }
+
+    /// [`Self::detach_panel`] without persisting the roster, for a caller
+    /// that moves the panel's lane elsewhere and persists once after.
+    pub(super) fn take_panel(&mut self, panel_id: PanelId) -> Result<DetachedPanel> {
         let Some(idx) = self.panels.iter().position(|p| p.id == panel_id) else {
             anyhow::bail!("no such panel: {panel_id}");
         };
-        let mut panel = self.panels.remove(idx);
-        lifecycle::kill(&mut panel)?;
+        // Killed in place first: a kill that fails leaves the panel, its
+        // tasks and its bookkeeping as they were, not half detached.
+        lifecycle::kill(&mut self.panels[idx])?;
+        let panel = self.panels.remove(idx);
 
         let detached = DetachedPanel {
             host: panel.pty.host().map(str::to_string),
@@ -617,8 +722,11 @@ impl Multiplexer {
         self.manifests.remove(&panel_id);
         self.screen_scan_cache.remove(&panel_id);
         self.checked_branch_tips.remove(&panel_id);
-        self.local_commands_without_turn.remove(&panel_id);
-        self.outstanding_prompts.remove(&panel_id);
+        self.compose_since.remove(&panel_id);
+        self.hooked_turns.remove(&panel_id);
+        self.attribution.remove(&panel_id);
+        self.pasted_turn.remove(&panel_id);
+        self.sends.forget(panel_id);
         self.lost_turn_probe.remove(&panel_id);
 
         // Keep `main_panel_id` an accurate invariant: it points to a live
@@ -642,7 +750,6 @@ impl Multiplexer {
             self.focus.set_focus(next.map(|p| p.id));
         }
         self.rebuild_layout_tree();
-        self.persist_record();
         Ok(detached)
     }
 
@@ -681,6 +788,114 @@ impl Multiplexer {
         self.focus.set_confirm_open(false);
     }
 
+    /// How a panel of `role`, recorded running `agent_cli` / `model` in
+    /// `conversation`, comes back (`caucus resume`, a restart, a sub-host's
+    /// return): on what it last ran with. A closed role set takes no
+    /// override, so there the record is only the role's spec when the panel
+    /// spawned, and the role's current spec replaces it.
+    pub(crate) fn relaunch_plan(
+        &self,
+        role: &str,
+        agent_cli: AgentCli,
+        model: Option<String>,
+        conversation: Option<String>,
+    ) -> Relaunch {
+        let (agent_cli, model) = if self.config.roles.is_closed() {
+            (None, None)
+        } else {
+            (Some(agent_cli), model)
+        };
+        let backend = agent_cli.or_else(|| self.config.roles.get(role).ok().map(|s| s.agent_cli));
+        let claude = backend == Some(AgentCli::Claude);
+        Relaunch {
+            agent_cli,
+            model,
+            claude,
+            resume: conversation.filter(|_| claude),
+        }
+    }
+
+    /// Whether a claude may start on this machine: once caucus's hooks are
+    /// installed.
+    pub(super) fn claude_may_start_here(&self) -> Result<(), String> {
+        self.claude_dir
+            .as_deref()
+            .ok_or_else(|| "$HOME is not set".to_owned())
+            .and_then(crate::hook::check_installed)
+    }
+
+    /// What a `spawn_role(worktree=true)` on `host` is refused for before
+    /// its worktree is made: a role not admitted, a host that cannot take a
+    /// panel now, or a claude that may not start on this machine.
+    pub(crate) fn admit_worktree_spawn(
+        &mut self,
+        role: &str,
+        host: Option<&str>,
+        agent_cli: Option<AgentCli>,
+        model: Option<&str>,
+        inline_prompt: bool,
+    ) -> Result<()> {
+        let cli = match self.admit_role(role, agent_cli, model, inline_prompt)? {
+            Admission::Registered(spec) => spec.agent_cli,
+            Admission::AdHoc => self.generic_role_spec(role).agent_cli,
+        };
+        let remote = host.map(|host| self.remote_target(host)).transpose()?;
+        if agent_cli.unwrap_or(cli) == AgentCli::Claude
+            && remote.is_none()
+            && let Err(why) = self.claude_may_start_here()
+        {
+            anyhow::bail!("cannot start claude for role '{role}': {why}");
+        }
+        Ok(())
+    }
+
+    /// On a resume, before anything is restored: whether every claude
+    /// `record` brings back on this machine can start. A sub-host's daemon
+    /// checks its own as the spawn reaches it.
+    pub(crate) fn check_resume_claude(
+        &self,
+        record: &crate::session::record::SessionRecord,
+    ) -> Result<(), String> {
+        if self.resume_starts_claude(record) {
+            self.claude_may_start_here()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether resuming `record` starts a claude on this machine.
+    pub(crate) fn resume_starts_claude(
+        &self,
+        record: &crate::session::record::SessionRecord,
+    ) -> bool {
+        record
+            .panels
+            .iter()
+            .filter(|p| p.host.is_none())
+            .any(|p| self.relaunch_plan(&p.role, p.agent_cli, None, None).claude)
+    }
+
+    /// [`crate::role::registry::RoleRegistry::admit`] for a spawn of `role`.
+    /// Called by `spawn_panel_inner` for every spawn, and earlier by the
+    /// `spawn_role(worktree=true)` paths ([`Multiplexer::admit_worktree_spawn`])
+    /// so a refused role creates no worktree.
+    pub(crate) fn admit_role(
+        &self,
+        role: &str,
+        agent_cli: Option<AgentCli>,
+        model: Option<&str>,
+        inline_prompt: bool,
+    ) -> Result<Admission<'_>, RoleRejected> {
+        self.config.roles.admit(
+            role,
+            SpawnOverrides {
+                agent_cli,
+                model,
+                inline_prompt,
+            },
+        )
+    }
+
     /// Spec for a free-form (non-preset) role label: the generic `worker`
     /// defaults — tool allowlist, permission mode, default backend — under the
     /// caller's `role` name (`docs/design.md` §6). The main worker pairs this
@@ -692,7 +907,7 @@ impl Multiplexer {
     /// `worker` was somehow removed from the registry (the embedded defaults
     /// make that practically impossible, but the fallback keeps the free-form
     /// path total — a label can never fail to resolve to a spec).
-    fn generic_role_spec(&self, role: &str) -> RoleSpec {
+    pub(super) fn generic_role_spec(&self, role: &str) -> RoleSpec {
         let mut spec = self
             .config
             .roles
@@ -709,6 +924,11 @@ impl Multiplexer {
                 system_prompt_template: "roles/worker.md".to_string(),
                 agent_cli: AgentCli::Claude,
                 model: Some("sonnet".to_string()),
+                tools: None,
+                mcp_config: None,
+                strict_mcp_config: false,
+                skills: Vec::new(),
+                reports_via: Default::default(),
             });
         // The label is the caller's, the defaults are worker's.
         spec.name = role.to_string();
@@ -868,7 +1088,142 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A free-form (non-preset) role label resolves to the generic `worker`
+    /// A closed role set refuses, through the MCP `spawn_role` path, an
+    /// unregistered label (even a built-in preset), an inline prompt on a
+    /// registered role, and a model other than the role's; none spawns a
+    /// panel. With `worktree=true` the refusal comes before any worktree is
+    /// attempted — this temp dir is no git repo, so a worktree attempt would
+    /// have failed with a git error instead.
+    #[tokio::test]
+    async fn closed_role_set_refuses_spawn_role_outside_the_set() {
+        let tmp = TempDir::new().unwrap();
+        write_closed_roles(tmp.path());
+        let mut mux = mux(&tmp);
+
+        let spawn = |role: &str, worktree, model: Option<&str>, prompt: Option<&str>| {
+            ControlRequest::SpawnRole {
+                role: role.into(),
+                placement: crate::mcp::protocol::Placement {
+                    host: None,
+                    worktree,
+                },
+                model: model.map(str::to_string),
+                agent_cli: None,
+                prompt: prompt.map(str::to_string),
+            }
+        };
+        for (req, expected) in [
+            (
+                spawn("worker", false, None, None),
+                "not in the closed role set",
+            ),
+            (
+                spawn("worker", true, None, None),
+                "not in the closed role set",
+            ),
+            (
+                spawn("bl-daq", false, None, Some("be someone else")),
+                "change its prompt",
+            ),
+            (
+                spawn("bl-daq", true, Some("opus"), None),
+                "change its model",
+            ),
+        ] {
+            match mux.execute_control(req) {
+                ControlResponse::Error { message } => assert!(
+                    message.contains(expected),
+                    "expected {expected:?} in {message:?}"
+                ),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(mux.panels().is_empty(), "a refused spawn launches no panel");
+    }
+
+    /// A closed role set takes no override, so a restart relaunches a panel
+    /// on its role's current spec, not the model it recorded: a role edited
+    /// since the panel spawned does not refuse its own restart.
+    #[tokio::test]
+    async fn a_closed_roles_panel_restarts_on_its_current_spec() {
+        let tmp = TempDir::new().unwrap();
+        write_closed_roles(tmp.path());
+        let mut mux = mux(&tmp);
+        let Ok(id) = mux.spawn_panel("bl-daq", None, None, None) else {
+            eprintln!("skipping: no agent CLI on PATH");
+            return;
+        };
+        mux.manifests.get_mut(&id).unwrap().model = Some("opus".into());
+
+        let restarted = mux.restart_panel(id).unwrap();
+        assert_eq!(mux.manifests[&restarted].model.as_deref(), Some("sonnet"));
+        mux.shutdown();
+    }
+
+    /// A claude is not started where caucus's hooks are not installed: its
+    /// turns would be the screen's guess for life.
+    #[tokio::test]
+    async fn a_claude_without_caucus_hooks_is_not_started() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        mux.claude_dir = Some(tmp.path().join("bare-claude-config"));
+        let err = format!(
+            "{:#}",
+            mux.spawn_panel("reviewer", None, None, None).unwrap_err()
+        );
+        assert!(
+            err.contains("cannot start claude for role 'reviewer'"),
+            "{err}"
+        );
+        assert!(err.contains("caucus init --install-hook"), "{err}");
+        assert!(mux.panels().is_empty());
+        assert!(!mux.role_counts.contains_key("reviewer"));
+    }
+
+    /// A role naming an MCP config file that is not there fails its spawn
+    /// with the resolved path, instead of a panel whose claude exits on it.
+    #[tokio::test]
+    async fn a_missing_role_mcp_config_fails_the_spawn() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".caucus")).unwrap();
+        std::fs::write(
+            tmp.path().join(".caucus").join("roles.toml"),
+            "[roles.gated]\n\
+             system_prompt_template = \"roles/worker.md\"\n\
+             mcp_config = \"gate/absent.json\"\n",
+        )
+        .unwrap();
+        let mut mux = mux(&tmp);
+        let err = mux.spawn_panel("gated", None, None, None).unwrap_err();
+        let expected = tmp.path().join("gate/absent.json");
+        assert!(
+            format!("{err:#}").contains(&format!("{} not found", expected.display())),
+            "{err:#}"
+        );
+        assert!(mux.panels().is_empty());
+    }
+
+    /// A role from a `--roles-file` names its MCP config beside that file,
+    /// not in the repo, and the session record keeps the file for a resume.
+    #[tokio::test]
+    async fn a_roles_file_role_resolves_its_mcp_config_beside_the_file() {
+        let tmp = TempDir::new().unwrap();
+        let file = crate::config::tests::write_roles_file(tmp.path());
+        let session = crate::session::Session::new("test", tmp.path().to_path_buf());
+        let config = crate::config::Config::load_with_roles_file(tmp.path(), Some(&file)).unwrap();
+        let (mut mux, _signal, _control) =
+            super::Multiplexer::new(session, config, area(), 'a', super::LaunchMode::Fresh)
+                .unwrap();
+        let err = mux.spawn_panel("bl-main", None, None, None).unwrap_err();
+        let expected = tmp.path().join("gate").join("blgate.json");
+        assert!(
+            format!("{err:#}").contains(&format!("{} not found", expected.display())),
+            "{err:#}"
+        );
+        assert_eq!(mux.build_record().roles_file, Some(file));
+    }
+
+    /// A free-form (non-preset) role label resolves to the generic `worker`    /// A free-form (non-preset) role label resolves to the generic `worker`
     /// defaults under that label — so the main worker can name a role caucus
     /// has never heard of and pair it with an inline prompt.
     #[tokio::test]

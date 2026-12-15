@@ -288,7 +288,7 @@ impl TerminalGuard {
     /// newline — see [`Multiplexer::handle_paste`]).
     ///
     /// When `mouse` is set (`[settings] mouse = true`; off by default), also
-    /// capture the mouse so the scroll wheel reaches caucus as `PageUp`/`PageDown`
+    /// capture the mouse so the scroll wheel reaches caucus
     /// ([`Multiplexer::handle_mouse`]). Capture suppresses the terminal's native
     /// drag-to-select, so the default leaves it off to keep native copy working.
     fn enter(mouse: bool) -> Result<Self> {
@@ -326,26 +326,29 @@ impl Drop for TerminalGuard {
 pub fn run(
     repo: &std::path::Path,
     roles: &[String],
+    roles_file: Option<&std::path::Path>,
+    sock: Option<&std::path::Path>,
     main_cli: Option<AgentCli>,
     prefix: Option<char>,
     topic: Option<String>,
 ) -> Result<()> {
     init_logging(repo);
     require_tty()?;
-    let config = Config::load(repo).context("load caucus configuration")?;
+    let config =
+        Config::load_with_roles_file(repo, roles_file).context("load caucus configuration")?;
     // Explicit --prefix/CAUCUS_PREFIX > `[settings] prefix` > the tmux-aware
     // default. After `init_logging` so a dodge lands in caucus.log.
     let prefix = crate::input::effective_prefix(prefix, config.settings.prefix);
     let topic = topic.unwrap_or_else(|| default_topic(repo));
-    let session = Session::new(topic, repo.to_path_buf());
+    let mut session = Session::new(topic, repo.to_path_buf());
+    session.control_sock = sock.map(std::path::Path::to_path_buf);
     let roles = roles.to_vec();
 
     // A multi-thread runtime: the signal server and worktree cleanup queue
     // run as tokio tasks alongside the (blocking) event loop.
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     runtime.block_on(async move {
-        let _guard = TerminalGuard::enter(config.settings.mouse)?;
-        let (terminal, mut mux, signal, control) =
+        let (_guard, terminal, mut mux, signal, control) =
             setup(config, session, prefix, LaunchMode::Fresh)?;
         mux.connect_hosts(Vec::new());
         spawn_fresh_roster(&mut mux, &roles, main_cli)?;
@@ -371,6 +374,8 @@ fn default_topic(repo: &std::path::Path) -> String {
 pub fn run_resumed(
     repo: &std::path::Path,
     session_id: crate::session::SessionId,
+    roles_file: Option<&std::path::Path>,
+    sock: Option<&std::path::Path>,
     prefix: Option<char>,
 ) -> Result<()> {
     // Resolve the record first — a missing/corrupt `session.json` fails with a
@@ -384,19 +389,40 @@ pub fn run_resumed(
     })?;
     init_logging(repo);
     require_tty()?;
-    let config = Config::load(repo).context("load caucus configuration")?;
+    let config = resumed_config(repo, &record, roles_file)?;
     // Same resolution chain as a fresh launch (`tui::run`).
     let prefix = crate::input::effective_prefix(prefix, config.settings.prefix);
-    let session = Session::from_record(&record);
+    let session = resumed_session(&record, sock);
 
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     runtime.block_on(async move {
-        let _guard = TerminalGuard::enter(config.settings.mouse)?;
-        let (terminal, mut mux, signal, control) =
+        let (_guard, terminal, mut mux, signal, control) =
             setup(config, session, prefix, LaunchMode::Resume)?;
         restore_roster(&mut mux, &record)?;
         event_loop(terminal, mux, signal, control).await
     })
+}
+
+/// The session a resume runs: the record's, bound at `sock` when given,
+/// else at the control socket path the record kept.
+fn resumed_session(record: &SessionRecord, sock: Option<&std::path::Path>) -> Session {
+    let mut session = Session::from_record(record);
+    if let Some(sock) = sock {
+        session.control_sock = Some(sock.to_path_buf());
+    }
+    session
+}
+
+/// The configuration a resume runs on: its roles from `roles_file` when the
+/// resume names one, else from the roles file the session was started on,
+/// else from the `roles.toml` layers.
+fn resumed_config(
+    repo: &std::path::Path,
+    record: &SessionRecord,
+    roles_file: Option<&std::path::Path>,
+) -> Result<Config> {
+    let roles_file = roles_file.or(record.roles_file.as_deref());
+    Config::load_with_roles_file(repo, roles_file).context("load caucus configuration")
 }
 
 /// Bail cleanly when stdout is not an interactive terminal.
@@ -414,44 +440,36 @@ fn require_tty() -> Result<()> {
 /// The resolved type of the ratatui terminal the event loop drives.
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-/// Build the ratatui terminal and the [`Multiplexer`] (with its socket
-/// servers). Shared by the fresh-launch and resume paths.
+/// Build the [`Multiplexer`] (with its socket servers), then take the
+/// terminal over. Shared by the fresh-launch and resume paths.
 fn setup(
     config: Config,
     session: Session,
     prefix: char,
     mode: LaunchMode,
 ) -> Result<(
+    TerminalGuard,
     Term,
     Multiplexer,
     crate::signal::server::SignalServer,
     crate::mcp::control_server::ControlServer,
 )> {
+    let mouse = config.settings.mouse;
+    // Panels tile the *body* — the whole screen minus the one-row status bar.
+    let area = body_area(whole_screen()?);
+    let (mux, signal_server, control_server) =
+        Multiplexer::new(session, config, area, prefix, mode).context("build multiplexer")?;
+    let guard = TerminalGuard::enter(mouse)?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(io::stdout())).context("init ratatui terminal")?;
     terminal.clear().ok();
-    // Panels tile the *body* — the whole screen minus the one-row status bar.
-    let area = body_area(whole_screen(&terminal)?);
-    let (mux, signal_server, control_server) =
-        Multiplexer::new(session, config, area, prefix, mode).context("build multiplexer")?;
-    Ok((terminal, mux, signal_server, control_server))
-}
-
-/// The `main` role for the main worker panel, falling back to `reviewer` if a
-/// config override removed it (`docs/design.md` §10).
-fn main_role(mux: &Multiplexer) -> &'static str {
-    if mux.config.roles.contains("main") {
-        "main"
-    } else {
-        warn!("no `main` role configured — falling back to `reviewer` for the main worker panel");
-        "reviewer"
-    }
+    Ok((guard, terminal, mux, signal_server, control_server))
 }
 
 /// Absolute path of the running `caucus` binary — so the `mcp-serve` child is
 /// the exact same build.
 fn caucus_bin() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("caucus"))
+    crate::running_caucus().to_path_buf()
 }
 
 /// Spawn a fresh roster: the main worker panel plus one panel per `roles`.
@@ -461,8 +479,9 @@ fn spawn_fresh_roster(
     roles: &[String],
     main_cli: Option<AgentCli>,
 ) -> Result<()> {
-    let role = main_role(mux);
-    if let Err(err) = mux.spawn_main_panel(role, &caucus_bin(), main_cli) {
+    // roles.toml `main`, checked at config load to name a defined role.
+    let role = mux.config.roles.main_role().to_string();
+    if let Err(err) = mux.spawn_main_panel(&role, &caucus_bin(), main_cli) {
         bail!("failed to spawn the main worker panel: {err:#}");
     }
     for role in roles {
@@ -483,7 +502,14 @@ fn spawn_fresh_roster(
 /// a sub-host comes back once its host connects. The layout mode is restored
 /// last.
 fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
+    const NOT_RESTORED: &str = "could not be restored on resume";
+    // Checked once, before anything is restored, so a missing hook refuses
+    // the whole resume.
+    if let Err(why) = mux.check_resume_claude(record) {
+        bail!("cannot resume session {}: {why}", record.id);
+    }
     let bin = caucus_bin();
+    mux.undo_unconfirmed_rebinds(record);
     let mut panels = record.panels.clone();
     panels.sort_by_key(|p| p.order_index);
     let has_explicit_main = panels.iter().any(|p| p.is_main);
@@ -534,6 +560,9 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
                                     role = %panel.role, error = %format!("{e2}"),
                                     "could not create a fresh worktree — skipping this panel to preserve isolation"
                                 );
+                                if let Some(old) = panel.panel_id {
+                                    mux.close_tasks_of(old, NOT_RESTORED);
+                                }
                                 continue;
                             }
                         }
@@ -543,33 +572,42 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
             None => None,
         };
 
+        let relaunch = mux.relaunch_plan(
+            &panel.role,
+            panel.agent_cli,
+            panel.model.clone(),
+            panel.claude_session_id.clone(),
+        );
+        let resumed = relaunch.resume.is_some();
         let result = if is_main {
             // Restore the main worker on its persisted backend (codex or claude).
-            mux.spawn_main_panel_resume(
-                &panel.role,
-                &bin,
-                panel.claude_session_id.clone(),
-                Some(panel.agent_cli),
-            )
+            mux.spawn_main_panel_resume(&panel.role, &bin, relaunch.resume, relaunch.agent_cli)
         } else {
             mux.spawn_panel_resume(
                 &panel.role,
-                Some(panel.agent_cli),
-                panel.model.clone(),
+                relaunch.agent_cli,
+                relaunch.model,
                 worktree_path.as_ref().map(|(p, _)| p.clone()),
                 worktree_path.as_ref().map(|(_, b)| b.clone()),
-                panel.claude_session_id.clone(),
+                relaunch.resume,
                 // A restored panel keeps its preset role's prompt template; the
                 // inline-prompt path is live `spawn_role` only.
                 None,
                 None,
             )
         };
-        if let Err(err) = result {
-            warn!(
-                role = %panel.role, error = %format!("{err:#}"),
-                "skipping panel on resume"
-            );
+        match result {
+            // The panel's id is new: its tasks follow it.
+            Ok(new) => mux.rebind_tasks(panel.panel_id, new, resumed),
+            Err(err) => {
+                warn!(
+                    role = %panel.role, error = %format!("{err:#}"),
+                    "skipping panel on resume"
+                );
+                if let Some(old) = panel.panel_id {
+                    mux.close_tasks_of(old, NOT_RESTORED);
+                }
+            }
         }
     }
 
@@ -579,6 +617,16 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
     // the next `<role>-N` worktree branch index cannot collide with a surviving
     // branch (and the re-persisted record below carries the true high-water).
     mux.seed_role_counts_floor(&record.role_counts);
+
+    // Every local panel is back or its tasks are closed; a task still naming
+    // some other panel (a crash between a rebind and the record's write) has
+    // none to come back to.
+    let pending: Vec<crate::session::id::PanelId> = panels
+        .iter()
+        .filter(|p| p.host.is_some())
+        .filter_map(|p| p.panel_id)
+        .collect();
+    mux.close_orphaned_tasks(&pending, NOT_RESTORED);
 
     // Restore the panel arrangement, then persist the rebuilt roster.
     mux.set_layout_mode(record.layout_mode);
@@ -714,8 +762,7 @@ async fn event_loop(
             }
             Ok(Ok(Event::Mouse(mouse))) => {
                 // Only delivered when mouse capture is on (`[settings]
-                // mouse`). A wheel notch is routed as a `PageUp`/`PageDown`
-                // keypress — no mapping of its own.
+                // mouse`).
                 mux.handle_mouse(mouse);
             }
             Ok(Ok(Event::Resize(w, h))) => {
@@ -779,6 +826,8 @@ async fn event_loop(
         //     answer the deferred MCP call). New panels are pumped by step 4.
         mux.poll_pending_spawns();
         prof.lap("poll_pending_spawns");
+        mux.poll_host_spawns();
+        prof.lap("poll_host_spawns");
 
         // 3c. Sub-host lane fetches — record the commits of each remote
         //     worktree lane whose branch has just been fetched here.
@@ -799,8 +848,8 @@ async fn event_loop(
         //     out of the paste burst (the agent swallows a `\r` while it commits
         //     a `[Pasted text #N]` placeholder) and written here as a discrete
         //     keypress once its delay has elapsed, a tick after the paste landed.
-        //     Input sent to a booting agent is pasted here once the pump above
-        //     has seen it enable bracketed paste.
+        //     Each waiting lane steps on the tick: the pump above may have seen
+        //     its panel enable bracketed paste, go idle or close a chooser.
         mux.poll_pending_submits();
         prof.lap("poll_pending_submits");
 
@@ -853,8 +902,14 @@ async fn event_loop(
         //     (`caucus signal note`); announce it to the main worker. After
         //     round delivery: a finished round is the primary deliverable, and
         //     all pushes share the one-push-per-tick gate.
-        mux.poll_question_notices();
-        prof.lap("poll_question_notices");
+        mux.poll_notices();
+        prof.lap("poll_notices");
+
+        // 6c. Task envelopes — type each panel's next owed A2A task
+        //     instruction or notice into it (never over a chooser; main only
+        //     when deliverable), and record the ones whose send was written.
+        mux.poll_task_delivery();
+        prof.lap("poll_task_delivery");
 
         // 7. Stranded-main guard — if the main worker went idle with no round
         //    registered while sub-panels still run, nothing above can ever
@@ -929,13 +984,13 @@ async fn event_loop(
 }
 
 /// Whole-screen [`Rect`] from the terminal's current size.
-fn whole_screen(terminal: &Terminal<CrosstermBackend<Stdout>>) -> Result<Rect> {
-    let size = terminal.size().context("read terminal size")?;
+fn whole_screen() -> Result<Rect> {
+    let (width, height) = crossterm::terminal::size().context("read terminal size")?;
     Ok(Rect {
         x: 0,
         y: 0,
-        width: size.width,
-        height: size.height,
+        width,
+        height,
     })
 }
 
@@ -990,20 +1045,36 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, mux: &Multiplexer) ->
             }
 
             let status = status_line(mux);
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    status,
-                    Style::default().fg(Color::Black).bg(Color::Cyan),
-                )),
-                status_row,
-            );
+            let style = if mux.main_untracked() {
+                Style::default().fg(Color::White).bg(Color::Red)
+            } else {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            };
+            frame.render_widget(Paragraph::new(Span::styled(status, style)), status_row);
         })
         .context("draw frame")?;
     Ok(())
 }
 
+/// What the status bar leads with while the main worker's claude is
+/// untracked ([`Multiplexer::main_untracked`]), for as long as it is.
+const UNTRACKED_MAIN: &str = "main의 claude가 2.1.246보다 낮아 caucus가 추적하지 못합니다 — \
+                              claude를 업데이트하고 caucus를 다시 시작하세요";
+
 /// One-line status bar: panel count, focus, working-panel count, and the keymap hint.
 fn status_line(mux: &Multiplexer) -> String {
+    let line = status_hints(mux);
+    if !mux.main_untracked() {
+        line
+    } else if mux.pending_close().is_some() || mux.scroll_state().is_some() {
+        // The modal prompt the user is answering keeps the front of the bar.
+        format!("{line} · {UNTRACKED_MAIN}")
+    } else {
+        format!(" {UNTRACKED_MAIN} ·{line}")
+    }
+}
+
+fn status_hints(mux: &Multiplexer) -> String {
     let focused = mux
         .focused()
         .and_then(|id| mux.panels().iter().find(|p| p.id == id))
@@ -1060,6 +1131,173 @@ mod tests {
     use super::*;
     use crate::session::record::PanelRecord;
 
+    /// While main's claude is untracked the status bar leads with the fix;
+    /// otherwise it says nothing of it.
+    #[tokio::test]
+    async fn the_status_bar_tells_the_user_main_is_untracked() {
+        use crate::session::runtime::test_support::{mux, untracked_main};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        assert!(!status_line(&mux).contains(UNTRACKED_MAIN));
+        untracked_main(&mut mux);
+        assert!(
+            status_line(&mux).starts_with(&format!(" {UNTRACKED_MAIN} · caucus")),
+            "{}",
+            status_line(&mux)
+        );
+        mux.shutdown();
+    }
+
+    /// A resume that would start a claude where caucus's hooks are missing
+    /// is refused with the reason before anything is restored: no panel is
+    /// started and the session record is left as it was.
+    #[tokio::test]
+    async fn a_resume_where_a_claude_cannot_start_restores_nothing() {
+        use crate::session::runtime::test_support::{mux, without_claude_hooks};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        without_claude_hooks(&mut mux, &tmp);
+        resume_is_refused(&mut mux, &tmp, "caucus init --install-hook");
+    }
+
+    /// Only a resume that starts a claude on this machine checks caucus's
+    /// hooks here: one whose claudes run on a sub-host leaves that to its
+    /// daemon.
+    #[tokio::test]
+    async fn only_a_resume_that_starts_a_claude_here_checks_its_hooks() {
+        use crate::role::spec::AgentCli::{Claude, Codex};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut mux = crate::session::runtime::test_support::mux(&tmp);
+
+        let panel = |role: &str, agent_cli, order_index, host: Option<&str>| PanelRecord {
+            role: role.into(),
+            agent_cli,
+            model: None,
+            order_index,
+            is_main: order_index == 0,
+            worktree_branch: None,
+            claude_session_id: None,
+            host: host.map(str::to_owned),
+            agent_id: None,
+            panel_id: Some(crate::session::id::PanelId::new()),
+            attribution: Default::default(),
+        };
+        let mut record = SessionRecord {
+            id: crate::session::SessionId::new(),
+            topic: "t".into(),
+            repo_path: tmp.path().to_path_buf(),
+            created_at: chrono::Utc::now(),
+            layout_mode: crate::render::LayoutMode::Tiled,
+            panels: vec![
+                panel("main", Codex, 0, None),
+                panel("worker", Claude, 1, Some("box")),
+            ],
+            role_counts: std::collections::HashMap::new(),
+            roles_file: None,
+            control_sock: None,
+        };
+        assert!(!mux.resume_starts_claude(&record));
+        record.panels.push(panel("worker", Claude, 2, None));
+        assert!(mux.resume_starts_claude(&record));
+        mux.shutdown();
+    }
+
+    fn resume_is_refused(mux: &mut Multiplexer, tmp: &tempfile::TempDir, says: &str) {
+        let panel = |role: &str, agent_cli, order_index| PanelRecord {
+            role: role.into(),
+            agent_cli,
+            model: None,
+            order_index,
+            is_main: order_index == 0,
+            worktree_branch: None,
+            claude_session_id: None,
+            host: None,
+            agent_id: None,
+            panel_id: Some(crate::session::id::PanelId::new()),
+            attribution: Default::default(),
+        };
+        let record = SessionRecord {
+            id: crate::session::SessionId::new(),
+            topic: "t".into(),
+            repo_path: tmp.path().to_path_buf(),
+            created_at: chrono::Utc::now(),
+            layout_mode: crate::render::LayoutMode::Tiled,
+            panels: vec![
+                panel("main", crate::role::spec::AgentCli::Codex, 0),
+                panel("worker", crate::role::spec::AgentCli::Claude, 1),
+            ],
+            role_counts: std::collections::HashMap::new(),
+            roles_file: None,
+            control_sock: None,
+        };
+        let err = restore_roster(mux, &record).unwrap_err().to_string();
+        assert!(err.contains(says), "{err}");
+        assert!(mux.panels().is_empty());
+        mux.shutdown();
+    }
+
+    /// A resume loads the roles file its session started on, unless it is
+    /// given another, which it then runs on.
+    #[test]
+    fn a_resume_uses_the_sessions_roles_file_unless_given_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = crate::config::tests::write_roles_file(tmp.path());
+        let other = tmp.path().join("other.toml");
+        std::fs::write(&other, "[roles.solo]\nsystem_prompt_template = \"\"\n").unwrap();
+        let mut record = SessionRecord {
+            id: crate::session::SessionId::new(),
+            topic: "t".into(),
+            repo_path: tmp.path().to_path_buf(),
+            created_at: chrono::Utc::now(),
+            layout_mode: crate::render::LayoutMode::Tiled,
+            panels: Vec::new(),
+            role_counts: std::collections::HashMap::new(),
+            roles_file: Some(file.clone()),
+            control_sock: None,
+        };
+        let config = resumed_config(tmp.path(), &record, None).unwrap();
+        assert_eq!(config.roles_file.as_deref(), Some(file.as_path()));
+        assert_eq!(config.roles.main_role(), "bl-main");
+
+        let config = resumed_config(tmp.path(), &record, Some(&other)).unwrap();
+        assert_eq!(config.roles_file.as_deref(), Some(other.as_path()));
+        assert!(config.roles.get("solo").is_ok());
+
+        record.roles_file = None;
+        let config = resumed_config(tmp.path(), &record, None).unwrap();
+        assert_eq!(config.roles_file, None);
+    }
+
+    /// A resume binds the control socket its session was given, unless it
+    /// is given another; a session given none keeps the default path.
+    #[test]
+    fn a_resume_binds_the_sessions_control_socket_unless_given_one() {
+        let mut record = SessionRecord {
+            id: crate::session::SessionId::new(),
+            topic: "t".into(),
+            repo_path: "/repo".into(),
+            created_at: chrono::Utc::now(),
+            layout_mode: crate::render::LayoutMode::Tiled,
+            panels: Vec::new(),
+            role_counts: std::collections::HashMap::new(),
+            roles_file: None,
+            control_sock: Some("/gate/ctl.sock".into()),
+        };
+        use std::path::Path;
+        let path = |s: Session| s.control_sock_path();
+        assert_eq!(
+            path(resumed_session(&record, None)),
+            Path::new("/gate/ctl.sock")
+        );
+        let other = Path::new("/gate/other.sock");
+        assert_eq!(path(resumed_session(&record, Some(other))), other);
+        record.control_sock = None;
+        assert_eq!(
+            path(resumed_session(&record, None)),
+            crate::session::runtime::control_socket_path(record.id)
+        );
+    }
+
     fn panel_record(order_index: usize, is_main: bool) -> PanelRecord {
         PanelRecord {
             role: format!("role-{order_index}"),
@@ -1071,6 +1309,8 @@ mod tests {
             claude_session_id: None,
             host: None,
             agent_id: None,
+            panel_id: None,
+            attribution: Default::default(),
         }
     }
 

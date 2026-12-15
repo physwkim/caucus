@@ -21,10 +21,12 @@ pub(crate) const GLOBAL_HOOK_FILENAME: &str = "caucus-turn-signal";
 /// serves all of them: `Stop` passes no argument — the script defaults to
 /// posting a `stop` turn signal, keeping its settings command byte-identical
 /// to prior installs — while the lifecycle events name themselves, and
-/// `caucus signal post` lifts the payload's own `trigger` / `source` field
-/// from stdin. `PostCompact` + `SessionStart` exist because a local slash
-/// command (`/compact`, `/clear`) runs no agent turn: no Stop hook ever fires
-/// for it, so without them a panel given one wedges in `working` forever.
+/// `caucus signal post` lifts the payload's own `trigger` / `source` field,
+/// or the send ids in its `prompt`, from stdin. `PostCompact` + `SessionStart` exist because a
+/// local slash command (`/compact`, `/clear`) runs no agent turn: no Stop hook
+/// ever fires for it, so without them a panel given one wedges in `working`
+/// forever. `UserPromptSubmit` reports each prompt claude takes, the turns a
+/// panel's `\r`s cannot tell apart.
 ///
 /// This list is the whole truth about which caucus hooks belong in
 /// `settings.json`: `init` prunes caucus-owned hooks under *every* event the
@@ -36,6 +38,7 @@ pub(crate) const HOOK_EVENTS: &[(&str, Option<&str>)] = &[
     ("Stop", None),
     ("PostCompact", Some("post-compact")),
     ("SessionStart", Some("session-start")),
+    ("UserPromptSubmit", Some("prompt-submit")),
 ];
 
 /// The `settings.json` hook command for one installed event: the script path,
@@ -63,6 +66,89 @@ pub(crate) fn hook_event_command(script: &Path, arg: Option<&str>) -> String {
 /// anywhere ever signalled and no round ever settled.
 pub(crate) fn hook_script_path(claude_dir: &Path) -> PathBuf {
     claude_dir.join("hooks").join(GLOBAL_HOOK_FILENAME)
+}
+
+/// The line a turn-signal script declares its version on, followed by it.
+const SCRIPT_VERSION_LINE: &str = "# caucus-turn-signal v";
+
+/// The version `script` declares; none for a script from before versions.
+pub(crate) fn script_version(script: &str) -> Option<u32> {
+    script
+        .lines()
+        .find_map(|line| line.strip_prefix(SCRIPT_VERSION_LINE)?.trim().parse().ok())
+}
+
+/// Why the turn-signal script at `script` does not serve this caucus: it is
+/// missing, not executable, or older than
+/// [`TURN_SIGNAL_MIN`](crate::init::TURN_SIGNAL_MIN). Any version since
+/// serves, another build's included.
+pub(crate) fn script_unusable(script: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable =
+        std::fs::metadata(script).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if !runnable {
+        return Some("is missing or not executable".into());
+    }
+    let min = crate::init::TURN_SIGNAL_MIN;
+    match std::fs::read_to_string(script)
+        .ok()
+        .as_deref()
+        .and_then(script_version)
+    {
+        Some(version) if version >= min => None,
+        Some(version) => Some(format!(
+            "is v{version}, older than the v{min} this caucus needs"
+        )),
+        None => Some(format!(
+            "declares no version, older than the v{min} this caucus needs"
+        )),
+    }
+}
+
+/// Whether caucus's hooks are installed under `claude_dir`: the turn-signal
+/// script there serves this caucus ([`script_unusable`]), and
+/// `settings.json` runs it for every event of [`HOOK_EVENTS`]. A claude panel
+/// is started only where they are, so its hooks report its submits, turns and
+/// local commands from its first byte; `Err` says what is missing. Nothing
+/// here writes: `caucus init --install-hook` writes this build's script, and
+/// a sub-host's bridge writes it, on each connect, only where it would not
+/// serve ([`HookScript::KeepCompatible`](crate::init::HookScript)).
+pub(crate) fn check_installed(claude_dir: &Path) -> Result<(), String> {
+    const FIX: &str = "run `caucus init --install-hook`";
+    let script = hook_script_path(claude_dir);
+    if let Some(why) = script_unusable(&script) {
+        return Err(format!(
+            "the turn-signal hook script {} {why}; {FIX}",
+            script.display()
+        ));
+    }
+    let script = script.canonicalize().unwrap_or(script);
+    let path = claude_dir.join("settings.json");
+    let settings: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .ok_or_else(|| format!("{} is missing or not JSON; {FIX}", path.display()))?;
+    let missing: Vec<&str> = HOOK_EVENTS
+        .iter()
+        .filter(|(event, arg)| {
+            !current_hook_present(&settings, event, &hook_event_command(&script, *arg))
+        })
+        .map(|(event, _)| *event)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} runs no current caucus hook for {}; {FIX}",
+            path.display(),
+            missing.join(", ")
+        ))
+    }
+}
+
+/// This user's `~/.claude`, where Claude Code reads its settings.
+pub(crate) fn home_claude_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
 }
 
 /// Whether a Stop-hook `command` belongs to caucus: it runs caucus's hook script
@@ -132,6 +218,79 @@ fn collect_strings<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
 mod tests {
     use super::*;
 
+    /// The hooks count as installed only when the script runs and every hook
+    /// event runs its current command: a missing script, a settings file
+    /// without hooks, and one a hook event is missing from are each refused.
+    #[test]
+    fn check_installed_needs_the_script_and_every_event() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("claude");
+        let err = check_installed(&dir).unwrap_err();
+        assert!(err.contains("missing or not executable"), "{err}");
+
+        crate::init::install_claude_hook(&dir, crate::init::HookScript::Replace).unwrap();
+        assert_eq!(check_installed(&dir), Ok(()));
+
+        let path = dir.join("settings.json");
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        settings["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("UserPromptSubmit");
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let err = check_installed(&dir).unwrap_err();
+        assert!(err.contains("UserPromptSubmit"), "{err}");
+        assert!(!err.contains("Stop"), "{err}");
+
+        std::fs::write(&path, "{").unwrap();
+        let err = check_installed(&dir).unwrap_err();
+        assert!(err.contains("not JSON"), "{err}");
+    }
+
+    /// A script serves this caucus by the version it declares: one newer,
+    /// another build's, is accepted, and a bridge's install keeps it; one
+    /// older or declaring none is refused with the fix and left as it was by
+    /// the check, and a bridge's install writes this build's over it, as
+    /// `caucus init --install-hook` does over any.
+    #[test]
+    fn a_hook_script_serves_by_the_version_it_declares() {
+        use crate::init::{HookScript, TURN_SIGNAL_MIN, TURN_SIGNAL_SCRIPT, install_claude_hook};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("claude");
+        install_claude_hook(&dir, HookScript::Replace).unwrap();
+        assert!(script_version(TURN_SIGNAL_SCRIPT) >= Some(TURN_SIGNAL_MIN));
+        let script = hook_script_path(&dir);
+        let read = || std::fs::read_to_string(&script).unwrap();
+        let declaring = |v: u32| format!("#!/bin/sh\n# caucus-turn-signal v{v}\nexit 0\n");
+
+        let newer = declaring(TURN_SIGNAL_MIN + 1);
+        std::fs::write(&script, &newer).unwrap();
+        assert_eq!(check_installed(&dir), Ok(()));
+        install_claude_hook(&dir, HookScript::KeepCompatible).unwrap();
+        assert_eq!(read(), newer);
+
+        let unversioned = "#!/bin/sh\nexec caucus signal post --kind \"${1:-stop}\"\n";
+        for old in [declaring(TURN_SIGNAL_MIN - 1), unversioned.to_string()] {
+            std::fs::write(&script, &old).unwrap();
+            let err = check_installed(&dir).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "older than the v{TURN_SIGNAL_MIN} this caucus needs"
+                )),
+                "{err}"
+            );
+            assert!(err.contains("run `caucus init --install-hook`"), "{err}");
+            assert_eq!(read(), old);
+            install_claude_hook(&dir, HookScript::KeepCompatible).unwrap();
+            assert_eq!(read(), TURN_SIGNAL_SCRIPT);
+        }
+
+        std::fs::write(&script, &newer).unwrap();
+        install_claude_hook(&dir, HookScript::Replace).unwrap();
+        assert_eq!(read(), TURN_SIGNAL_SCRIPT);
+    }
+
     /// The current, machine-wide hook script.
     const GLOBAL_HOOK_SCRIPT: &str = "/home/me/.claude/hooks/caucus-turn-signal";
     /// A legacy per-project hook script (pre-migration).
@@ -190,6 +349,10 @@ mod tests {
                 (
                     "SessionStart",
                     format!("{GLOBAL_HOOK_SCRIPT} session-start")
+                ),
+                (
+                    "UserPromptSubmit",
+                    format!("{GLOBAL_HOOK_SCRIPT} prompt-submit")
                 ),
             ]
         );

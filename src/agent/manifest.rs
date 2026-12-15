@@ -46,7 +46,7 @@ impl AgentStatus {
 /// mark was recorded after the moment the mark names, which is how a reader
 /// tells the current turn's message or note from an earlier turn's. Valid only
 /// against the manifest it was taken from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TurnMark(usize);
 
 /// Authoritative on-disk record for one agent (`docs/design.md` §8.1).
@@ -75,18 +75,30 @@ pub struct AgentManifest {
     /// (`docs/design.md` §7.4, §8.5). Backs `read_panel(mode=last_message)`.
     #[serde(default)]
     pub(crate) last_message: Option<String>,
-    /// Claude Code's own conversation id, lifted from the Stop hook payload's
-    /// `session_id` field. `claude --resume <id>` needs this to continue the
-    /// agent's conversation after a caucus relaunch. `None` until the first
-    /// turn signal carries one (or for non-claude backends).
+    /// The Claude Code conversation the agent runs: named at spawn
+    /// (`agent::spawn::ClaudeSession`), then the one its own `SessionStart`
+    /// or turn signal names (`docs/design.md` §7.10). `None` for non-claude
+    /// backends.
     #[serde(default)]
     pub(crate) claude_session_id: Option<String>,
+    /// Whether a turn of `claude_session_id` has reached caucus, so the
+    /// conversation exists on disk and `claude --resume` can continue it. A
+    /// conversation named at spawn, or begun by `/clear`, has none yet. A
+    /// manifest without the field predates it, when only a resume or a turn
+    /// signal set the id, so whatever id it holds was started.
+    #[serde(default = "started_before_tracked")]
+    pub(crate) conversation_started: bool,
     /// Path of the agent's conversation transcript (JSONL), lifted from its
     /// turn signals (`TurnSignal::transcript_path`). Lets the main worker read
     /// the whole conversation from disk instead of scraping the terminal.
     /// Kept once learned: a later signal that omits it does not clear it.
     #[serde(default)]
     pub(crate) transcript_path: Option<PathBuf>,
+    /// The sub-host the panel runs on (a `hosts.toml` name), as its PTY said
+    /// when the panel was installed; `None` for this machine. The paths here
+    /// (`transcript_path`, `worktree_path`) are on that host.
+    #[serde(default)]
+    pub(crate) host: Option<String>,
     /// The agent's most recent mid-turn note (`caucus signal note`), rendered
     /// as `[kind] body`. The full history is in the lane events; this scalar
     /// is the display convenience `list_panels` surfaces, like `last_message`.
@@ -97,6 +109,13 @@ pub struct AgentManifest {
     /// `last_note`: full history in the lane events, scalar for `list_panels`.
     #[serde(default)]
     pub(crate) last_notification: Option<String>,
+    /// How many of `lane_events` have been published to `lane_bus`. Only
+    /// `to_disk` advances it, after a successful write, so what lies past it
+    /// is exactly what this process persisted but has not yet published. Not
+    /// serialised: `read` sets it to the loaded length, since history on disk
+    /// was published (or not) by whoever wrote it.
+    #[serde(skip)]
+    published: usize,
 }
 
 impl AgentManifest {
@@ -131,9 +150,12 @@ impl AgentManifest {
             error: None,
             last_message: None,
             claude_session_id: None,
+            conversation_started: false,
             transcript_path: None,
+            host: None,
             last_note: None,
             last_notification: None,
+            published: 0,
         }
     }
 
@@ -143,10 +165,17 @@ impl AgentManifest {
         self.last_message.as_deref()
     }
 
-    /// Claude Code's conversation id for this agent, if a turn signal has
-    /// carried one — what `claude --resume` needs to continue the session.
+    /// The Claude Code conversation this agent runs (see the field).
     pub fn claude_session_id(&self) -> Option<&str> {
         self.claude_session_id.as_deref()
+    }
+
+    /// The conversation `claude --resume` can continue: the agent's own, once
+    /// a turn of it has reached caucus.
+    pub fn resumable_session_id(&self) -> Option<&str> {
+        self.claude_session_id
+            .as_deref()
+            .filter(|_| self.conversation_started)
     }
 
     /// Path of the agent's conversation transcript (JSONL), if a turn signal
@@ -172,15 +201,23 @@ impl AgentManifest {
     /// local command, a reconciled wedge, or a stalled prompt: the four ways a
     /// turn closes.
     pub fn turn_ended_since(&self, mark: TurnMark) -> bool {
-        self.events_since(mark).iter().any(|e| {
-            matches!(
-                e.kind,
-                LaneEventKind::TurnCompleted
-                    | LaneEventKind::LocalCommandCompleted { .. }
-                    | LaneEventKind::TurnReconciled
-                    | LaneEventKind::PromptStalled
-            )
-        })
+        self.turn_ended_between(mark, self.mark())
+    }
+
+    pub fn turn_ended_between(&self, from: TurnMark, to: TurnMark) -> bool {
+        self.lane_events
+            .get(from.0..to.0)
+            .unwrap_or(&[])
+            .iter()
+            .any(|e| {
+                matches!(
+                    e.kind,
+                    LaneEventKind::TurnCompleted
+                        | LaneEventKind::LocalCommandCompleted { .. }
+                        | LaneEventKind::TurnReconciled
+                        | LaneEventKind::PromptStalled
+                )
+            })
     }
 
     /// Whether a prompt submitted at or after `mark` stalled
@@ -191,15 +228,20 @@ impl AgentManifest {
             .any(|e| matches!(e.kind, LaneEventKind::PromptStalled))
     }
 
-    /// The final message of a turn that **ended at or after `mark`**, or
-    /// `None` if no turn signal arrived since. `last_message` is written only
-    /// beside a `TurnCompleted` event (`record_turn_completed`), so a
-    /// `TurnCompleted` past `mark` is what proves the message is not an
-    /// earlier turn's.
+    /// The final message a turn signal brought **at or after `mark`**, or
+    /// `None` if none arrived since. `last_message` is written only beside a
+    /// `TurnCompleted` (`record_turn_completed`) or, on a Screen-mode panel, a
+    /// `TurnReported` (`record_turn_report`), so one past `mark` is what
+    /// proves the message is not an earlier turn's.
     pub fn last_message_since(&self, mark: TurnMark) -> Option<&str> {
         self.events_since(mark)
             .iter()
-            .any(|e| matches!(e.kind, LaneEventKind::TurnCompleted))
+            .any(|e| {
+                matches!(
+                    e.kind,
+                    LaneEventKind::TurnCompleted | LaneEventKind::TurnReported
+                )
+            })
             .then(|| self.last_message())
             .flatten()
     }
@@ -322,10 +364,14 @@ pub(crate) fn write(
 /// ended. `TurnCompleted` is appended for every kind: the turn *did* end, which
 /// is what the signal means and what the panel's turn counter counts. A plain
 /// `Stop` clears any prior blocker and lands the agent in `Idle`.
+///
+/// `moves`: the signal's conversation becomes the panel's
+/// ([`crate::signal::TurnSignal`]'s, `docs/design.md` §7.10).
 pub(crate) fn record_turn_completed(
     manifest: &mut AgentManifest,
     session_root: &Path,
     signal: &crate::signal::TurnSignal,
+    moves: bool,
 ) -> Result<(), ManifestError> {
     use super::lane_event::LaneFailureClass;
     use crate::signal::TurnKind;
@@ -333,26 +379,7 @@ pub(crate) fn record_turn_completed(
     manifest
         .lane_events
         .push(LaneEvent::now(LaneEventKind::TurnCompleted));
-    manifest.last_message = signal.last_message.clone();
-
-    // Lift Claude Code's own conversation id from the Stop hook payload — it
-    // is what `claude --resume <id>` needs to continue this agent after a
-    // caucus relaunch. Absent for non-claude backends; keep any prior value
-    // if a later signal omits it.
-    if let Some(sid) = signal
-        .raw_hook_payload
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
-    {
-        manifest.claude_session_id = Some(sid.to_string());
-    }
-
-    // Same keep-if-absent rule as the conversation id: the transcript path is
-    // stable for the agent's lifetime, so a signal without one (codex, a
-    // malformed payload) must not erase what an earlier signal taught us.
-    if let Some(path) = &signal.transcript_path {
-        manifest.transcript_path = Some(path.clone());
-    }
+    note_turn_signal(manifest, signal, moves);
 
     // A non-Stop turn signal carries a failure. One match produces both the
     // blocker `derived_state` reads and the timeline event that records it, so
@@ -385,6 +412,53 @@ pub(crate) fn record_turn_completed(
         manifest.error.as_deref(),
         manifest.current_blocker.as_ref(),
     );
+    to_disk(manifest, session_root)
+}
+
+/// Record what a turn signal of a Screen-mode panel says — its message and
+/// transcript — as a `TurnReported` event, without ending a turn or moving
+/// `derived_state`: its turns are its screen's.
+pub(crate) fn record_turn_report(
+    manifest: &mut AgentManifest,
+    session_root: &Path,
+    signal: &crate::signal::TurnSignal,
+    moves: bool,
+) -> Result<(), ManifestError> {
+    manifest
+        .lane_events
+        .push(LaneEvent::now(LaneEventKind::TurnReported));
+    note_turn_signal(manifest, signal, moves);
+    to_disk(manifest, session_root)
+}
+
+/// Store a turn signal's message and transcript, and, if it `moves`, its
+/// conversation. Absent fields keep what an earlier signal taught.
+fn note_turn_signal(manifest: &mut AgentManifest, signal: &crate::signal::TurnSignal, moves: bool) {
+    manifest.last_message = signal.last_message.clone();
+    if moves && let Some(sid) = signal.conversation() {
+        manifest.claude_session_id = Some(sid.to_string());
+        manifest.conversation_started = true;
+    }
+    if let Some(path) = &signal.transcript_path {
+        manifest.transcript_path = Some(path.clone());
+    }
+}
+
+fn started_before_tracked() -> bool {
+    true
+}
+
+/// Move the agent to the conversation its own `SessionStart` names
+/// (`docs/design.md` §7.10), so a relaunch resumes it. `started`: whether
+/// that conversation already has turns.
+pub(crate) fn record_conversation(
+    manifest: &mut AgentManifest,
+    session_root: &Path,
+    claude_session_id: &str,
+    started: bool,
+) -> Result<(), ManifestError> {
+    manifest.claude_session_id = Some(claude_session_id.to_string());
+    manifest.conversation_started = started;
     to_disk(manifest, session_root)
 }
 
@@ -549,6 +623,22 @@ pub(crate) fn record_notification(
     )
 }
 
+/// Record on `manifest`'s timeline that its claude's hook signals cannot be
+/// attributed (`docs/design.md` §7.10), with no state transition.
+pub(crate) fn record_unattributed(
+    manifest: &mut AgentManifest,
+    session_root: &Path,
+    body: &str,
+) -> Result<(), ManifestError> {
+    write(
+        manifest,
+        session_root,
+        Some(LaneEvent::now(LaneEventKind::HooksUnattributed {
+            body: body.to_string(),
+        })),
+    )
+}
+
 /// Mark an agent's process as exited (`docs/design.md` §8.3).
 ///
 /// Single owner of the terminal `Exited` transition: flips `status` to
@@ -568,9 +658,37 @@ pub(crate) fn record_exited(
     to_disk(manifest, session_root)
 }
 
-/// Atomic on-disk write of the JSON + Markdown pair. Module-private — callers
-/// go through `write()`.
-fn to_disk(manifest: &AgentManifest, session_root: &Path) -> Result<(), ManifestError> {
+/// Atomic on-disk write of the JSON + Markdown pair, then publication of the
+/// events it persisted (`lane_bus`). Module-private — callers go through
+/// `write()` or a `record_*` owner.
+fn to_disk(manifest: &mut AgentManifest, session_root: &Path) -> Result<(), ManifestError> {
+    persist(manifest, session_root)?;
+    for (index, event) in manifest
+        .lane_events
+        .iter()
+        .enumerate()
+        .skip(manifest.published)
+    {
+        super::lane_bus::publish(super::lane_bus::LaneEventRecord {
+            session_id: manifest.session_id,
+            panel_id: manifest.panel_id,
+            agent_id: manifest.agent_id,
+            agent_name: manifest.agent_name.clone(),
+            role: manifest.role.clone(),
+            index,
+            lane_event: event.clone(),
+            transcript_path: manifest.transcript_path.clone(),
+            host: manifest
+                .host
+                .clone()
+                .unwrap_or_else(|| crate::config::hosts::LOCAL_HOST.to_owned()),
+        });
+    }
+    manifest.published = manifest.lane_events.len();
+    Ok(())
+}
+
+fn persist(manifest: &AgentManifest, session_root: &Path) -> Result<(), ManifestError> {
     let path = AgentManifest::json_path(session_root, manifest.agent_id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -589,7 +707,9 @@ fn to_disk(manifest: &AgentManifest, session_root: &Path) -> Result<(), Manifest
 /// Read a manifest by id under a session root.
 pub fn read(session_root: &Path, agent_id: AgentId) -> Result<AgentManifest, ManifestError> {
     let bytes = std::fs::read(AgentManifest::json_path(session_root, agent_id))?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let mut manifest: AgentManifest = serde_json::from_slice(&bytes)?;
+    manifest.published = manifest.lane_events.len();
+    Ok(manifest)
 }
 
 fn render_md(m: &AgentManifest) -> String {
@@ -631,6 +751,7 @@ fn event_label(kind: &LaneEventKind) -> String {
         LaneEventKind::Started => "started".into(),
         LaneEventKind::PromptDelivered => "prompt_delivered".into(),
         LaneEventKind::TurnCompleted => "turn_completed".into(),
+        LaneEventKind::TurnReported => "turn_reported".into(),
         LaneEventKind::LocalCommandCompleted { command } => {
             format!("local_command_completed ({command})")
         }
@@ -657,12 +778,14 @@ fn event_label(kind: &LaneEventKind) -> String {
         LaneEventKind::NotificationSeen { body } => {
             format!("notification ({body})")
         }
+        LaneEventKind::HooksUnattributed { body } => format!("hooks_unattributed ({body})"),
         LaneEventKind::WorktreeCreated { path } => {
             format!("worktree_created ({})", path.display())
         }
         LaneEventKind::WorktreeRemoved { path } => {
             format!("worktree_removed ({})", path.display())
         }
+        LaneEventKind::TaskReminded { task } => format!("task_reminded ({task})"),
     }
 }
 
@@ -716,7 +839,7 @@ mod tests {
             Some("review done".into()),
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
 
         assert_eq!(manifest.derived_state(), DerivedState::Idle);
         assert_eq!(manifest.last_message(), Some("review done"));
@@ -759,7 +882,7 @@ mod tests {
         };
         let note = |body: &str| AgentNote::now(sid, pid, NoteKind::Progress, body.into());
         record_note(&mut manifest, tmp.path(), &note("old note")).unwrap();
-        record_turn_completed(&mut manifest, tmp.path(), &stop("old")).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &stop("old"), true).unwrap();
 
         let mark = manifest.mark();
         assert!(!manifest.turn_ended_since(mark));
@@ -771,7 +894,7 @@ mod tests {
         assert_eq!(manifest.last_message_since(mark), None);
 
         record_note(&mut manifest, tmp.path(), &note("new note")).unwrap();
-        record_turn_completed(&mut manifest, tmp.path(), &stop("new")).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &stop("new"), true).unwrap();
         assert_eq!(manifest.last_message_since(mark), Some("new"));
         assert_eq!(
             manifest.last_note_since(mark).as_deref(),
@@ -804,7 +927,7 @@ mod tests {
             Some("prior turn".into()),
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(manifest.derived_state(), DerivedState::Idle);
 
         // Delivering a prompt reopens the turn.
@@ -922,12 +1045,56 @@ mod tests {
             Some("done".into()),
             serde_json::json!({ "session_id": "claude-conv-7b2", "cwd": "/repo" }),
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(manifest.claude_session_id(), Some("claude-conv-7b2"));
 
         // Persisted: a fresh read sees the same id.
         let back = read(tmp.path(), manifest.agent_id).unwrap();
         assert_eq!(back.claude_session_id(), Some("claude-conv-7b2"));
+        assert_eq!(back.resumable_session_id(), Some("claude-conv-7b2"));
+
+        // `/clear` moves the agent to a conversation with no turn yet.
+        record_conversation(&mut manifest, tmp.path(), "claude-conv-8c3", false).unwrap();
+        assert_eq!(manifest.claude_session_id(), Some("claude-conv-8c3"));
+        assert_eq!(manifest.resumable_session_id(), None);
+        let back = read(tmp.path(), manifest.agent_id).unwrap();
+        assert_eq!(
+            back.resumable_session_id(),
+            None,
+            "written false stays false"
+        );
+    }
+
+    /// A manifest written before `conversation_started` existed got its id
+    /// only from a resume or a turn signal: the id is resumable after a read.
+    #[test]
+    fn a_legacy_manifests_conversation_is_resumable() {
+        let mut manifest = AgentManifest::new(
+            SessionId::new(),
+            PanelId::new(),
+            "worker",
+            "worker-1",
+            AgentCli::Claude,
+            None,
+        );
+        manifest.claude_session_id = Some("claude-conv-old".into());
+        let mut legacy = serde_json::to_value(&manifest).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("conversation_started")
+            .unwrap();
+        let back: AgentManifest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.resumable_session_id(), Some("claude-conv-old"));
+
+        let mut idless = serde_json::to_value(&back).unwrap();
+        idless["claude_session_id"] = serde_json::Value::Null;
+        idless
+            .as_object_mut()
+            .unwrap()
+            .remove("conversation_started");
+        let back: AgentManifest = serde_json::from_value(idless).unwrap();
+        assert_eq!(back.resumable_session_id(), None);
     }
 
     /// A turn signal without a `session_id` in its payload leaves the
@@ -952,7 +1119,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(manifest.claude_session_id(), Some("kept-id"));
     }
 
@@ -980,7 +1147,7 @@ mod tests {
             Some("done".into()),
             serde_json::json!({ "transcript_path": "/logs/conv.jsonl" }),
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(
             manifest.transcript_path(),
             Some(Path::new("/logs/conv.jsonl"))
@@ -1095,7 +1262,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(
             manifest.transcript_path(),
             Some(Path::new("/logs/kept.jsonl"))
@@ -1121,7 +1288,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(manifest.derived_state(), DerivedState::InterruptedTransport);
     }
 
@@ -1148,7 +1315,7 @@ mod tests {
             None,
             serde_json::Value::Null,
         );
-        record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
         assert_eq!(
             manifest.derived_state(),
             DerivedState::BlockedPermissionPrompt
@@ -1186,7 +1353,7 @@ mod tests {
                 None,
                 serde_json::Value::Null,
             );
-            record_turn_completed(&mut manifest, tmp.path(), &signal).unwrap();
+            record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
 
             let kinds: Vec<&LaneEventKind> =
                 manifest.lane_events().iter().map(|e| &e.kind).collect();
@@ -1353,5 +1520,147 @@ mod tests {
         assert_eq!(manifest.lane_events().len(), 2);
         let back = read(tmp.path(), manifest.agent_id).unwrap();
         assert_eq!(back.lane_events().len(), 2);
+    }
+
+    /// Drain the lane bus records `rx` holds for `session`.
+    fn published_for(
+        rx: &mut tokio::sync::broadcast::Receiver<super::super::lane_bus::LaneEventRecord>,
+        session: SessionId,
+    ) -> Vec<super::super::lane_bus::LaneEventRecord> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|r| r.session_id == session)
+            .collect()
+    }
+
+    fn fresh_manifest() -> AgentManifest {
+        AgentManifest::new(
+            SessionId::new(),
+            PanelId::new(),
+            "reviewer",
+            "reviewer-1",
+            AgentCli::Claude,
+            None,
+        )
+    }
+
+    /// Each persisted event is published once, in timeline order, and a
+    /// `TurnCompleted` carries the transcript path its signal taught the
+    /// manifest. A write that appends nothing publishes nothing.
+    #[test]
+    fn persisted_events_are_published_once_in_order() {
+        use crate::signal::{TurnKind, TurnSignal};
+        let mut rx = super::super::lane_bus::subscribe();
+        let tmp = TempDir::new().unwrap();
+        let mut manifest = fresh_manifest();
+        let session = manifest.session_id;
+
+        write(&mut manifest, tmp.path(), None).unwrap();
+        let signal = TurnSignal::now(
+            session,
+            manifest.panel_id,
+            TurnKind::Stop,
+            None,
+            serde_json::json!({ "transcript_path": "/tmp/t.jsonl" }),
+        );
+        record_turn_completed(&mut manifest, tmp.path(), &signal, true).unwrap();
+        write(&mut manifest, tmp.path(), None).unwrap();
+
+        let got = published_for(&mut rx, session);
+        let kinds: Vec<_> = got.iter().map(|r| r.lane_event.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![LaneEventKind::Started, LaneEventKind::TurnCompleted]
+        );
+        assert_eq!(got[0].transcript_path, None);
+        assert_eq!(
+            got[1].transcript_path.as_deref(),
+            Some(Path::new("/tmp/t.jsonl"))
+        );
+        assert_eq!((got[0].index, got[1].index), (0, 1));
+        assert_eq!(got[1].agent_id, manifest.agent_id);
+        assert_eq!(got[1].role, "reviewer");
+    }
+
+    /// A lane record names the panel's host, `local` for this machine, and
+    /// the manifest keeps it on disk.
+    #[test]
+    fn a_published_event_names_its_host() {
+        let mut rx = super::super::lane_bus::subscribe();
+        let tmp = TempDir::new().unwrap();
+        let mut here = fresh_manifest();
+        write(&mut here, tmp.path(), None).unwrap();
+        let mut there = fresh_manifest();
+        there.host = Some("box".into());
+        write(&mut there, tmp.path(), None).unwrap();
+
+        let host = |m: &AgentManifest, rx: &mut _| {
+            let got = published_for(rx, m.session_id);
+            got.iter()
+                .find(|r| r.agent_id == m.agent_id)
+                .map(|r| r.host.clone())
+        };
+        assert_eq!(host(&here, &mut rx).as_deref(), Some("local"));
+        let mut rx = super::super::lane_bus::subscribe();
+        let removed = LaneEventKind::WorktreeRemoved {
+            path: PathBuf::from("/tmp/wt"),
+        };
+        let mut loaded = read(tmp.path(), there.agent_id).unwrap();
+        assert_eq!(loaded.host.as_deref(), Some("box"));
+        write(&mut loaded, tmp.path(), Some(LaneEvent::now(removed))).unwrap();
+        assert_eq!(host(&loaded, &mut rx).as_deref(), Some("box"));
+    }
+
+    /// An event whose write failed is not published; the next successful
+    /// write persists and publishes it.
+    #[test]
+    fn failed_write_publishes_nothing_until_a_later_write_persists_it() {
+        let mut rx = super::super::lane_bus::subscribe();
+        let tmp = TempDir::new().unwrap();
+        // A regular file where the session root should be: `agents/` cannot
+        // be created under it.
+        let not_a_dir = tmp.path().join("file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        let mut manifest = fresh_manifest();
+        let session = manifest.session_id;
+
+        assert!(write(&mut manifest, &not_a_dir, None).is_err());
+        assert!(published_for(&mut rx, session).is_empty());
+
+        write(&mut manifest, tmp.path(), None).unwrap();
+        let kinds: Vec<_> = published_for(&mut rx, session)
+            .into_iter()
+            .map(|r| r.lane_event.kind)
+            .collect();
+        assert_eq!(kinds, vec![LaneEventKind::Started]);
+    }
+
+    /// History loaded from disk is not republished: only what is appended
+    /// after `read` is.
+    #[test]
+    fn read_manifest_publishes_only_new_events() {
+        let tmp = TempDir::new().unwrap();
+        let mut manifest = fresh_manifest();
+        let session = manifest.session_id;
+        write(&mut manifest, tmp.path(), None).unwrap();
+
+        let mut rx = super::super::lane_bus::subscribe();
+        let mut loaded = read(tmp.path(), manifest.agent_id).unwrap();
+        write(&mut loaded, tmp.path(), None).unwrap();
+        assert!(published_for(&mut rx, session).is_empty());
+
+        let removed = LaneEventKind::WorktreeRemoved {
+            path: PathBuf::from("/tmp/wt"),
+        };
+        write(
+            &mut loaded,
+            tmp.path(),
+            Some(LaneEvent::now(removed.clone())),
+        )
+        .unwrap();
+        let got: Vec<_> = published_for(&mut rx, session)
+            .into_iter()
+            .map(|r| (r.index, r.lane_event.kind))
+            .collect();
+        assert_eq!(got, vec![(1, removed)]);
     }
 }

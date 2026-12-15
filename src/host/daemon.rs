@@ -66,10 +66,18 @@ const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const FORGET_CHECK: Duration = Duration::from_secs(60 * 60);
 
 /// The daemon's single-instance lock. Holding it is what makes removing a
-/// stale control socket safe, so [`run`] takes it as an argument.
+/// stale control socket safe, so `run` takes it as an argument.
 #[derive(Debug)]
 pub struct DaemonLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        // A child still being spawned holds a copy of this descriptor until
+        // it execs, which would keep the lock past a close alone.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Take the daemon lock, or `None` when another daemon holds it.
@@ -88,7 +96,7 @@ pub fn lock(paths: &HostPaths) -> Result<Option<DaemonLock>> {
             // The pid is for a human (or a test) looking for the daemon.
             let _ = file.set_len(0);
             let _ = (&file).write_all(format!("{}\n", std::process::id()).as_bytes());
-            Ok(Some(DaemonLock { _file: file }))
+            Ok(Some(DaemonLock { file }))
         }
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(err)) => {
@@ -139,7 +147,7 @@ async fn terminated() {
 /// Serve until `shutdown` resolves, or until a main in another protocol finds
 /// no panel here and another build in this daemon's file; then kill every
 /// panel.
-pub async fn run(
+pub(crate) async fn run(
     paths: HostPaths,
     lock: DaemonLock,
     shutdown: impl Future<Output = ()>,
@@ -164,7 +172,6 @@ pub async fn run(
         signal = %paths.signal_sock.display(),
         "caucus host daemon listening"
     );
-
     let (events_tx, mut events) = mpsc::channel(1024);
     let accept = tokio::spawn(accept_loop(listener, events_tx));
     let (chores_done, mut chore_replies) = mpsc::unbounded_channel();
@@ -444,11 +451,11 @@ enum Attachment {
 
 /// Signals for one receiver, kept until main confirms them: a line handed to
 /// a connection that dies goes out again on the next. `lines[0]` is signal
-/// `base`.
+/// `base`, each with when its hook fired on this host's monotonic clock.
 #[derive(Default)]
 struct SignalLog {
     base: u64,
-    lines: VecDeque<String>,
+    lines: VecDeque<(String, Option<u64>)>,
     /// Next to send on the current connection.
     sent: u64,
 }
@@ -458,7 +465,7 @@ impl SignalLog {
         self.base + self.lines.len() as u64
     }
 
-    fn push(&mut self, line: String) {
+    fn push(&mut self, line: (String, Option<u64>)) {
         if self.lines.len() >= SIGNAL_BACKLOG {
             self.lines.pop_front();
             self.base += 1;
@@ -490,10 +497,12 @@ impl SignalLog {
             if !client.has_room() {
                 return false;
             }
+            let (line, entered) = &self.lines[(self.sent - self.base) as usize];
             client.send_now(&DaemonFrame::Signal {
                 panel,
                 seq: self.sent,
-                line: self.lines[(self.sent - self.base) as usize].clone(),
+                line: line.clone(),
+                entered: *entered,
             });
             self.sent += 1;
         }
@@ -530,11 +539,14 @@ struct DPanel {
     signals: SignalLog,
     /// The first input byte not yet taken, counted from the spawn.
     input_next: u64,
+    /// Why it was not started.
+    refused: Option<String>,
 }
 
 impl DPanel {
     fn new(link: Link, pty: Option<LocalPty>) -> Self {
         Self {
+            refused: None,
             link,
             pty,
             log: VecDeque::new(),
@@ -635,7 +647,7 @@ impl DPanel {
         let skip = self.input_next.saturating_sub(offset) as usize;
         self.input_next = end;
         if let Some(pty) = self.pty.as_mut()
-            && let Err(err) = pty.write(&data[skip..])
+            && let Err(err) = pty.write_at(offset + skip as u64, &data[skip..])
         {
             warn!(panel = %id, error = %err, "input to a sub-host panel was dropped");
         }
@@ -757,7 +769,7 @@ impl Daemon {
     /// A worktree request's answer goes to `chores_done`, for the run loop to
     /// send to the link's connection.
     fn new(paths: HostPaths, chores_done: mpsc::UnboundedSender<(Link, DaemonFrame)>) -> Self {
-        let caucus_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus"));
+        let caucus_bin = crate::running_caucus().to_path_buf();
         Self {
             hostname: hostname(),
             machine_id: super::machine_id(),
@@ -936,6 +948,24 @@ impl Daemon {
         }
     }
 
+    /// Start `panel` from `spec`, unless `allowed` refuses it, and tell its
+    /// link which.
+    fn start(&mut self, link: Link, panel: PanelId, spec: &SpawnSpec, allowed: Result<(), String>) {
+        let started = spawn_panel(link.clone(), spec, self.panel_path.as_deref(), allowed);
+        let refused = started.refused.clone();
+        self.panels.insert(panel, started);
+        self.reply(&link, &DaemonFrame::Spawned { panel, refused });
+    }
+
+    /// Whether a claude may start here: once caucus's hooks are installed.
+    fn claude_hooks(&self) -> Result<(), String> {
+        self.paths
+            .claude_dir
+            .as_deref()
+            .ok_or_else(|| "$HOME is not set".to_owned())
+            .and_then(crate::hook::check_installed)
+    }
+
     fn reply(&mut self, link: &Link, frame: &DaemonFrame) {
         if let Some(client) = self.client_mut(link) {
             client.queued.push_back(encode(frame));
@@ -1014,7 +1044,8 @@ impl Daemon {
             | ClientFrame::RemoveWorktree { .. }
             | ClientFrame::SignalsSeen { panel: None, .. } => unreachable!("answered above"),
         };
-        if self.panels.get(&panel_id).is_some_and(|p| p.link != link) {
+        let owner = self.panels.get(&panel_id).map(|p| &p.link);
+        if owner.is_some_and(|owner| *owner != link) {
             self.reply(
                 &link,
                 &DaemonFrame::Error {
@@ -1029,12 +1060,20 @@ impl Daemon {
             | ClientFrame::AddWorktree { .. }
             | ClientFrame::RemoveWorktree { .. }
             | ClientFrame::SignalsSeen { panel: None, .. } => unreachable!("answered above"),
-            ClientFrame::Spawn { panel, spec } => {
-                self.panels.entry(panel).or_insert_with(|| {
-                    spawn_panel(link.clone(), &spec, self.panel_path.as_deref())
-                });
-                self.reply(&link, &DaemonFrame::Spawned { panel });
-            }
+            ClientFrame::Spawn { panel, spec } => match self.panels.get(&panel) {
+                Some(p) => {
+                    let refused = p.refused.clone();
+                    self.reply(&link, &DaemonFrame::Spawned { panel, refused });
+                }
+                None => {
+                    let allowed = if spec.claude {
+                        self.claude_hooks()
+                    } else {
+                        Ok(())
+                    };
+                    self.start(link, panel, &spec, allowed);
+                }
+            },
             ClientFrame::Input {
                 panel,
                 offset,
@@ -1087,19 +1126,26 @@ impl Daemon {
     }
 
     /// Route a signal posted on this host to the connections of its session.
+    /// A hook's goes with whether it fired after the panel's last Enter,
+    /// told here, where both were stamped.
     fn on_signal(&mut self, event: &SignalEvent) {
-        let line = match serde_json::to_string(event) {
-            Ok(line) => line,
-            Err(err) => {
-                warn!(error = %err, "signal does not re-serialise");
-                return;
-            }
-        };
         let target = match event {
             SignalEvent::Turn(s) => Some((s.session_id, s.panel_id)),
             SignalEvent::Note(n) => Some((n.session_id, n.panel_id)),
             SignalEvent::Lifecycle(l) => Some((l.session_id, l.panel_id)),
+            SignalEvent::TaskReport(r) => Some((r.session_id, r.panel_id)),
             SignalEvent::Unbound(_) => None,
+        };
+        let entered = target
+            .and_then(|(_, panel)| self.panels.get(&panel)?.pty.as_ref())
+            .zip(event.fired_ns())
+            .and_then(|(pty, fired)| pty.entered_before(fired, event.enter_edge()));
+        let line = match serde_json::to_string(event) {
+            Ok(line) => (line, entered),
+            Err(err) => {
+                warn!(error = %err, "signal does not re-serialise");
+                return;
+            }
         };
         match target {
             Some((session, panel)) => {
@@ -1287,8 +1333,9 @@ fn remove_worktree(
 }
 
 /// `PATH` for panels: the daemon's own, behind a directory holding only a
-/// link to the daemon's caucus, so a hook running `caucus` by name reaches
-/// the build that serves it. `None` leaves panels the daemon's `PATH`.
+/// link to the daemon's caucus, so `caucus` run by name in a panel (the
+/// agent's `caucus signal note`) reaches the build that serves it. `None`
+/// leaves panels the daemon's `PATH`.
 fn panel_path(state_dir: &Path, caucus_bin: &Path) -> Option<String> {
     let path = std::env::var("PATH").ok()?;
     let bin = state_dir.join("bin");
@@ -1307,7 +1354,16 @@ fn panel_path(state_dir: &Path, caucus_bin: &Path) -> Option<String> {
     Some(format!("{bin}:{path}"))
 }
 
-fn spawn_panel(link: Link, spec: &SpawnSpec, path: Option<&str>) -> DPanel {
+/// Start `spec`'s panel, unless `allowed` refuses it.
+fn spawn_panel(
+    link: Link,
+    spec: &SpawnSpec,
+    path: Option<&str>,
+    allowed: Result<(), String>,
+) -> DPanel {
+    if let Err(why) = allowed {
+        return refused(link, spec, &why);
+    }
     let mut command = spec.to_command();
     command.cwd = command.cwd.map(home_relative);
     if let Some(path) = path {
@@ -1328,16 +1384,17 @@ fn spawn_panel(link: Link, spec: &SpawnSpec, path: Option<&str>) -> DPanel {
             panel.sent = Some(0);
             panel
         }
-        Err(err) => {
-            let mut panel = DPanel::new(link, None);
-            panel.append(
-                format!("caucus host: cannot start {}: {err}\r\n", spec.program).as_bytes(),
-            );
-            panel.life = Life::Exited(Some(err.to_string()));
-            panel.sent = Some(0);
-            panel
-        }
+        Err(err) => refused(link, spec, &err.to_string()),
     }
+}
+
+fn refused(link: Link, spec: &SpawnSpec, why: &str) -> DPanel {
+    let mut panel = DPanel::new(link, None);
+    panel.append(format!("caucus host: cannot start {}: {why}\r\n", spec.program).as_bytes());
+    panel.life = Life::Exited(Some(why.to_owned()));
+    panel.refused = Some(why.to_owned());
+    panel.sent = Some(0);
+    panel
 }
 
 /// Resize one row short and back, so the child gets a `SIGWINCH` and redraws.
@@ -1390,6 +1447,7 @@ mod tests {
                 state_dir: tmp.path().join("state"),
                 control_sock: tmp.path().join("unused.sock"),
                 signal_sock: tmp.path().join("unused-signal.sock"),
+                claude_dir: None,
             },
             chores_done,
         );
@@ -1448,7 +1506,10 @@ mod tests {
                 .iter()
                 .all(|f| matches!(f, DaemonFrame::Output { .. }))
         );
-        let DaemonFrame::Signal { panel, seq, line } = &rest[3] else {
+        let DaemonFrame::Signal {
+            panel, seq, line, ..
+        } = &rest[3]
+        else {
             panic!("expected the signal last, got {:?}", rest[3]);
         };
         assert_eq!((*panel, *seq), (Some(id), 0));
@@ -1789,5 +1850,48 @@ mod tests {
         }
         assert!(!path.exists());
         assert!(git(&repo, &["rev-parse", "--verify", "lane"]).is_err());
+    }
+
+    /// The daemon spawns from other threads, and a child forked before the
+    /// lock drops holds a copy of it until it execs: the next daemon still
+    /// finds the lock free.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_child_is_spawning() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = HostPaths {
+            state_dir: tmp.path().join("state"),
+            control_sock: tmp.path().join("unused.sock"),
+            signal_sock: tmp.path().join("unused-signal.sock"),
+            claude_dir: None,
+        };
+        let held = lock(&paths).unwrap().expect("no other daemon");
+        let (mut parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let fd = child.as_raw_fd();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", ":"]);
+        // SAFETY: the closure calls only `write` and `read`, which are
+        // async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut byte = *b"f";
+                libc::write(fd, byte.as_ptr().cast(), 1);
+                libc::read(fd, byte.as_mut_ptr().cast(), 1);
+                Ok(())
+            });
+        }
+        let spawning = std::thread::spawn(move || cmd.status());
+        parent.read_exact(&mut [0u8]).expect("the child forked");
+        drop(held);
+        let next = lock(&paths).unwrap();
+        parent.write_all(b"g").unwrap();
+        assert!(spawning.join().unwrap().unwrap().success());
+        drop(child);
+        assert!(next.is_some(), "the lock is free once dropped");
     }
 }

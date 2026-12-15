@@ -18,7 +18,7 @@ use tracing::warn;
 use crate::render::LayoutMode;
 use crate::role::spec::AgentCli;
 
-use super::id::{AgentId, SessionId};
+use super::id::{AgentId, PanelId, SessionId};
 
 /// File name of the session record under a session root.
 pub const SESSION_RECORD_FILE: &str = "session.json";
@@ -56,6 +56,40 @@ pub struct PanelRecord {
     /// through it, to re-adopt the panel if its host still runs it.
     #[serde(default)]
     pub agent_id: Option<AgentId>,
+    /// The panel's id when the record was written. Panel ids are fresh on
+    /// every launch, so resume moves the panel's tasks from this id to the
+    /// new one (`docs/design.md` §13.3).
+    #[serde(default)]
+    pub panel_id: Option<PanelId>,
+    /// Whether the lane's claude signals could be told its own, once its
+    /// first signal decided it. A panel re-adopting that claude, still
+    /// running, starts from it; a relaunched one starts a new claude.
+    #[serde(default, skip_serializing_if = "Attribution::is_unknown")]
+    pub attribution: Attribution,
+}
+
+/// Whether a claude lane's hook signals can be told its own
+/// (`docs/design.md` §7.10): decided once, by its first signal that is not a
+/// nested claude's, and kept for that claude's life, a re-adoption included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attribution {
+    /// No deciding signal yet.
+    #[default]
+    Unknown,
+    /// Its own claude proved itself: a later unproven signal is a claude it
+    /// started whose hook could not tell, and only that signal is dropped.
+    Proven,
+    /// Its first signal could not be attributed. Its own claude gives no
+    /// `CLAUDE_PID` to what it starts, so a claude it starts reads as born
+    /// from none: every signal is dropped.
+    Untracked,
+}
+
+impl Attribution {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
 }
 
 impl PanelRecord {
@@ -103,6 +137,14 @@ pub struct SessionRecord {
     /// Old records omit it (empty map → the pre-persist recount behaviour).
     #[serde(default)]
     pub role_counts: std::collections::HashMap<String, usize>,
+    /// The `--roles-file` the session's roles came from (absolute), which
+    /// `caucus resume` loads again unless it is given another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles_file: Option<PathBuf>,
+    /// The `caucus --sock` control socket path (absolute), which `caucus
+    /// resume` binds again unless it is given another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_sock: Option<PathBuf>,
 }
 
 /// Errors reading or writing a [`SessionRecord`].
@@ -210,6 +252,8 @@ mod tests {
                     claude_session_id: Some("conv-abc".into()),
                     host: None,
                     agent_id: None,
+                    panel_id: None,
+                    attribution: Default::default(),
                 },
                 PanelRecord {
                     role: "backend".into(),
@@ -221,9 +265,13 @@ mod tests {
                     claude_session_id: None,
                     host: Some("build-1".into()),
                     agent_id: Some(AgentId::new()),
+                    panel_id: None,
+                    attribution: Default::default(),
                 },
             ],
             role_counts: std::collections::HashMap::from([("backend".to_string(), 2)]),
+            roles_file: Some(PathBuf::from("/gate/roles.toml")),
+            control_sock: Some(PathBuf::from("/gate/caucus-ctl.sock")),
         }
     }
 

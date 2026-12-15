@@ -7,9 +7,8 @@
 //! request-building stays on the event loop, the slow `git worktree add` runs on
 //! a worker thread, and the MCP tool call's reply is sent *later* — from
 //! [`Multiplexer::poll_pending_spawns`], once the worktree exists and the panel
-//! has launched. Besides `wait` (`session::runtime::wait`), this is the one
-//! deferred-reply path in the control protocol (`docs/design.md` §0 #4);
-//! every other request still answers synchronously.
+//! has launched; on a sub-host, once that host has answered its spawn too
+//! (`session::runtime::host_spawn`).
 //!
 //! A worktree on a sub-host is made by a task instead of a thread: this
 //! repo's `HEAD` is pushed to the host's checkout as the lane's branch, then
@@ -94,7 +93,10 @@ impl Multiplexer {
             worktree_branch,
             None,
             prompt.map(str::to_string),
-            host.clone(),
+            host.clone().map(|name| super::host_spawn::OnHost {
+                name,
+                kind: super::host_spawn::SpawnKind::Fresh,
+            }),
         );
         match spawned {
             Ok(id) => {
@@ -115,8 +117,8 @@ impl Multiplexer {
     /// the worktree off it, and register a [`PendingSpawn`] that
     /// [`Multiplexer::poll_pending_spawns`] finishes. The `reply` is *not*
     /// answered here — it is moved into the pending entry and sent once the
-    /// spawn completes (or fails). A host that cannot take a panel now is
-    /// refused at once.
+    /// spawn completes (or fails). A host that cannot take a panel now, or a
+    /// claude that may not start, is refused at once.
     pub(crate) fn begin_spawn_role_worktree(
         &mut self,
         role: String,
@@ -126,6 +128,16 @@ impl Multiplexer {
         prompt: Option<String>,
         reply: oneshot::Sender<ControlResponse>,
     ) {
+        if let Err(e) = self.admit_worktree_spawn(
+            &role,
+            host.as_deref(),
+            agent_cli,
+            model.as_deref(),
+            prompt.is_some(),
+        ) {
+            let _ = reply.send(ControlResponse::error(format!("spawn_role: {e:#}")));
+            return;
+        }
         let req = self.role_worktree_request(&role);
         let making = match host {
             None => {
@@ -264,9 +276,7 @@ impl Multiplexer {
                 },
                 Err(msg) => ControlResponse::error(msg),
             };
-            // A dropped reply channel means the MCP client disconnected before
-            // we answered — the spawn still happened, which is fine.
-            let _ = pending.reply.send(response);
+            self.answer_when_started(response, pending.reply);
             // `remove(i)` shifted the next entry into `i`; do not advance.
         }
     }
@@ -364,6 +374,25 @@ mod tests {
             "the in-flight spawn must reserve -1 so the next is -2: {:?}",
             second.branch
         );
+    }
+
+    /// The live socket path refuses a role outside a closed set at once: no
+    /// pending spawn, so no `git worktree add`, and the reply is the refusal.
+    #[tokio::test]
+    async fn closed_role_set_refuses_a_deferred_spawn_before_its_worktree() {
+        let tmp = TempDir::new().unwrap();
+        write_closed_roles(tmp.path());
+        let mut mux = mux(&tmp);
+
+        let (tx, rx) = oneshot::channel();
+        mux.begin_spawn_role_worktree("worker".into(), None, None, None, None, tx);
+        assert!(mux.pending_spawns.is_empty(), "no worktree is started");
+        match rx.await.expect("a reply is delivered") {
+            ControlResponse::Error { message } => {
+                assert!(message.contains("not in the closed role set"), "{message}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     /// A deferred spawn whose `git worktree add` fails (outside a repo) drains

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::pty::PtyCommand;
-use crate::role::spec::{AgentCli, RoleSpec};
+use crate::role::spec::{AgentCli, ReportsVia, RoleSpec};
 use crate::session::id::{PanelId, SessionId};
 
 use super::manifest::AgentManifest;
@@ -16,9 +16,10 @@ use super::manifest::AgentManifest;
 /// The caucus MCP server registration for the main worker panel: the absolute
 /// `caucus` binary and the control socket it serves on. The main worker drives
 /// the sub-agent panels through this server's tools (`spawn_role`, `list_panels`,
-/// ...). claude registers it via the written `.mcp.json` (`mcp_config_path`,
-/// `--mcp-config`); codex has no such flag, so its argv injects
+/// ...). claude registers it with `--mcp-config` and the config inline; codex
+/// has no such flag, so its argv injects
 /// `-c mcp_servers.caucus.{command,args,tool_timeout_sec}` built from this.
+/// Either way the server is told the panel it serves (`--caller`).
 /// `None` for every non-main panel — a sub-agent is not an orchestrator and
 /// must not receive the caucus tool surface.
 #[derive(Debug, Clone)]
@@ -29,18 +30,15 @@ pub struct CaucusMcp {
 
 /// codex turn-completion wiring for one panel.
 ///
-/// codex has no equivalent of claude's `Stop` hook (the turn-signal mechanism
-/// in `docs/design.md` §7), so without this a codex panel never reports its
-/// turn as done: caucus would keep it `Working` forever and its watch would
-/// report it only through the stall alarm. codex *does* invoke a `notify`
-/// program on `agent-turn-complete`, passing the event JSON as a trailing
-/// argument (verified empirically — `-c notify=[...]` is honoured in the
-/// interactive TUI mode caucus drives over a PTY). caucus registers
-/// `caucus signal codex-notify` as that program, baking this panel's signal
-/// socket, session, and panel id into the argv so the short-lived notify
-/// process can post the *same* `TurnSignal{Stop}` the claude Stop hook posts —
-/// landing both backends on one turn-completion owner (`handle_signal`). Set
-/// for every codex panel (`build_command`); unused by the claude backend.
+/// codex invokes a `notify` program on `agent-turn-complete`, passing the
+/// event JSON as a trailing argument (verified empirically — `-c notify=[...]`
+/// is honoured in the interactive TUI mode caucus drives over a PTY). caucus
+/// registers `caucus signal codex-notify` as that program, baking this panel's
+/// signal socket, session, and panel id into the argv so the short-lived
+/// notify process posts the `TurnSignal{Stop}` the claude Stop hook posts. A
+/// codex panel is in Screen mode (`docs/design.md` §7.11): that Stop changes
+/// no turn, which its screen ends. Set for every codex panel
+/// (`build_command`); unused by the claude backend.
 #[derive(Debug, Clone)]
 pub struct CodexNotify {
     pub caucus_bin: PathBuf,
@@ -84,21 +82,15 @@ pub struct SpawnRequest {
     #[allow(clippy::struct_field_names)]
     pub sock_path: Option<PathBuf>,
     /// When `true`, pass the backend CLI's "skip every permission prompt"
-    /// flag. The role's `allowed_tools` allowlist remains the real safety
-    /// boundary; this only suppresses interactive confirmations that would
+    /// flag, which also makes `allowed_tools` (an auto-approve list) moot: the
+    /// role's `tools` / `mcp_config` / `strict_mcp_config` are what restrict
+    /// the agent. This only suppresses interactive confirmations that would
     /// otherwise stall an agent inside a non-interactive panel.
     pub skip_permissions: bool,
-    /// Path to an MCP-config JSON to register with the backend CLI
-    /// (`docs/design.md` §0 #4). Set for the main worker panel so its Claude Code
-    /// instance loads the caucus MCP server; `None` for every other panel.
-    /// Honoured only by the `claude` backend (`--mcp-config`).
-    pub mcp_config_path: Option<PathBuf>,
-    /// Claude Code conversation id to resume (`claude --resume <id>`). Set on
-    /// the resume launch path so a relaunched agent continues its prior
-    /// conversation. Honoured only by the `claude` backend — codex has no
-    /// standard resume flag, so for it the id is ignored and the agent spawns
-    /// fresh.
-    pub resume_session_id: Option<String>,
+    /// The Claude Code conversation the agent runs, fixed before launch.
+    /// Honoured only by the `claude` backend — codex has no standard resume
+    /// flag, so for it the session is ignored and the agent spawns fresh.
+    pub claude_session: ClaudeSession,
     /// The role's system-prompt text — either an inline prompt from a free-form
     /// `spawn_role` call or the text resolved from `role.system_prompt_template`
     /// (`crate::role::prompt::resolve`). `None` when the role configures no
@@ -111,11 +103,12 @@ pub struct SpawnRequest {
     /// ([`crate::role::prompt::subagent_worktree_contract`]).
     pub system_prompt: Option<String>,
     /// caucus MCP server registration — set only for the main worker panel (the
-    /// orchestrator). The codex backend consumes it via `-c mcp_servers.caucus.*`;
-    /// the claude backend uses `mcp_config_path` instead. `None` for sub-agents.
+    /// orchestrator): `--mcp-config` for claude, `-c mcp_servers.caucus.*` for
+    /// codex (`docs/design.md` §0 #4). `None` for sub-agents.
     pub caucus_mcp: Option<CaucusMcp>,
-    /// The caucus a codex panel's `notify` runs. `None` is this running binary;
-    /// a sub-host panel names the one on its host.
+    /// The caucus a panel's hooks (`CAUCUS_BIN`) and a codex panel's `notify`
+    /// run. `None` is this running binary ([`crate::running_caucus`]); a
+    /// sub-host panel names the one on its host.
     pub caucus_bin: Option<PathBuf>,
 }
 
@@ -131,6 +124,11 @@ impl Default for SpawnRequest {
                 system_prompt_template: String::new(),
                 agent_cli: AgentCli::Claude,
                 model: None,
+                tools: None,
+                mcp_config: None,
+                strict_mcp_config: false,
+                skills: Vec::new(),
+                reports_via: Default::default(),
             },
             agent_name: String::new(),
             agent_cli_override: None,
@@ -140,11 +138,36 @@ impl Default for SpawnRequest {
             session_dir: PathBuf::new(),
             sock_path: None,
             skip_permissions: false,
-            mcp_config_path: None,
-            resume_session_id: None,
+            claude_session: ClaudeSession::new_conversation(),
             system_prompt: None,
             caucus_mcp: None,
             caucus_bin: None,
+        }
+    }
+}
+
+/// The Claude Code conversation a claude panel runs. caucus names it before
+/// launch, so an env-less signal of it is matched, and a relaunch resumes it,
+/// before its first signal arrives (`docs/design.md` §7.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeSession {
+    /// A new conversation under this id (`claude --session-id <uuid>`).
+    New(String),
+    /// Continue this conversation (`claude --resume <id>`), on the resume
+    /// launch path.
+    Resume(String),
+}
+
+impl ClaudeSession {
+    /// A new conversation under a fresh UUID.
+    pub fn new_conversation() -> Self {
+        Self::New(uuid::Uuid::new_v4().to_string())
+    }
+
+    /// The conversation id.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::New(id) | Self::Resume(id) => id,
         }
     }
 }
@@ -215,7 +238,8 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     // `Working` with no turn signal (§8.3). Appended here, the single spawn
     // path, so it covers preset roles, free-form inline prompts, and roles
     // with no prompt, on both backends. The main worker is exempt — its panel
-    // is the one the human actually watches.
+    // is the one the human actually watches — from every contract but the
+    // task contract: main takes tasks too (a gate's root tasks go to it).
     // Every sub-agent prompt also carries the caucus turn contract (when your
     // turn ends, your work is done — `role::prompt::SUBAGENT_TURN_CONTRACT`):
     // caucus's only completion signal is the backend's turn-completion hook, and
@@ -225,39 +249,55 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     // captures a half-finished result (§4, §8.5).
     // The note contract (`role::prompt::SUBAGENT_NOTE_CONTRACT`) is the
     // mid-turn complement: `caucus signal note` posts progress / artifact /
-    // question lines over the signal socket without ending the turn (§7).
+    // question lines over the signal socket without ending the turn (§7). A
+    // role that reports through a tool has no shell, so it is left out.
+    // The task contract (`role::prompt::task_contract`) says how to answer a
+    // `[task …]` envelope: report through `caucus task update` or the role's
+    // tool, not the screen (§13.7).
     // A sub-agent with a worktree also carries the worktree contract: its cwd
     // is the worktree, but the same repo is checked out at the session root
     // too, and nothing else in its context says which checkout is its own — so
     // an invented absolute path lands in the shared tree and races its
     // siblings (`role::prompt::subagent_worktree_contract`, §5).
-    let system_prompt = if request.is_main() {
-        request.system_prompt.clone()
-    } else {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(p) = &request.system_prompt {
-            parts.push(p.clone());
-        }
+    let reports = &request.role.reports_via;
+    let mut parts: Vec<String> = request.system_prompt.iter().cloned().collect();
+    if !request.is_main() {
         parts.push(crate::role::prompt::SUBAGENT_QUESTION_CONTRACT.to_string());
         parts.push(crate::role::prompt::SUBAGENT_TURN_CONTRACT.to_string());
-        parts.push(crate::role::prompt::SUBAGENT_NOTE_CONTRACT.to_string());
-        if let Some(worktree) = &request.worktree_path {
-            parts.push(crate::role::prompt::subagent_worktree_contract(worktree));
+        if *reports == ReportsVia::Shell {
+            parts.push(crate::role::prompt::SUBAGENT_NOTE_CONTRACT.to_string());
         }
-        Some(parts.join("\n\n"))
-    };
+    }
+    // Past `--dangerously-skip-permissions`, which every runtime panel has,
+    // neither plan mode nor `allowed_tools` keeps Bash from a shell role
+    // (checked with the architect's flags); only a `tools` list without Bash
+    // does, and such a role is handed no task (`RoleSpec::can_report_tasks`).
+    parts.push(crate::role::prompt::task_contract(reports));
+    if !request.is_main()
+        && let Some(worktree) = &request.worktree_path
+    {
+        parts.push(crate::role::prompt::subagent_worktree_contract(worktree));
+    }
+    let system_prompt = Some(parts.join("\n\n"));
 
+    let caucus_config = request.caucus_mcp.as_ref().map(|mcp| {
+        crate::mcp::serve::mcp_config_json(&mcp.caucus_bin, &mcp.control_sock, panel_id).to_string()
+    });
+    let caucus_bin = request
+        .caucus_bin
+        .clone()
+        .unwrap_or_else(|| crate::running_caucus().to_path_buf());
     let args: Vec<OsString> = match cli {
         AgentCli::Claude => claude_args(
             &request.role,
             model.as_deref(),
             request.skip_permissions,
-            request.mcp_config_path.as_deref(),
-            request.resume_session_id.as_deref(),
+            caucus_config.as_deref(),
+            &request.claude_session,
             system_prompt.as_deref(),
             request.is_main(),
         ),
-        // codex has no standard resume flag — `resume_session_id` is
+        // codex has no standard resume flag — `claude_session` is
         // intentionally ignored and the agent spawns fresh. It also has no
         // system-prompt *flag*, but its `-c instructions=<text>` config override
         // sets the agent's base instructions, so the role prompt is injected
@@ -268,13 +308,8 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
             // `notify` program, baking in this panel's signal socket / session
             // / panel id. Skipped only when no signal socket is wired (unit
             // tests) — then the panel relies on the round fallback as before.
-            // The notify program is `request.caucus_bin`, by default this
-            // exact running caucus binary (`current_exe`, the same path
-            // `tui::caucus_bin` resolves).
             let notify = request.sock_path.as_ref().map(|sock| CodexNotify {
-                caucus_bin: request.caucus_bin.clone().unwrap_or_else(|| {
-                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus"))
-                }),
+                caucus_bin: caucus_bin.clone(),
                 signal_sock: sock.clone(),
                 session_id: request.session_id,
                 panel_id,
@@ -284,7 +319,7 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
                 model.as_deref(),
                 request.skip_permissions,
                 system_prompt.as_deref(),
-                request.caucus_mcp.as_ref(),
+                request.caucus_mcp.as_ref().map(|mcp| (mcp, panel_id)),
                 notify.as_ref(),
             )
         }
@@ -298,6 +333,10 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     env.insert("CAUCUS_PANEL_ID".to_string(), panel_id.to_string());
     if let Some(sock) = &request.sock_path {
         env.insert("CAUCUS_SOCK".to_string(), sock.display().to_string());
+        // The hook script posts with the caucus that serves this panel, not
+        // a `caucus` found by name, which may be another install that
+        // rejects the hook's kind.
+        env.insert("CAUCUS_BIN".to_string(), caucus_bin.display().to_string());
         // Hook-reply capability (`docs/design.md` §7.6): only the claude
         // **main** panel's Stop hook is offered a reply — sub panels and the
         // codex backend keep byte-identical wire lines. The env var, not the
@@ -335,23 +374,30 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
 
 /// `claude` argv: `--model`, `--permission-mode`, `--allowedTools`,
 /// `--append-system-prompt <text>` for the role's system prompt, optionally
-/// `--dangerously-skip-permissions`, `--mcp-config <path>` for the main
-/// worker panel (so its claude loads the caucus MCP server),
-/// `--disallowedTools AskUserQuestion` for every sub-agent panel, and
-/// `--resume <id>` on the resume launch path.
+/// `--dangerously-skip-permissions`, `--mcp-config <path>...` for the main
+/// worker panel's caucus server and the role's own config,
+/// `--disallowedTools AskUserQuestion` for every sub-agent panel, the role's
+/// `--tools` / `--strict-mcp-config` when it sets them, and `--resume <id>` on
+/// the resume launch path.
 fn claude_args(
     role: &RoleSpec,
     model: Option<&str>,
     skip_permissions: bool,
-    mcp_config: Option<&std::path::Path>,
-    resume_session_id: Option<&str>,
+    caucus_config: Option<&str>,
+    session: &ClaudeSession,
     system_prompt: Option<&str>,
     is_main: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
-    if let Some(id) = resume_session_id {
-        args.push("--resume".into());
-        args.push(id.into());
+    match session {
+        ClaudeSession::Resume(id) => {
+            args.push("--resume".into());
+            args.push(id.into());
+        }
+        ClaudeSession::New(id) => {
+            args.push("--session-id".into());
+            args.push(id.into());
+        }
     }
     if let Some(m) = model {
         args.push("--model".into());
@@ -370,6 +416,12 @@ fn claude_args(
         args.push("--allowedTools".into());
         args.push(tools.into());
     }
+    // `--allowedTools` only skips prompts, which every panel skips already;
+    // `--tools` is what takes a built-in tool away. An empty list is `""`.
+    if let Some(tools) = &role.tools {
+        args.push("--tools".into());
+        args.push(tools.join(",").into());
+    }
     // No human sits at a sub-agent's panel: an AskUserQuestion chooser would
     // stall it `Working` with no turn signal (§8.3). Disallow the tool; the
     // question contract (`build_command`) has the model ask in plain text and
@@ -383,9 +435,19 @@ fn claude_args(
     if skip_permissions {
         args.push("--dangerously-skip-permissions".into());
     }
-    if let Some(path) = mcp_config {
+    if role.strict_mcp_config {
+        args.push("--strict-mcp-config".into());
+    }
+    // `--mcp-config` takes several values; it stays last so nothing after it
+    // is read as one.
+    let mcp_configs: Vec<OsString> = caucus_config
+        .map(OsString::from)
+        .into_iter()
+        .chain(role.mcp_config.as_deref().map(OsString::from))
+        .collect();
+    if !mcp_configs.is_empty() {
         args.push("--mcp-config".into());
-        args.push(path.into());
+        args.extend(mcp_configs);
     }
     args
 }
@@ -409,7 +471,7 @@ fn codex_args(
     model: Option<&str>,
     skip_permissions: bool,
     system_prompt: Option<&str>,
-    caucus_mcp: Option<&CaucusMcp>,
+    caucus_mcp: Option<(&CaucusMcp, PanelId)>,
     notify: Option<&CodexNotify>,
 ) -> Vec<OsString> {
     // Two startup choosers would stop a codex panel before its first turn, and
@@ -441,7 +503,7 @@ fn codex_args(
     // *does* honour (verified: codex starts the server and discovers its tools,
     // unlike the trust gate that ignores `-c`). The command path is quoted as a
     // TOML string; the args are a TOML string array.
-    if let Some(mcp) = caucus_mcp {
+    if let Some((mcp, caller)) = caucus_mcp {
         args.push("-c".into());
         let mut command = OsString::from("mcp_servers.caucus.command=\"");
         command.push(mcp.caucus_bin.as_os_str());
@@ -452,7 +514,7 @@ fn codex_args(
         let mut server_args =
             OsString::from("mcp_servers.caucus.args=[\"mcp-serve\", \"--control-sock\", \"");
         server_args.push(mcp.control_sock.as_os_str());
-        server_args.push("\"]");
+        server_args.push(format!("\", \"--caller\", \"{caller}\"]"));
         args.push(server_args);
 
         args.push("-c".into());
@@ -465,11 +527,9 @@ fn codex_args(
         );
     }
     // Turn-completion signalling: codex invokes this `notify` program on
-    // `agent-turn-complete` with the event JSON appended as a final argument.
-    // `caucus signal codex-notify` parses that JSON and posts the same
-    // `TurnSignal{Stop}` claude's Stop hook posts, so a codex panel settles to
-    // `Idle` the moment its turn ends (see [`CodexNotify`]). The program path
-    // and args are TOML strings; codex parses the `-c` value as a TOML array.
+    // `agent-turn-complete` with the event JSON appended as a final argument
+    // (see [`CodexNotify`]). The program path and args are TOML strings;
+    // codex parses the `-c` value as a TOML array.
     if let Some(n) = notify {
         args.push("-c".into());
         let mut v = OsString::from("notify=[\"");
@@ -512,6 +572,15 @@ fn codex_args(
 /// (Invariant I-5); this function produces the [`PtyCommand`] and the fresh
 /// [`AgentManifest`] that the panel owner consumes.
 pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> {
+    // codex has no flag for any of them; spawning without would hand the
+    // agent the tools its role takes away.
+    if request.effective_cli() == AgentCli::Codex && request.role.restricts_tools() {
+        return Err(SpawnError::Spawn(format!(
+            "role `{}` restricts tools (`tools` / `mcp_config` / `strict_mcp_config`), \
+             which only the claude backend enforces",
+            request.role.name
+        )));
+    }
     let panel_id = PanelId::new();
     let command = build_command(request, panel_id);
     let cli = request.effective_cli();
@@ -523,9 +592,11 @@ pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> 
         cli,
         request.effective_model(),
     );
-    // Until its first turn reports one, the conversation is the one resumed.
+    // The panel's conversation, known before its first signal
+    // (`docs/design.md` §7.10).
     if cli == AgentCli::Claude {
-        manifest.claude_session_id = request.resume_session_id.clone();
+        manifest.claude_session_id = Some(request.claude_session.id().to_string());
+        manifest.conversation_started = matches!(request.claude_session, ClaudeSession::Resume(_));
     }
     Ok(SpawnOutcome {
         panel_id,
@@ -538,7 +609,7 @@ pub(crate) fn spawn(request: &SpawnRequest) -> Result<SpawnOutcome, SpawnError> 
 mod tests {
     use super::*;
     use crate::role::prompt::{
-        SUBAGENT_NOTE_CONTRACT, SUBAGENT_QUESTION_CONTRACT, SUBAGENT_TURN_CONTRACT,
+        SUBAGENT_NOTE_CONTRACT, SUBAGENT_QUESTION_CONTRACT, SUBAGENT_TURN_CONTRACT, task_contract,
     };
 
     fn role() -> RoleSpec {
@@ -550,6 +621,11 @@ mod tests {
             system_prompt_template: "roles/reviewer.md".into(),
             agent_cli: AgentCli::Claude,
             model: Some("opus".into()),
+            tools: None,
+            mcp_config: None,
+            strict_mcp_config: false,
+            skills: Vec::new(),
+            reports_via: Default::default(),
         }
     }
 
@@ -642,11 +718,13 @@ mod tests {
     /// The contracts every sub-agent carries, in the order `build_command`
     /// appends them: ask in plain text and end the turn
     /// ([`SUBAGENT_QUESTION_CONTRACT`]), do not end that turn with work
-    /// still running ([`SUBAGENT_TURN_CONTRACT`]), and how to post mid-turn
-    /// notes ([`SUBAGENT_NOTE_CONTRACT`]).
+    /// still running ([`SUBAGENT_TURN_CONTRACT`]), how to post mid-turn
+    /// notes ([`SUBAGENT_NOTE_CONTRACT`]) and how to report a task
+    /// ([`task_contract`]), for a role that reports from its shell.
     fn subagent_contracts() -> String {
         format!(
-            "{SUBAGENT_QUESTION_CONTRACT}\n\n{SUBAGENT_TURN_CONTRACT}\n\n{SUBAGENT_NOTE_CONTRACT}"
+            "{SUBAGENT_QUESTION_CONTRACT}\n\n{SUBAGENT_TURN_CONTRACT}\n\n{SUBAGENT_NOTE_CONTRACT}\n\n{}",
+            task_contract(&ReportsVia::Shell)
         )
     }
 
@@ -709,11 +787,39 @@ mod tests {
         assert!(prompt.contains(SUBAGENT_TURN_CONTRACT), "prompt: {prompt}");
     }
 
-    /// The main worker is exempt: it is the panel a human watches, and it is the
-    /// one that *registers* rounds rather than settling into them. Handing it a
-    /// sub-agent turn contract would be a lie about how its panel is read.
+    /// A role that reports through a tool is told to use that tool for tasks,
+    /// and is not told about `caucus signal note`, which needs the shell it
+    /// does not have.
     #[test]
-    fn the_main_worker_gets_no_turn_contract() {
+    fn a_tool_role_gets_contracts_for_its_tool() {
+        let mut role = role();
+        role.reports_via = ReportsVia::Tool("task_update".into());
+        let req = SpawnRequest {
+            role,
+            agent_name: "bl-daq-1".into(),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        let prompt = args
+            .windows(2)
+            .find(|w| w[0] == "--append-system-prompt")
+            .map(|w| w[1].clone())
+            .expect("system prompt injected");
+        assert!(
+            prompt.contains("call the `task_update` tool"),
+            "prompt: {prompt}"
+        );
+        assert!(prompt.contains(SUBAGENT_TURN_CONTRACT), "prompt: {prompt}");
+        assert!(!prompt.contains("caucus task update"), "prompt: {prompt}");
+        assert!(!prompt.contains("caucus signal"), "prompt: {prompt}");
+    }
+
+    /// The main worker is exempt from the sub-agent contracts: it is the panel
+    /// a human watches, and it is the one that *registers* rounds rather than
+    /// settling into them. It takes tasks too (a gate's root tasks), so it
+    /// carries the task contract, and nothing else.
+    #[test]
+    fn the_main_worker_gets_only_the_task_contract() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "main-1".into(),
@@ -730,7 +836,39 @@ mod tests {
             .find(|w| w[0] == "--append-system-prompt")
             .map(|w| w[1].clone())
             .expect("system prompt injected");
-        assert_eq!(prompt, "You are the main worker.", "prompt: {prompt}");
+        assert_eq!(
+            prompt,
+            format!(
+                "You are the main worker.\n\n{}",
+                task_contract(&ReportsVia::Shell)
+            )
+        );
+    }
+
+    /// A main worker whose role reports through a tool, like the beamline's
+    /// bl-main, is told to report with that tool.
+    #[test]
+    fn a_tool_role_main_gets_the_task_contract_for_its_tool() {
+        let mut role = role();
+        role.reports_via = ReportsVia::Tool("task_update".into());
+        let req = SpawnRequest {
+            role,
+            agent_name: "bl-main".into(),
+            caucus_mcp: Some(CaucusMcp {
+                caucus_bin: PathBuf::from("/usr/local/bin/caucus"),
+                control_sock: PathBuf::from("/repo/.caucus/sessions/S1/control.sock"),
+            }),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert!(
+            args.windows(2).any(|w| w
+                == [
+                    "--append-system-prompt".to_string(),
+                    task_contract(&ReportsVia::Tool("task_update".into()))
+                ]),
+            "args: {args:?}"
+        );
     }
 
     /// A sub-agent that owns a worktree is told which checkout is its own, by
@@ -803,8 +941,9 @@ mod tests {
         );
     }
 
-    /// The main worker's prompt is passed through untouched — no contract. Its
-    /// panel is the one the human actually watches, so it may ask directly.
+    /// The main worker's prompt leads untouched, with no question contract:
+    /// its panel is the one the human actually watches, so it may ask
+    /// directly.
     #[test]
     fn claude_main_prompt_is_not_rewritten() {
         let req = SpawnRequest {
@@ -818,17 +957,21 @@ mod tests {
             ..SpawnRequest::default()
         };
         let args = args_of(&build_command(&req, PanelId::new()));
+        let prompt = args
+            .windows(2)
+            .find(|w| w[0] == "--append-system-prompt")
+            .map(|w| w[1].clone())
+            .expect("system prompt injected");
         assert!(
-            args.windows(2)
-                .any(|w| w == ["--append-system-prompt", "You are the main worker."]),
-            "args: {args:?}"
+            prompt.starts_with("You are the main worker.\n\n"),
+            "{prompt}"
         );
+        assert!(!prompt.contains(SUBAGENT_QUESTION_CONTRACT), "{prompt}");
     }
 
-    /// A main worker with no role prompt carries no `--append-system-prompt`
-    /// at all — the contract is sub-agent-only.
+    /// A main worker with no role prompt appends the task contract alone.
     #[test]
-    fn claude_main_argv_omits_system_prompt_when_unset() {
+    fn claude_main_argv_appends_only_the_task_contract_when_unset() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "main-1".into(),
@@ -839,7 +982,14 @@ mod tests {
             ..SpawnRequest::default()
         };
         let args = args_of(&build_command(&req, PanelId::new()));
-        assert!(!args.contains(&"--append-system-prompt".to_string()));
+        assert!(
+            args.windows(2).any(|w| w
+                == [
+                    "--append-system-prompt".to_string(),
+                    task_contract(&ReportsVia::Shell)
+                ]),
+            "args: {args:?}"
+        );
     }
 
     /// Every claude sub-agent disallows `AskUserQuestion`: nothing answers an
@@ -910,11 +1060,10 @@ mod tests {
         );
     }
 
-    /// With no role prompt, a codex **main worker** carries no
-    /// `-c instructions=` override. (A codex sub-agent always carries one —
-    /// the question contract.)
+    /// With no role prompt, a codex **main worker**'s `-c instructions=`
+    /// override is the task contract alone.
     #[test]
-    fn codex_main_argv_omits_instructions_when_no_system_prompt() {
+    fn codex_main_instructions_are_only_the_task_contract_when_unset() {
         let mut r = role();
         r.agent_cli = AgentCli::Codex;
         r.model = None;
@@ -928,7 +1077,11 @@ mod tests {
             ..SpawnRequest::default()
         };
         let args = args_of(&build_command(&req, PanelId::new()));
-        assert!(!args.iter().any(|a| a.starts_with("instructions=")));
+        let expected = format!("instructions={}", task_contract(&ReportsVia::Shell));
+        assert!(
+            args.windows(2).any(|w| w[0] == "-c" && w[1] == expected),
+            "args: {args:?}"
+        );
     }
 
     /// A codex sub-agent with no role prompt still gets the question contract
@@ -969,7 +1122,8 @@ mod tests {
             }),
             ..SpawnRequest::default()
         };
-        let args = args_of(&build_command(&req, PanelId::new()));
+        let panel = PanelId::new();
+        let args = args_of(&build_command(&req, panel));
         assert!(
             args.windows(2)
                 .any(|w| w[0] == "-c"
@@ -979,8 +1133,10 @@ mod tests {
         assert!(
             args.windows(2).any(|w| w[0] == "-c"
                 && w[1]
-                    == "mcp_servers.caucus.args=[\"mcp-serve\", \"--control-sock\", \
-                        \"/repo/.caucus/sessions/S1/control.sock\"]"),
+                    == format!(
+                        "mcp_servers.caucus.args=[\"mcp-serve\", \"--control-sock\", \
+                         \"/repo/.caucus/sessions/S1/control.sock\", \"--caller\", \"{panel}\"]"
+                    )),
             "codex must register the caucus server args: {args:?}"
         );
         let timeout = format!(
@@ -1014,8 +1170,7 @@ mod tests {
     /// Every codex panel gets turn-completion wiring: codex has no Stop hook,
     /// so caucus registers `caucus signal codex-notify` as codex's `notify`
     /// program via `-c notify=[...]`, baking in the panel's signal socket,
-    /// session, and panel id. This is what lets a codex panel settle to `Idle`
-    /// when its turn ends instead of hanging `Working` until the round fallback.
+    /// session, and panel id.
     #[test]
     fn codex_argv_registers_the_turn_completion_notify() {
         let mut r = role();
@@ -1157,20 +1312,142 @@ mod tests {
         assert!(!args.contains(&"--sandbox".to_string()));
     }
 
+    /// No role caucus ships sets a tool restriction, so their argv carries
+    /// none of its flags: behaviour stays what `--allowedTools` gave before.
+    #[test]
+    fn shipped_roles_pass_no_tool_restriction_flags() {
+        for spec in crate::config::embedded_defaults() {
+            let req = SpawnRequest {
+                role: spec.clone(),
+                agent_name: "x-1".into(),
+                ..SpawnRequest::default()
+            };
+            let args = args_of(&build_command(&req, PanelId::new()));
+            for flag in ["--tools", "--strict-mcp-config", "--mcp-config"] {
+                assert!(
+                    !args.iter().any(|a| a == flag),
+                    "role {} passes {flag}: {args:?}",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    /// A restricting role passes `--tools` (empty list as `""`), then
+    /// `--strict-mcp-config`, then its config as the last `--mcp-config`.
+    #[test]
+    fn claude_argv_carries_the_role_tool_restriction() {
+        let mut r = role();
+        r.tools = Some(Vec::new());
+        r.mcp_config = Some(PathBuf::from("/srv/gate/daq.json"));
+        r.strict_mcp_config = true;
+        let req = SpawnRequest {
+            role: r,
+            agent_name: "bl-daq-1".into(),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert!(args.windows(2).any(|w| w == ["--tools", ""]), "{args:?}");
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert_eq!(
+            args[args.len() - 2..],
+            ["--mcp-config".to_string(), "/srv/gate/daq.json".to_string()]
+        );
+
+        let mut named = role();
+        named.tools = Some(vec!["Read".into(), "Grep".into()]);
+        let req = SpawnRequest {
+            role: named,
+            agent_name: "x-1".into(),
+            ..SpawnRequest::default()
+        };
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert!(args.windows(2).any(|w| w == ["--tools", "Read,Grep"]));
+    }
+
+    /// The main worker keeps its caucus server alongside its role's config,
+    /// in one `--mcp-config`, so `--strict-mcp-config` drops neither.
+    #[test]
+    fn claude_main_argv_passes_both_mcp_configs() {
+        let mut r = role();
+        r.mcp_config = Some(PathBuf::from("/srv/gate/main.json"));
+        r.strict_mcp_config = true;
+        let req = SpawnRequest {
+            role: r,
+            agent_name: "main-1".into(),
+            caucus_mcp: Some(CaucusMcp {
+                caucus_bin: PathBuf::from("/bin/caucus"),
+                control_sock: PathBuf::from("/tmp/ctl.sock"),
+            }),
+            ..SpawnRequest::default()
+        };
+        let panel = PanelId::new();
+        let args = args_of(&build_command(&req, panel));
+        let caucus = crate::mcp::serve::mcp_config_json(
+            std::path::Path::new("/bin/caucus"),
+            std::path::Path::new("/tmp/ctl.sock"),
+            panel,
+        );
+        assert_eq!(
+            args[args.len() - 3..],
+            [
+                "--mcp-config".to_string(),
+                caucus.to_string(),
+                "/srv/gate/main.json".to_string()
+            ]
+        );
+        assert_eq!(args.iter().filter(|a| *a == "--mcp-config").count(), 1);
+    }
+
+    /// codex cannot enforce a tool restriction, so a restricting role does
+    /// not spawn on it — natively or through a backend override.
+    #[test]
+    fn a_tool_restricting_role_does_not_spawn_on_codex() {
+        let mut r = role();
+        r.tools = Some(Vec::new());
+        let overridden = SpawnRequest {
+            role: r.clone(),
+            agent_name: "x-1".into(),
+            agent_cli_override: Some(AgentCli::Codex),
+            ..SpawnRequest::default()
+        };
+        assert!(spawn(&overridden).is_err());
+        r.agent_cli = AgentCli::Codex;
+        let native = SpawnRequest {
+            role: r.clone(),
+            agent_name: "x-1".into(),
+            ..SpawnRequest::default()
+        };
+        assert!(spawn(&native).is_err());
+        let claude = SpawnRequest {
+            role: r,
+            agent_name: "x-1".into(),
+            agent_cli_override: Some(AgentCli::Claude),
+            ..SpawnRequest::default()
+        };
+        assert!(spawn(&claude).is_ok());
+    }
+
+    /// The main worker's caucus server is registered inline, naming the
+    /// panel it serves.
     #[test]
     fn claude_argv_includes_mcp_config_when_set() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "main-1".into(),
-            mcp_config_path: Some(PathBuf::from("/tmp/caucus/.mcp.json")),
+            caucus_mcp: Some(CaucusMcp {
+                caucus_bin: PathBuf::from("/bin/caucus"),
+                control_sock: PathBuf::from("/tmp/ctl.sock"),
+            }),
             ..SpawnRequest::default()
         };
-        let cmd = build_command(&req, PanelId::new());
-        let args = args_of(&cmd);
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--mcp-config", "/tmp/caucus/.mcp.json"])
-        );
+        let panel = PanelId::new();
+        let args = args_of(&build_command(&req, panel));
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        let config: serde_json::Value = serde_json::from_str(&args[at + 1]).unwrap();
+        let server_args = &config["mcpServers"]["caucus"]["args"];
+        assert_eq!(server_args[3], "--caller");
+        assert_eq!(server_args[4], panel.to_string());
     }
 
     #[test]
@@ -1189,7 +1466,7 @@ mod tests {
         let req = SpawnRequest {
             role: role(),
             agent_name: "reviewer-r1".into(),
-            resume_session_id: Some("conv-9f3a".into()),
+            claude_session: ClaudeSession::Resume("conv-9f3a".into()),
             ..SpawnRequest::default()
         };
         let cmd = build_command(&req, PanelId::new());
@@ -1200,52 +1477,70 @@ mod tests {
         );
     }
 
+    /// A new conversation is named on the argv instead of resumed.
     #[test]
-    fn claude_argv_omits_resume_by_default() {
+    fn claude_argv_names_a_new_conversation() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "reviewer-r1".into(),
             ..SpawnRequest::default()
         };
-        let cmd = build_command(&req, PanelId::new());
-        assert!(!args_of(&cmd).contains(&"--resume".to_string()));
+        let args = args_of(&build_command(&req, PanelId::new()));
+        assert!(!args.contains(&"--resume".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--session-id", req.claude_session.id()]),
+            "{args:?}"
+        );
     }
 
-    /// codex has no standard resume flag — a set `resume_session_id` must be
+    /// codex has no standard resume flag — a set `claude_session` must be
     /// ignored, not leaked onto its argv.
     #[test]
-    fn codex_ignores_resume_session_id() {
+    fn codex_ignores_the_claude_session() {
         let mut r = role();
         r.agent_cli = AgentCli::Codex;
         r.model = None;
         let req = SpawnRequest {
             role: r,
             agent_name: "x".into(),
-            resume_session_id: Some("conv-xyz".into()),
+            claude_session: ClaudeSession::Resume("conv-xyz".into()),
             ..SpawnRequest::default()
         };
         let cmd = build_command(&req, PanelId::new());
         let args = args_of(&cmd);
         assert!(
             !args.contains(&"--resume".to_string()),
-            "codex must ignore resume_session_id: {args:?}"
+            "codex must ignore claude_session: {args:?}"
         );
         assert!(!args.contains(&"conv-xyz".to_string()));
     }
 
-    /// A resumed claude agent's manifest holds the conversation it resumes
-    /// before its first turn ends, so a record written meanwhile still names
-    /// it; codex resumes nothing, so its manifest names none.
+    /// A claude agent's manifest holds its conversation — resumed or new —
+    /// before its first turn ends; codex runs none, so its manifest names none.
     #[test]
-    fn a_resumed_claude_manifest_names_its_conversation_from_the_start() {
+    fn a_claude_manifest_names_its_conversation_from_the_start() {
         let req = SpawnRequest {
             role: role(),
             agent_name: "reviewer-r1".into(),
-            resume_session_id: Some("conv-9f3a".into()),
+            claude_session: ClaudeSession::Resume("conv-9f3a".into()),
             ..SpawnRequest::default()
         };
         let outcome = spawn(&req).unwrap();
         assert_eq!(outcome.manifest.claude_session_id(), Some("conv-9f3a"));
+        assert_eq!(outcome.manifest.resumable_session_id(), Some("conv-9f3a"));
+
+        let fresh = SpawnRequest {
+            claude_session: ClaudeSession::new_conversation(),
+            ..req.clone()
+        };
+        let outcome = spawn(&fresh).unwrap();
+        assert_eq!(
+            outcome.manifest.claude_session_id(),
+            Some(fresh.claude_session.id())
+        );
+        // No turn yet: nothing on disk for `--resume` to continue.
+        assert_eq!(outcome.manifest.resumable_session_id(), None);
 
         let codex = SpawnRequest {
             agent_cli_override: Some(AgentCli::Codex),
@@ -1282,6 +1577,29 @@ mod tests {
         assert_eq!(
             cmd.env.get("CAUCUS_SESSION_DIR").map(String::as_str),
             Some("/repo/.caucus/sessions/S1")
+        );
+        let this_build = std::env::current_exe().unwrap();
+        assert_eq!(
+            cmd.env.get("CAUCUS_BIN").map(String::as_str),
+            this_build.to_str()
+        );
+    }
+
+    /// A panel's hooks run the caucus that serves it: this build here, the
+    /// host's own on a sub-host.
+    #[test]
+    fn caucus_bin_names_the_build_that_serves_the_panel() {
+        let req = SpawnRequest {
+            role: role(),
+            agent_name: "x".into(),
+            sock_path: Some(PathBuf::from("/tmp/daemon.sock")),
+            caucus_bin: Some(PathBuf::from("/home/u/.caucus/bin/caucus")),
+            ..SpawnRequest::default()
+        };
+        let cmd = build_command(&req, PanelId::new());
+        assert_eq!(
+            cmd.env.get("CAUCUS_BIN").map(String::as_str),
+            Some("/home/u/.caucus/bin/caucus")
         );
     }
 

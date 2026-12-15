@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use crate::a2a::store::TaskStore;
 use crate::agent::manifest::AgentManifest;
 use crate::config::Config;
 use crate::input::FocusRouter;
@@ -31,20 +32,26 @@ use crate::worktree::cleanup::CleanupQueue;
 
 mod control;
 mod host_restore;
+pub(crate) mod host_spawn;
 mod hosts;
 mod input;
+mod lane;
 mod layout;
 mod mcp;
 mod persist;
 mod rounds;
 mod scroll;
+mod sends;
 mod spawn;
 mod spawn_async;
+mod tasks;
 mod unbound;
+mod visible;
 mod wait;
 
-use self::mcp::PendingSubmit;
-use self::rounds::{QuestionNotice, WorkerWatch};
+use self::lane::{InputId, Lane};
+use self::mcp::Reply;
+use self::rounds::{PanelNotice, WorkerWatch};
 pub(crate) use self::scroll::ScrollState;
 
 /// The live multiplexer: one [`Session`] plus every panel running in it.
@@ -112,14 +119,13 @@ pub struct Multiplexer {
     /// `wait` calls whose panel was still busy when drained; answered by
     /// [`Multiplexer::poll_waits`].
     pending_waits: Vec<wait::PendingWait>,
-    /// Input owed to panels, written by [`Multiplexer::poll_pending_submits`]:
-    /// everything sent to an agent that has not yet enabled bracketed paste,
-    /// and submitting Enters held back from bracketed pastes until the agent
-    /// has ingested the paste. A bracketed-paste agent (Claude Code) that
-    /// commits a large paste to a `[Pasted text #N]` placeholder swallows a
-    /// `\r` arriving in the *same* PTY burst, so the submit is delivered as a
-    /// discrete keypress on a later tick.
-    pending_submits: Vec<PendingSubmit>,
+    /// Each panel's input lane ([`lane::step`]): what it is owed and what its
+    /// input line holds. Every write to a panel's PTY goes through it.
+    lanes: HashMap<PanelId, Lane>,
+    /// Who waits for the answer of each accepted input not yet answered.
+    replies: HashMap<InputId, Reply>,
+    /// The last [`InputId`] given out.
+    next_input: InputId,
     /// The panel awaiting a close confirmation (`Ctrl-A x`), or `None`. While
     /// `Some`, the close-confirm prompt is drawn and the focus router captures
     /// keys ([`crate::input::FocusRouter::set_confirm_open`]): `y` kills the
@@ -129,15 +135,14 @@ pub struct Multiplexer {
     /// The main worker panel — the round-delivery target. Set when the main
     /// panel is spawned; `None` before then.
     main_panel_id: Option<PanelId>,
-    /// Instant of the last *un-submitted* human keystroke to the main panel —
-    /// i.e. the user may be mid-composing a line that has not been sent yet.
-    /// Cleared the moment that line is submitted
-    /// ([`Multiplexer::note_prompt_delivered`]), so it never outlives the
-    /// compose and a stale timestamp from an already-submitted line cannot hold
-    /// the next round. Gates round delivery: caucus holds an injected turn for
-    /// `COMPOSE_GRACE` after this instant so the injection never lands in the
-    /// middle of a line the user is composing.
-    main_compose_since: Option<Instant>,
+    /// Instant of the last *un-submitted* human keystroke or paste to each
+    /// panel: the user may be mid-composing a line that has not been sent
+    /// yet. Cleared the moment a line is submitted to the panel, so a stale
+    /// timestamp from an already-submitted line cannot hold what comes next.
+    /// For `COMPOSE_GRACE` after it nothing caucus sends is written to the
+    /// panel ([`lane::View::composing`]), and no delivery or notice is
+    /// started for it, so none lands in the middle of a line being typed.
+    compose_since: HashMap<PanelId, Instant>,
     /// True when caucus continued the main worker's *previous* turn boundary by
     /// answering its Stop hook with a due round (`Deliver`) instead of letting
     /// the turn stop. The alternation gate of
@@ -171,57 +176,39 @@ pub struct Multiplexer {
     /// this tracks prompts caucus answered *for* it under its pre-authorized
     /// [`crate::mcp::protocol::SelectionPolicy`].
     auto_answered: HashMap<PanelId, u64>,
-    /// Panels on which caucus submitted a *local* slash command (`/compact`,
-    /// `/clear`) and, having classified it, deliberately opened **no** capture
-    /// turn for it ([`McpToolSurface::send_keys`]). Consumed by
-    /// [`Multiplexer::close_local_command`] when the command's lifecycle hook
-    /// fires: with the marker set there is no turn of caucus's to close, so the
-    /// close must touch neither the capture turn nor the panel state.
-    ///
-    /// This is the identity `close_local_command` otherwise lacks. Without it
-    /// the close decides from the *live* state and so cannot tell "the turn I
-    /// opened" from "a prompt that arrived while the command was still
-    /// running" — the second case ends a turn the command never started, flips
-    /// the panel to `Idle`, and lets its watch settle on the *previous* turn's
-    /// output (Invariant I-9's latch, taken from work the new prompt never
-    /// did). A panel *not* in this set typed the command by hand: keystrokes
-    /// arrive byte-by-byte and cannot be classified, so a turn *was* opened for
-    /// it and the hook is the only thing that can close it.
-    local_commands_without_turn: HashSet<PanelId>,
-    /// Prompts caucus delivered to a panel whose own turn has not closed yet.
-    ///
-    /// A prompt submitted while the panel's turn is already open does not start
-    /// a turn: the agent CLI queues it and runs it after the current one. caucus
-    /// would otherwise have no record of it at all — `begin_turn` no-ops on an
-    /// open turn and `arm_worker_watch` no-ops on a watched panel — so the
-    /// *earlier* turn's Stop looked like the queued prompt's boundary: the panel
-    /// went `Idle`, its watch latched (Invariant I-9), and main was handed the
-    /// earlier turn's output as the queued prompt's answer while the queued
-    /// prompt had not run. Delivery then spent the watch, so the queued prompt's
-    /// real result was never reported at all.
-    ///
-    /// Symmetric accounting through one owner each: incremented only by
-    /// [`Multiplexer::note_prompt_delivered`] (and its hook-reply sibling), the
-    /// paths that actually submit a prompt; decremented only by
-    /// [`Multiplexer::consume_outstanding_prompt`] at a real turn boundary. A
-    /// non-zero remainder means the panel is *between* queued prompts, not
-    /// between turns — the boundary re-opens a capture turn and keeps the panel
-    /// `Working`, so the watch cannot latch until the last queued prompt ends.
-    outstanding_prompts: HashMap<PanelId, u32>,
+    /// The Claude Code config a claude panel started here runs its hooks
+    /// from (`~/.claude`): a claude is started only when caucus's hooks are
+    /// installed there ([`crate::hook::check_installed`]).
+    claude_dir: Option<PathBuf>,
+    /// The `prompt_id` a Hook-mode panel's submits last carried.
+    hooked_turns: HashMap<PanelId, String>,
+    /// What each claude panel's claude made of its attribution: its first
+    /// deciding hook signal ([`Multiplexer::owner_of`]) or, re-adopted, its
+    /// lane's record (`Multiplexer::adopt_panel`); absent is
+    /// [`Attribution::Unknown`](crate::session::record::Attribution::Unknown).
+    attribution: HashMap<PanelId, crate::session::record::Attribution>,
+    /// The turn a paste whose Enter is owed opened: closed if the user takes
+    /// the line ([`Multiplexer::withdraw_pasted_turn`]).
+    pasted_turn: HashMap<PanelId, input::PastedTurn>,
+    /// The marked sends caucus pasted to claude panels that no Stop has
+    /// reported claude took. While one submitted is left, the panel is
+    /// working: claude runs it as a turn to come.
+    sends: sends::SendBook,
     /// Per-panel evidence for lost-turn reconciliation
     /// ([`Multiplexer::poll_lost_turns`], [`input::LostTurnProbe`]). Only
     /// panels currently `Working` carry an entry; it is dropped when the panel
     /// leaves `Working` (a real boundary), sits on a blocked prompt, or is
     /// detached.
     lost_turn_probe: HashMap<PanelId, input::LostTurnProbe>,
-    /// `question` notes posted by panel agents (`caucus signal note --kind
-    /// question`), waiting to be announced to the main worker. FIFO, drained
-    /// one per tick by [`Multiplexer::poll_question_notices`] under the same
-    /// `main_deliverable` gate as every other caucus→main push. Capped at
-    /// [`rounds::QUESTION_NOTICE_CAP`] (oldest dropped, with a warning) so a
+    /// Notices waiting to be announced to a panel's agent: `question` notes
+    /// posted by panel agents (`caucus signal note --kind question`), for the
+    /// main worker, and `broadcast` sends that failed after the broadcast was
+    /// answered, for the panel that made it. FIFO per panel, drained one per
+    /// panel per tick by [`Multiplexer::poll_notices`]. Capped at
+    /// [`rounds::NOTICE_CAP`] (oldest dropped, with a warning) so a
     /// runaway agent cannot grow it unbounded. Ephemeral, like
     /// `watches`: a notice does not survive a caucus restart.
-    pending_question_notices: VecDeque<QuestionNotice>,
+    pending_notices: VecDeque<PanelNotice>,
     /// Instant of the last stranded-main nudge, or `None` while not stranded.
     /// caucus's only caucus→main pushes require a registered round; if the
     /// main worker ends its turn without one while sub-panels still run, no
@@ -303,18 +290,18 @@ pub struct Multiplexer {
     /// [`Multiplexer::take_pending_clipboard`] and writes it. `None` when no
     /// copy is pending.
     pending_clipboard: Option<String>,
-    /// Claude conversation ids whose unbound signals this session has already
-    /// judged not-ours after a *complete* lineage read
-    /// ([`Multiplexer::resolve_unbound_panel`]). Every ordinary Claude Code
-    /// session on the machine broadcasts unbound signals when its env is
-    /// missing and a caucus socket exists, so without this cache each of its
-    /// turns would re-read its transcript head. A conversation that was not
-    /// ours cannot become ours later — panels caucus spawns are matched by the
-    /// exact-id rule before this cache is consulted.
-    unbound_unclaimed: HashSet<String>,
     /// The `subscribe_events` feed: the `list_panels` rows last published and
     /// their `seq` ([`Multiplexer::publish_panel_events`]).
     events: EventFeed,
+    /// Every A2A task of the session — their single owner and writer
+    /// (Invariant I-11). Changed only through [`Multiplexer::apply_task_delta`]'s
+    /// callers, which hand it each [`crate::a2a::store::Delta`].
+    tasks: TaskStore,
+    /// Blocking `SendMessage` calls waiting for their task to settle,
+    /// answered by [`Multiplexer::apply_task_delta`].
+    parked_sends: Vec<tasks::ParkedSend>,
+    /// Task envelopes owed and in flight ([`Multiplexer::poll_task_delivery`]).
+    outbox: tasks::TaskOutbox,
     /// Links to the `hosts.toml` sub-hosts ([`Multiplexer::connect_hosts`]).
     hosts: hosts::Hosts,
 }
@@ -399,15 +386,18 @@ impl Multiplexer {
         std::fs::create_dir_all(session.root_dir.join("agents"))
             .with_context(|| format!("create {}", session.root_dir.display()))?;
         std::fs::create_dir_all(session.root_dir.join("panels"))?;
+        let tasks = TaskStore::open(&session.root_dir)
+            .with_context(|| format!("open the task store under {}", session.root_dir.display()))?;
 
         let sock_path = socket_path(&session);
         let signal_server = SignalServer::bind(&sock_path)
             .with_context(|| format!("bind turn-signal socket {}", sock_path.display()))?;
 
         let events = EventFeed::new();
-        let control_sock_path = control_socket_path(session.id);
-        let control_server = ControlServer::bind(&control_sock_path, events.subscriber())
-            .with_context(|| format!("bind control socket {}", control_sock_path.display()))?;
+        let control_sock_path = session.control_sock_path();
+        let control_server =
+            ControlServer::bind(&control_sock_path, events.subscriber(), session.id)
+                .with_context(|| format!("bind control socket {}", control_sock_path.display()))?;
 
         let (cleanup, _consumer) = CleanupQueue::spawn();
 
@@ -437,16 +427,21 @@ impl Multiplexer {
                 watched_in_flight: HashSet::new(),
                 pending_spawns: Vec::new(),
                 pending_waits: Vec::new(),
-                pending_submits: Vec::new(),
+                lanes: HashMap::new(),
+                replies: HashMap::new(),
+                next_input: 0,
                 pending_close: None,
                 main_panel_id: None,
-                main_compose_since: None,
+                compose_since: HashMap::new(),
                 main_last_boundary_hook_continued: false,
                 notified_blockers: HashMap::new(),
-                pending_question_notices: VecDeque::new(),
+                pending_notices: VecDeque::new(),
                 auto_answered: HashMap::new(),
-                local_commands_without_turn: HashSet::new(),
-                outstanding_prompts: HashMap::new(),
+                claude_dir: crate::hook::home_claude_dir(),
+                hooked_turns: HashMap::new(),
+                attribution: HashMap::new(),
+                pasted_turn: HashMap::new(),
+                sends: sends::SendBook::default(),
                 lost_turn_probe: HashMap::new(),
                 main_stranded_last_nudge: None,
                 layout_mode,
@@ -460,8 +455,10 @@ impl Multiplexer {
                 last_liveness_probe: None,
                 view_epoch: 0,
                 pending_clipboard: None,
-                unbound_unclaimed: HashSet::new(),
                 events,
+                tasks,
+                parked_sends: Vec::new(),
+                outbox: tasks::TaskOutbox::new(),
                 hosts: hosts::Hosts::new(),
             },
             signal_server,
@@ -585,9 +582,9 @@ fn socket_path(session: &Session) -> PathBuf {
     std::env::temp_dir().join(format!("caucus-{}.sock", session_suffix(session.id)))
 }
 
-/// The control socket path of session `id` — distinct from the turn-signal
-/// socket, same SUN_LEN-safe temp-dir scheme. `caucus ctl --session` derives
-/// it the same way.
+/// The default control socket path of session `id` — distinct from the
+/// turn-signal socket, same SUN_LEN-safe temp-dir scheme. `caucus ctl
+/// --session` derives it the same way, so it cannot find a `caucus --sock`.
 pub fn control_socket_path(id: SessionId) -> PathBuf {
     std::env::temp_dir().join(format!("caucus-{}-ctl.sock", session_suffix(id)))
 }
@@ -648,6 +645,23 @@ mod tests {
         assert!(control.sock_path().exists());
         assert_ne!(control.sock_path(), mux.sock_path());
         assert_eq!(mux.control_sock_path(), control.sock_path());
+    }
+
+    /// A session given a control socket path (`caucus --sock`) binds there,
+    /// and that is the path main's MCP config and the agent card name.
+    #[tokio::test]
+    async fn new_binds_the_control_socket_the_session_names() {
+        let tmp = TempDir::new().unwrap();
+        let mut session = Session::new("test", tmp.path().to_path_buf());
+        let sock = tmp.path().join("gate-ctl.sock");
+        session.control_sock = Some(sock.clone());
+        let config = Config::load(tmp.path()).unwrap();
+        let (mux, _signal, control) =
+            Multiplexer::new(session, config, area(), 'a', LaunchMode::Fresh).unwrap();
+        assert_eq!(control.sock_path(), sock);
+        assert_eq!(mux.control_sock_path(), sock);
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        assert_eq!(mux.build_record().control_sock, Some(sock));
     }
 
     /// `Resume` must never recreate a session root: a missing directory means

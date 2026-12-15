@@ -6,8 +6,9 @@
 //! agent, its output replayed. Any other starts again on the host, resuming
 //! its conversation, in a worktree checked out again on its lane's branch,
 //! which the host kept. Until then the panel stays in the session record as
-//! it was. The panels to re-adopt are known before the links start, and a
-//! link kills every other panel its host still has for the session.
+//! it was, and so it stays when the host refuses its spawn. The panels to
+//! re-adopt are known before the links start, and a link kills every other
+//! panel its host still has for the session.
 
 use std::path::PathBuf;
 
@@ -129,9 +130,11 @@ impl Multiplexer {
             .filter(|m| info.panels.iter().any(|p| p.id == m.panel_id && !p.exited))
         {
             let branch = restore.record.worktree_branch.clone();
-            return match self.adopt_panel(&repo.link, old.clone(), branch) {
+            let attribution = restore.record.attribution;
+            return match self.adopt_panel(&repo.link, old.clone(), branch, attribution) {
                 Ok(panel) => {
                     info!(%panel, host = %restore.host, "re-adopted a sub-host panel");
+                    self.rebind_tasks(restore.record.panel_id, panel, true);
                     None
                 }
                 Err(err) => {
@@ -194,20 +197,36 @@ impl Multiplexer {
             .is_some()
             .then(|| record.worktree_branch.clone())
             .flatten();
+        let relaunch = self.relaunch_plan(
+            &record.role,
+            record.agent_cli,
+            record.model.clone(),
+            record.claude_session_id.clone(),
+        );
+        let resumed = relaunch.resume.is_some();
         let spawned = self.spawn_panel_resume(
             &record.role,
-            Some(record.agent_cli),
-            record.model.clone(),
+            relaunch.agent_cli,
+            relaunch.model,
             path.clone(),
             branch.clone(),
-            record.claude_session_id.clone(),
+            relaunch.resume,
             None,
-            Some(host.clone()),
+            Some(super::host_spawn::OnHost {
+                name: host.clone(),
+                kind: super::host_spawn::SpawnKind::Restore(Box::new(record.clone())),
+            }),
         );
         match spawned {
-            Ok(panel) => info!(%panel, %host, role = %record.role, "restarted a sub-host panel"),
+            Ok(panel) => {
+                info!(%panel, %host, role = %record.role, "restarted a sub-host panel");
+                self.rebind_tasks(record.panel_id, panel, resumed);
+            }
             Err(err) => {
                 warn!(%host, role = %record.role, error = %format!("{err:#}"), "sub-host panel not restored");
+                if let Some(old) = record.panel_id {
+                    self.close_tasks_of(old, "could not be restored on resume");
+                }
                 // The branch holds the earlier agent's work: only the
                 // checkout goes.
                 if let Some(path) = path {
@@ -237,6 +256,9 @@ impl Multiplexer {
             error = %why,
             "sub-host panel not restored"
         );
+        if let Some(old) = restore.record.panel_id {
+            self.close_tasks_of(old, "could not be restored on resume");
+        }
         if let Stage::CheckedOut(path) = restore.stage {
             self.dispose_worktrees(
                 vec![Orphan {

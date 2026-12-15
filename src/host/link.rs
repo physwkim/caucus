@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+use crate::role::spec::AgentCli;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -112,7 +114,7 @@ pub enum LinkStatus {
     Connecting {
         last_error: Option<String>,
     },
-    Connected(HostInfo),
+    Connected(Box<HostInfo>),
     /// [`HostLink::close`] ran; the link will not reconnect.
     Closed,
 }
@@ -137,11 +139,14 @@ fn detail(last_error: &Option<String>) -> String {
 }
 
 /// A turn-signal line a panel on `host` posted, as the daemon parsed it.
-/// It parses like a line from the local signal socket.
+/// It parses like a line from the local signal socket. `entered` is the
+/// host's answer for its hook ([`crate::signal::TurnSignal::entered`]); the
+/// line's own fire time is the host's clock and is not read here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSignal {
     pub host: String,
     pub line: String,
+    pub entered: Option<u64>,
 }
 
 /// A connection to one sub-host daemon, kept alive across drops. Cheap to
@@ -198,9 +203,16 @@ enum Kill {
     Sent,
 }
 
+/// Where a panel's spawn stands with its host.
+enum Spawn {
+    /// Not yet answered: each new connection sends it again.
+    Sent(SpawnSpec),
+    Started,
+    Refused(String),
+}
+
 struct LinkPanel {
-    /// The spawn, until the daemon confirms it.
-    unconfirmed: Option<SpawnSpec>,
+    spawn: Spawn,
     /// First output byte main has not seen.
     next: u64,
     size: (u16, u16),
@@ -302,7 +314,7 @@ impl HostLink {
         let ready = status.wait_for(|s| !matches!(s, LinkStatus::Connecting { .. }));
         match tokio::time::timeout(timeout, ready).await {
             Ok(Ok(status)) => match &*status {
-                LinkStatus::Connected(info) => Ok(info.clone()),
+                LinkStatus::Connected(info) => Ok(HostInfo::clone(info)),
                 _ => Err(self.closed()),
             },
             Ok(Err(_)) => Err(self.closed()),
@@ -331,16 +343,17 @@ impl HostLink {
         command: &PtyCommand,
         cols: u16,
         rows: u16,
-        trust_codex_cwd: bool,
+        agent: Option<AgentCli>,
     ) -> Result<RemotePty, PtyError> {
         let spec = SpawnSpec {
-            trust_codex_cwd,
+            trust_codex_cwd: agent == Some(AgentCli::Codex),
+            claude: agent == Some(AgentCli::Claude),
             ..SpawnSpec::from_command(command, cols, rows).map_err(PtyError::Spawn)?
         };
         self.open(
             panel,
             (cols, rows),
-            Some(spec.clone()),
+            Spawn::Sent(spec.clone()),
             0,
             [ClientFrame::Spawn { panel, spec }],
         )
@@ -354,7 +367,7 @@ impl HostLink {
         self.open(
             panel,
             (cols, rows),
-            None,
+            Spawn::Started,
             taken,
             [
                 ClientFrame::Attach { panel, from: 0 },
@@ -367,7 +380,7 @@ impl HostLink {
         &self,
         panel: PanelId,
         size: (u16, u16),
-        unconfirmed: Option<SpawnSpec>,
+        spawn: Spawn,
         input_base: u64,
         frames: [ClientFrame; N],
     ) -> Result<RemotePty, PtyError> {
@@ -384,7 +397,7 @@ impl HostLink {
             state.panels.insert(
                 panel,
                 LinkPanel {
-                    unconfirmed,
+                    spawn,
                     next: 0,
                     size,
                     exited: false,
@@ -424,6 +437,21 @@ impl HostLink {
                 mpsc::error::TrySendError::Full(_) => PtyError::WriterFull,
                 mpsc::error::TrySendError::Closed(_) => PtyError::WriterClosed,
             })
+    }
+
+    /// The host's answer to `panel`'s spawn, once it came.
+    fn spawn_answer(&self, panel: PanelId) -> Option<Result<(), String>> {
+        match &self.inner.lock().panels.get(&panel)?.spawn {
+            Spawn::Sent(_) => None,
+            Spawn::Started => Some(Ok(())),
+            Spawn::Refused(why) => Some(Err(why.clone())),
+        }
+    }
+
+    /// The offset past `panel`'s last input byte, counted from its spawn.
+    fn input_end(&self, panel: PanelId) -> u64 {
+        let state = self.inner.lock();
+        state.panels.get(&panel).map_or(0, LinkPanel::input_end)
     }
 
     /// Send `bytes` as `panel`'s next input, kept to re-send after a drop.
@@ -580,7 +608,7 @@ impl Inner {
         } = &mut *state;
         let mut frames = Vec::new();
         for (&panel, p) in panels.iter_mut().filter(|(_, p)| !p.exited) {
-            if let Some(spec) = &p.unconfirmed {
+            if let Spawn::Sent(spec) = &p.spawn {
                 frames.push(ClientFrame::Spawn {
                     panel,
                     spec: spec.clone(),
@@ -641,7 +669,7 @@ impl Inner {
                 .lock()
                 .panels
                 .get(panel)
-                .is_some_and(|p| p.unconfirmed.is_some()),
+                .is_some_and(|p| matches!(p.spawn, Spawn::Sent(_))),
             ClientFrame::AddWorktree { req, .. } | ClientFrame::RemoveWorktree { req, .. } => {
                 self.lock().requests.contains_key(req)
             }
@@ -654,9 +682,9 @@ impl Inner {
             DaemonFrame::Welcome(_) => warn!(host = %self.name, "unexpected second welcome"),
             DaemonFrame::Report(_) => warn!(host = %self.name, "unasked doctor report"),
             DaemonFrame::Load(load) => self.lock().load = Some(load),
-            DaemonFrame::Spawned { panel } => {
+            DaemonFrame::Spawned { panel, refused } => {
                 if let Some(p) = self.lock().panels.get_mut(&panel) {
-                    p.unconfirmed = None;
+                    p.spawn = refused.map_or(Spawn::Started, Spawn::Refused);
                 }
             }
             DaemonFrame::Output {
@@ -721,7 +749,12 @@ impl Inner {
                     let _ = out.send(Chunk::Exited(reason)).await;
                 }
             }
-            DaemonFrame::Signal { panel, seq, line } => {
+            DaemonFrame::Signal {
+                panel,
+                seq,
+                line,
+                entered,
+            } => {
                 let fresh = {
                     let mut state = self.lock();
                     let next = match panel {
@@ -742,6 +775,7 @@ impl Inner {
                     let _ = signals.send(RemoteSignal {
                         host: self.name.clone(),
                         line,
+                        entered,
                     });
                 }
                 {
@@ -1043,7 +1077,9 @@ async fn connection<'d>(
             }
         }
     }
-    inner.status.send_replace(LinkStatus::Connected(info));
+    inner
+        .status
+        .send_replace(LinkStatus::Connected(Box::new(info)));
 
     let mut first = inner.reattach_frames();
     first.extend(retry.take());
@@ -1239,6 +1275,16 @@ impl RemotePty {
             return Err(PtyError::WriterClosed);
         }
         self.link.input(self.panel, bytes)
+    }
+
+    /// The offset past the panel's last input byte, as its host counts it.
+    pub(crate) fn input_end(&self) -> u64 {
+        self.link.input_end(self.panel)
+    }
+
+    /// Whether its host started it, or why not; `None` until it answers.
+    pub(crate) fn spawn_answer(&self) -> Option<Result<(), String>> {
+        self.link.spawn_answer(self.panel)
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {

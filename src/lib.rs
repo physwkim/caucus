@@ -4,7 +4,9 @@
 //! slice of the system, with a single owner for the resource it manages
 //! (`docs/design.md` §9.1).
 
+pub mod a2a;
 pub mod agent;
+mod child_output;
 pub mod cli;
 pub mod config;
 pub mod ctl;
@@ -22,6 +24,7 @@ pub mod render;
 pub mod role;
 pub mod session;
 pub mod signal;
+pub mod task_cli;
 pub mod term;
 pub mod tui;
 pub mod worktree;
@@ -36,3 +39,12 @@ mod bench_support;
 
 /// Compile-time package version, exposed for `caucus --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The caucus binary this process runs, as the path its panels and children
+/// are given. `main` resolves it before anything else: on Linux a later
+/// `current_exe` names a binary replaced since start (a `cargo install`
+/// mid-session) as `<path> (deleted)`, which runs nothing.
+pub fn running_caucus() -> &'static std::path::Path {
+    static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| "caucus".into()))
+}

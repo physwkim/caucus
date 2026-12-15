@@ -17,11 +17,12 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::child_output::{CLOSE_GRACE, Pipes, output_within};
 use crate::config::Config;
 use crate::config::hosts::{HostConfig, HostReach};
 use crate::host::HostPaths;
@@ -137,11 +138,36 @@ fn machine_checks() -> Vec<Check> {
             "needed for roles with `agent_cli = \"codex\"` (e.g. serious-reviewer)",
         ),
     ];
+    checks.extend(which("claude").map(|claude| claude_version_check(&claude, CLAUDE_VERSION_WAIT)));
     // Claude Stop hook — turn-completion signals depend on it (§7). Presence
     // in settings.json, then the hook command's existence on *this* machine,
     // then a live end-to-end delivery test.
     checks.extend(stop_hook_checks());
     checks
+}
+
+/// How long `claude --version` has to answer doctor.
+const CLAUDE_VERSION_WAIT: Duration = Duration::from_secs(5);
+
+/// The version `claude` reports, for information only: caucus starts any
+/// claude, and one before 2.1.246 is told of once its hook signals come.
+fn claude_version_check(claude: &Path, wait: Duration) -> Check {
+    let detail = match output_within(Command::new(claude).arg("--version"), wait) {
+        Ok(out) => match String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .map(str::trim)
+        {
+            Some(line) if !line.is_empty() => line.to_string(),
+            _ => format!("`claude --version` gave no version ({})", out.status),
+        },
+        Err(err) => format!("`claude --version` not read: {err}"),
+    };
+    Check {
+        name: "claude-version".into(),
+        severity: Severity::Ok,
+        detail,
+    }
 }
 
 /// A sub-host daemon's answer to a doctor request, which `caucus host
@@ -258,53 +284,6 @@ fn ask_daemon(mut stream: UnixStream) -> Result<HostReport, String> {
     }
 }
 
-/// Run `command` to its end, or kill it once `wait` has passed.
-fn output_within(command: &mut Command, wait: Duration) -> Result<Output, String> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run {:?}: {e}", command.get_program()))?;
-    let stdout = child.stdout.take().map(read_apart);
-    let stderr = child.stderr.take().map(read_apart);
-    let deadline = Instant::now() + wait;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("no answer within {wait:?}"));
-            }
-            Err(e) => return Err(format!("cannot wait for {:?}: {e}", command.get_program())),
-        }
-    };
-    Ok(Output {
-        status,
-        stdout: read_back(stdout),
-        stderr: read_back(stderr),
-    })
-}
-
-/// Read a child's `pipe` to its end on a thread of its own, so the child
-/// never stalls on a full pipe while it is waited for.
-fn read_apart(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = pipe.read_to_end(&mut out);
-        out
-    })
-}
-
-/// What [`read_apart`] read.
-fn read_back(pipe: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    pipe.and_then(|pipe| pipe.join().ok()).unwrap_or_default()
-}
-
 /// The report `caucus host doctor` printed in `out`, after anything the host
 /// user's login profile printed ahead of it.
 fn printed_report(out: Output) -> Result<HostReport, String> {
@@ -417,10 +396,11 @@ fn binary_check(bin: &str, missing_severity: Severity, why: &str) -> Check {
 }
 
 /// Report the running caucus version and confirm the turn-signal hook finds
-/// a `caucus` ([`hook_caucus`]). The hook script execs bare `caucus signal
-/// post` (`crate::init`), so a caucus it cannot find — run via `cargo run` or
-/// an absolute path — leaves turn-completion signals dead even though the TUI
-/// itself works. The version is surfaced so `caucus doctor` output pins the
+/// a `caucus` by name ([`hook_caucus`]). A panel's hook posts through the
+/// caucus that spawned it (`CAUCUS_BIN`), but a hook whose panel env was lost
+/// runs `caucus signal post --discover` by name (`crate::init`), so a caucus
+/// it cannot find — run via `cargo run` or an absolute path — leaves those
+/// signals dead. The version is surfaced so `caucus doctor` output pins the
 /// exact build for bug reports and upgrade confirmation.
 fn caucus_check() -> Check {
     let home = std::env::var_os("HOME");
@@ -436,9 +416,9 @@ fn caucus_check() -> Check {
     )
 }
 
-/// The `caucus` the turn-signal hook runs under `path` and `home`, looked for
-/// as the script looks: on `PATH`, then where a main keeps its build on a
-/// sub-host ([`MANAGED_CAUCUS`]).
+/// The `caucus` the turn-signal hook runs by name under `path` and `home`,
+/// looked for as the script looks: on `PATH`, then where a main keeps its
+/// build on a sub-host ([`MANAGED_CAUCUS`]).
 fn hook_caucus(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<PathBuf> {
     path.and_then(|path| which_in(path, "caucus")).or_else(|| {
         let managed = home?.join(MANAGED_CAUCUS.strip_prefix("~/")?);
@@ -446,11 +426,10 @@ fn hook_caucus(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<Pa
     })
 }
 
-/// The pure body of [`caucus_check`]: running version vs what the hook runs.
-/// A version mismatch is the one *silent* degradation in the signal chain —
-/// the stale PATH binary still posts signals (the live selftest passes), but
-/// it speaks an older wire, so newer capabilities (e.g. the `wants_reply`
-/// hook-reply of §7.6) quietly degrade to fire-and-forget.
+/// The pure body of [`caucus_check`]: running version vs what the hook runs
+/// by name. A version mismatch degrades silently — the stale PATH binary
+/// still posts an env-less hook's signals, but it speaks an older wire, so
+/// newer kinds (a prompt submit, §7.11) are refused and lost.
 fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<&str>) -> Check {
     let name = "caucus".to_string();
     match found {
@@ -459,10 +438,10 @@ fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<
                 name,
                 severity: Severity::Warn,
                 detail: format!(
-                    "v{running} running, but the `caucus` the turn-signal hook runs \
-                     ({}) is v{other}, so signals go through the other build and \
-                     newer wire features degrade silently; reinstall caucus so the \
-                     two match",
+                    "v{running} running, but the `caucus` a hook without its \
+                     panel's env runs ({}) is v{other}, so those signals go \
+                     through the other build and newer wire features degrade \
+                     silently; reinstall caucus so the two match",
                     p.display()
                 ),
             },
@@ -472,7 +451,10 @@ fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<
             _ => Check {
                 name,
                 severity: Severity::Ok,
-                detail: format!("v{running} (the hook runs {})", p.display()),
+                detail: format!(
+                    "v{running} (a hook without its panel's env runs {})",
+                    p.display()
+                ),
             },
         },
         None => Check {
@@ -480,8 +462,8 @@ fn caucus_check_from(running: &str, found: Option<&Path>, found_version: Option<
             severity: Severity::Warn,
             detail: format!(
                 "v{running} running, but `caucus` is neither on PATH nor at \
-                 {MANAGED_CAUCUS} — the turn-signal hook (`exec caucus signal post`) \
-                 cannot run; install caucus on PATH"
+                 {MANAGED_CAUCUS} — a hook without its panel's env (`caucus \
+                 signal post --discover`) cannot run; install caucus on PATH"
             ),
         },
     }
@@ -574,7 +556,8 @@ fn stop_hook_checks() -> Vec<Check> {
             detail: "$HOME unset — cannot locate ~/.claude/settings.json".into(),
         }];
     };
-    let settings = PathBuf::from(home).join(".claude").join("settings.json");
+    let claude_dir = PathBuf::from(home).join(".claude");
+    let settings = claude_dir.join("settings.json");
     let text = match std::fs::read_to_string(&settings) {
         Ok(t) => t,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -641,7 +624,26 @@ fn stop_hook_checks() -> Vec<Check> {
         },
         signal_selftest(command),
         lifecycle_hooks_check(&settings_value),
+        claude_spawn_check(&claude_dir),
     ]
+}
+
+/// The check a claude spawn makes first ([`crate::hook::check_installed`]),
+/// so doctor does not pass where every claude panel is refused.
+fn claude_spawn_check(claude_dir: &Path) -> Check {
+    let name = "claude-hooks".to_string();
+    match crate::hook::check_installed(claude_dir) {
+        Ok(()) => Check {
+            name,
+            severity: Severity::Ok,
+            detail: "caucus's hooks are installed and current".into(),
+        },
+        Err(why) => Check {
+            name,
+            severity: Severity::Warn,
+            detail: format!("{why}; until then caucus starts no claude panel"),
+        },
+    }
 }
 
 /// Presence check for the lifecycle hook events (`PostCompact`, `SessionStart`).
@@ -740,8 +742,29 @@ pub fn signal_selftest(hook_command: &str) -> Check {
 
 /// The fallible body of [`signal_selftest`], separated so the socket file is
 /// cleaned up on every exit path of the caller.
+/// Whether the hook wrote anything on `conn`, accepted from the selftest's
+/// listener, within [`SELFTEST_DEADLINE`]. On macOS and the BSDs an accepted
+/// socket inherits the listener's `O_NONBLOCK` (Linux's does not), so it is
+/// made blocking first: else a read before the hook has written fails at once.
+fn hook_posted(mut conn: std::os::unix::net::UnixStream) -> bool {
+    use std::io::Read;
+    let _ = conn.set_nonblocking(false);
+    let _ = conn.set_read_timeout(Some(SELFTEST_DEADLINE));
+    let mut buf = [0u8; 1];
+    // Retry on EINTR rather than reporting a false "hook did not post": a
+    // signal interrupting this probe read is not evidence the hook stayed
+    // silent. Same handling as the production reply read in `signal::post`.
+    loop {
+        match conn.read(&mut buf) {
+            Ok(n) => break n > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+    }
+}
+
 fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     let listener = std::os::unix::net::UnixListener::bind(sock)
         .map_err(|e| format!("cannot bind a test socket at {}: {e}", sock.display()))?;
@@ -759,6 +782,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     let mut child = std::process::Command::new("sh")
         .args(["-c", hook_command])
         .env("CAUCUS_SOCK", sock)
+        .env("CAUCUS_BIN", crate::running_caucus())
         .env("CAUCUS_SESSION_ID", SELFTEST_ID)
         .env("CAUCUS_PANEL_ID", SELFTEST_ID)
         .stdin(std::process::Stdio::piped())
@@ -769,7 +793,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"{}");
     }
-    let stderr = child.stderr.take().map(read_apart);
+    let pipes = Pipes::read(&mut child);
 
     // Once the hook process has exited, any successful post's connect is
     // already queued on the listener — a short grace is enough to drain it,
@@ -780,22 +804,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     let mut exited_at: Option<std::time::Instant> = None;
     let received = loop {
         match listener.accept() {
-            Ok((mut conn, _)) => {
-                let _ = conn.set_read_timeout(Some(SELFTEST_DEADLINE));
-                let mut buf = [0u8; 1];
-                // Retry on EINTR rather than reporting a false "hook did not
-                // post": a signal interrupting this probe read is not evidence
-                // the hook stayed silent. Same handling as the production reply
-                // read in `signal::post`.
-                let got = loop {
-                    match conn.read(&mut buf) {
-                        Ok(n) => break n > 0,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break false,
-                    }
-                };
-                break got;
-            }
+            Ok((conn, _)) => break hook_posted(conn),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
@@ -826,7 +835,8 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     child
         .wait()
         .map_err(|e| format!("hook did not deliver and could not be reaped: {e}"))?;
-    let stderr = read_back(stderr);
+    pipes.wait_closed(std::time::Instant::now() + CLOSE_GRACE);
+    let (_, stderr) = pipes.into_bytes();
     let stderr = String::from_utf8_lossy(&stderr);
     let stderr = stderr.trim();
     if stderr.is_empty() {
@@ -844,6 +854,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use tempfile::TempDir;
 
     #[test]
@@ -880,6 +891,22 @@ mod tests {
         assert!(hook_program_resolves("/bin/sh").is_some());
     }
 
+    /// An accepted connection that is non-blocking (as macOS hands one out
+    /// from a non-blocking listener) still waits for a hook that writes
+    /// after the accept.
+    #[test]
+    fn a_non_blocking_connection_waits_for_the_hooks_post() {
+        use std::io::Write;
+        let (conn, mut hook) = std::os::unix::net::UnixStream::pair().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            hook.write_all(b"{}").unwrap();
+        });
+        assert!(hook_posted(conn));
+        writer.join().unwrap();
+    }
+
     #[test]
     fn selftest_warns_when_the_hook_command_cannot_run() {
         let check = signal_selftest("/no/such/machine/.caucus/bin/turn-signal");
@@ -893,6 +920,53 @@ mod tests {
         // turn-signal script when $CAUCUS_SOCK's caucus binary is absent.
         let check = signal_selftest("exit 0");
         assert_eq!(check.severity, Severity::Warn, "detail: {}", check.detail);
+    }
+
+    /// A hook that fails leaving a process that holds its stderr is
+    /// diagnosed on time, by what it wrote.
+    #[test]
+    fn a_hook_leaving_its_stderr_held_is_diagnosed_on_time() {
+        let started = Instant::now();
+        let check = signal_selftest("echo boom >&2; sleep 5 >/dev/null &");
+        assert_eq!(check.severity, Severity::Warn, "detail: {}", check.detail);
+        assert!(
+            check.detail.contains("hook failed: boom"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A hook that posts and writes more to stderr than a pipe holds,
+    /// before its post or after it, is read while it writes, so it passes
+    /// without waiting out the deadline.
+    #[test]
+    fn a_posting_hook_writing_past_a_pipe_passes_on_time() {
+        for (first, then) in [("s.sendall(b'{}')", "w()"), ("w()", "s.sendall(b'{}')")] {
+            let hook = format!(
+                "python3 -c \"import os, socket, sys\n\
+                 def w(): sys.stderr.write('e' * 200000); sys.stderr.flush()\n\
+                 s = socket.socket(socket.AF_UNIX)\n\
+                 s.connect(os.environ['CAUCUS_SOCK'])\n\
+                 {first}\n{then}\n\""
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = Instant::now();
+            std::thread::spawn(move || tx.send(signal_selftest(&hook)));
+            let check = rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{first}, then {then}: the self-test hung"));
+            assert_eq!(check.severity, Severity::Ok, "detail: {}", check.detail);
+            assert!(
+                started.elapsed() < SELFTEST_DEADLINE,
+                "{first}, then {then}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     /// A hook that writes more to stderr than a pipe holds still exits, so
@@ -972,6 +1046,22 @@ mod tests {
     }
 
     #[test]
+    fn claude_spawn_check_warns_on_an_outdated_script() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("claude");
+        crate::init::install_claude_hook(&dir, crate::init::HookScript::Replace).unwrap();
+        assert_eq!(claude_spawn_check(&dir).severity, Severity::Ok);
+        std::fs::write(crate::hook::hook_script_path(&dir), "#!/bin/sh\n").unwrap();
+        let check = claude_spawn_check(&dir);
+        assert_eq!(check.severity, Severity::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("declares no version"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
     fn caucus_check_warns_when_not_on_path() {
         let check = caucus_check_from("0.9.1", None, None);
         assert_eq!(check.severity, Severity::Warn, "{}", check.detail);
@@ -1016,6 +1106,27 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Doctor reports the version claude gives, old or unread, and never
+    /// fails on it.
+    #[test]
+    fn the_claude_version_is_told_never_failed_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        for (script, says) in [
+            ("echo '2.1.200 (Claude Code)'", "2.1.200 (Claude Code)"),
+            ("echo 'no version' >&2; exit 3", "gave no version"),
+            ("exec sleep 30", "not read"),
+        ] {
+            let claude = tmp.path().join("claude");
+            std::fs::write(&claude, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let check = claude_version_check(&claude, Duration::from_millis(300));
+            assert_eq!(check.name, "claude-version");
+            assert_eq!(check.severity, Severity::Ok, "{script}: {}", check.detail);
+            assert!(check.detail.contains(says), "{script}: {}", check.detail);
+        }
+    }
+
     #[test]
     fn path_binary_version_reads_a_binary_version() {
         use std::os::unix::fs::PermissionsExt;
@@ -1189,24 +1300,41 @@ mod tests {
         assert_eq!(report.version, "9.9.9");
     }
 
+    /// A host whose ssh exits leaving a process that holds its stderr, as a
+    /// shared connection's master does, is checked by the report it printed.
     #[test]
-    fn a_command_past_its_wait_is_killed() {
-        let started = Instant::now();
-        let out = output_within(Command::new("sleep").arg("10"), Duration::from_millis(100));
-        assert!(out.is_err_and(|e| e.contains("within")));
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    /// More output than a pipe holds is read as it comes, not taken for a
-    /// command that never ends.
-    #[test]
-    fn a_command_writing_past_a_pipe_still_answers() {
-        let out = output_within(
-            Command::new("sh").args(["-c", "yes o | head -c 200000; yes e | head -c 200000 >&2"]),
-            Duration::from_secs(2),
+    fn a_host_whose_ssh_leaves_its_stderr_held_is_still_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = RemoteShell {
+            program: "env".into(),
+            args: vec![
+                format!("HOME={}", tmp.path().display()).into(),
+                "sh".into(),
+                "-c".into(),
+            ],
+        };
+        let copy = tmp.path().join(".caucus/bin/caucus");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(
+            &copy,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n'host build-id') echo {} ;;\n\
+                 'host doctor') echo '{}'; sleep 5 >/dev/null & ;;\nesac\n",
+                running_build_id().unwrap(),
+                report_line(PROTO_VERSION)
+            ),
         )
         .unwrap();
-        assert_eq!((out.stdout.len(), out.stderr.len()), (200_000, 200_000));
+        std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let started = Instant::now();
+        let report = ssh_host_report(&shell, &RemoteCaucus::Managed).unwrap();
+        assert_eq!(report.version, "9.9.9");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -1223,6 +1351,11 @@ mod tests {
             system_prompt_template: "roles/rogue.md".into(),
             agent_cli: AgentCli::Claude,
             model: None,
+            tools: None,
+            mcp_config: None,
+            strict_mcp_config: false,
+            skills: Vec::new(),
+            reports_via: Default::default(),
         };
         // `RoleSpec::allows_task` is the predicate `run` uses for the audit.
         assert!(spec.allows_task());

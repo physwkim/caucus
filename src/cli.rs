@@ -36,6 +36,22 @@ pub struct Cli {
     #[arg(long, value_delimiter = ',')]
     pub roles: Vec<String>,
 
+    /// Take the roles from this file instead of `~/.caucus/roles.toml` and
+    /// `<repo>/.caucus/roles.toml`; relative paths in it name files beside
+    /// it. The session keeps the path, so `caucus resume` loads the same file
+    /// unless given another. Only meaningful when launching the TUI (fresh or
+    /// `resume`).
+    #[arg(long, value_name = "FILE")]
+    pub roles_file: Option<PathBuf>,
+
+    /// Bind the session's control socket at this path instead of
+    /// `$TMPDIR/caucus-<id>-ctl.sock`, so a client can name it before caucus
+    /// starts; call it with `caucus ctl --sock <path>`. The session keeps the
+    /// path, so `caucus resume` binds it again unless given another. Only
+    /// meaningful when launching the TUI (fresh or `resume`).
+    #[arg(long, value_name = "PATH")]
+    pub sock: Option<PathBuf>,
+
     /// Backend CLI for the main worker panel: `claude` (default) or `codex`.
     /// Sub-agent backends are chosen per `spawn_role`, not by this flag. Only
     /// meaningful when launching the TUI.
@@ -112,11 +128,14 @@ pub enum Command {
     /// Inspect role definitions.
     #[command(subcommand)]
     Role(RoleCommand),
+    /// Report on an A2A task caucus handed this panel.
+    #[command(subcommand)]
+    Task(TaskCommand),
     /// Sub-host side of remote panels. Run by a main caucus over `ssh`, not
     /// by a human.
     #[command(subcommand)]
     Host(HostCommand),
-    /// Stdio MCP server for the main worker panel — forwards the sixteen
+    /// Stdio MCP server for the main worker panel — forwards the twenty-one
     /// caucus tools to the main process over the control socket
     /// (`docs/design.md` §0 #4). Spawned by the main worker's Claude Code
     /// instance, not by a human.
@@ -124,6 +143,9 @@ pub enum Command {
         /// Path to the main caucus process's control socket.
         #[arg(long)]
         control_sock: PathBuf,
+        /// The panel whose agent runs this server: its calls are made as it.
+        #[arg(long)]
+        caller: Option<PanelId>,
     },
     /// Make one control-socket call against a running session and print the
     /// reply lines — the main worker's MCP tools (`list_panels`,
@@ -139,7 +161,11 @@ pub enum Command {
         /// Request id echoed on every reply line.
         #[arg(long, default_value = "ctl")]
         id: String,
-        /// The MCP tool name to call.
+        /// The panel the call is made as (`caller`), for the A2A methods and
+        /// `task_update`; absent is the user.
+        #[arg(long)]
+        caller: Option<String>,
+        /// The MCP tool name, or A2A method, to call.
         method: String,
         /// The tool's arguments, as a JSON object.
         params: Option<String>,
@@ -174,6 +200,70 @@ pub enum Command {
 pub enum OutputFormat {
     Text,
     Json,
+}
+
+/// `caucus task ...` — a panel's side of the A2A tasks it is handed
+/// (`docs/design.md` §13.7).
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Report a task's state, with a one-line status and artifacts. Run by
+    /// the panel's agent from its own shell: the socket, session and panel
+    /// come from the `CAUCUS_*` env caucus injects, so the agent just runs
+    /// `caucus task update <id> --state completed --text "…"`. The report
+    /// goes out on the signal socket like `caucus signal note`, from a
+    /// sub-host too; caucus answers a refused one with a `[task <id> from
+    /// caucus]` message in the panel. Exits 2 when the report itself is wrong,
+    /// 3 when the socket cannot be reached.
+    Update {
+        /// The task id, from the `[task <id> from …]` message.
+        task: String,
+        /// The state to report.
+        #[arg(long, value_enum)]
+        state: TaskStateArg,
+        /// One line on where the task stands — the answer, the question, the
+        /// reason.
+        #[arg(long)]
+        text: Option<String>,
+        /// A text artifact; repeat for more.
+        #[arg(long = "artifact")]
+        artifacts: Vec<String>,
+        /// A UTF-8 file sent as a text artifact; repeat for more.
+        #[arg(long = "artifact-file")]
+        artifact_files: Vec<PathBuf>,
+        /// Path to the caucus turn-signal socket (`CAUCUS_SOCK`).
+        #[arg(long, env = "CAUCUS_SOCK")]
+        sock: PathBuf,
+        /// Session id (`CAUCUS_SESSION_ID`).
+        #[arg(long, env = "CAUCUS_SESSION_ID")]
+        session: String,
+        /// The reporting panel (`CAUCUS_PANEL_ID`).
+        #[arg(long, env = "CAUCUS_PANEL_ID")]
+        panel: String,
+    },
+}
+
+/// The states an assignee reports (`caucus task update --state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TaskStateArg {
+    Working,
+    InputRequired,
+    AuthRequired,
+    Completed,
+    Failed,
+    Rejected,
+}
+
+impl From<TaskStateArg> for crate::a2a::model::TaskState {
+    fn from(s: TaskStateArg) -> Self {
+        match s {
+            TaskStateArg::Working => Self::Working,
+            TaskStateArg::InputRequired => Self::InputRequired,
+            TaskStateArg::AuthRequired => Self::AuthRequired,
+            TaskStateArg::Completed => Self::Completed,
+            TaskStateArg::Failed => Self::Failed,
+            TaskStateArg::Rejected => Self::Rejected,
+        }
+    }
 }
 
 /// `caucus signal ...` — the turn-signal hook client.
@@ -238,8 +328,8 @@ pub enum SignalCommand {
     /// hook; it invokes this on `agent-turn-complete`, appending the event JSON
     /// as the final positional argument (not stdin, unlike the claude hook).
     /// Only an `agent-turn-complete` event posts a `Stop` signal; any other
-    /// event is a no-op, so codex's other notifications never spuriously settle
-    /// a panel. Registered via `-c notify=[...]` at spawn, not invoked by hand.
+    /// event is a no-op. Registered via `-c notify=[...]` at spawn, not invoked
+    /// by hand.
     CodexNotify {
         /// Path to the caucus turn-signal socket.
         #[arg(long)]
@@ -258,7 +348,8 @@ pub enum SignalCommand {
 
 /// CLI spelling of the signal kinds `caucus signal post` accepts: the
 /// [`TurnKind`]s the Stop hook posts, plus the lifecycle hooks (`post-compact`,
-/// `session-start`) whose payloads carry their own discriminant on stdin.
+/// `session-start`, `prompt-submit`) whose payloads carry their own
+/// discriminant on stdin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum SignalKindArg {
     Stop,
@@ -266,6 +357,7 @@ pub enum SignalKindArg {
     Error,
     PostCompact,
     SessionStart,
+    PromptSubmit,
 }
 
 impl SignalKindArg {
@@ -276,7 +368,9 @@ impl SignalKindArg {
             SignalKindArg::Stop => Some(TurnKind::Stop),
             SignalKindArg::ToolBlocked => Some(TurnKind::ToolBlocked),
             SignalKindArg::Error => Some(TurnKind::Error),
-            SignalKindArg::PostCompact | SignalKindArg::SessionStart => None,
+            SignalKindArg::PostCompact
+            | SignalKindArg::SessionStart
+            | SignalKindArg::PromptSubmit => None,
         }
     }
 
@@ -286,6 +380,7 @@ impl SignalKindArg {
         match self {
             SignalKindArg::PostCompact => Some(LifecycleHook::PostCompact),
             SignalKindArg::SessionStart => Some(LifecycleHook::SessionStart),
+            SignalKindArg::PromptSubmit => Some(LifecycleHook::PromptSubmit),
             SignalKindArg::Stop | SignalKindArg::ToolBlocked | SignalKindArg::Error => None,
         }
     }
@@ -381,7 +476,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
     // `[settings] prefix` and the tmux-aware default (`input::effective_prefix`).
     let prefix = cli.prefix.map(|p| p.0);
     match cli.command {
-        None => run_tui(&cli.roles, cli.agent_cli, prefix, cli.topic),
+        None => run_tui(
+            &cli.roles,
+            cli.roles_file,
+            cli.sock,
+            cli.agent_cli,
+            prefix,
+            cli.topic,
+        ),
         Some(Command::Init { install_hook }) => run_init(install_hook),
         Some(Command::Doctor) => run_doctor(),
         Some(Command::Signal(cmd)) => run_signal(cmd),
@@ -410,16 +512,43 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Some(Command::McpServe { control_sock }) => run_mcp_serve(&control_sock),
+        Some(Command::Task(TaskCommand::Update {
+            task,
+            state,
+            text,
+            artifacts,
+            artifact_files,
+            sock,
+            session,
+            panel,
+        })) => run_task_update(
+            crate::task_cli::Update {
+                task,
+                state: state.into(),
+                text,
+                artifacts,
+                files: artifact_files,
+            },
+            sock,
+            session,
+            panel,
+        ),
+        Some(Command::McpServe {
+            control_sock,
+            caller,
+        }) => run_mcp_serve(&control_sock, caller),
         Some(Command::Ctl {
             sock,
             session,
             id,
+            caller,
             method,
             params,
-        }) => run_ctl(sock, session, id, method, params),
+        }) => run_ctl(sock, session, id, caller, method, params),
         Some(Command::Sessions { format }) => run_sessions(format),
-        Some(Command::Resume { session_id }) => run_resume(&session_id, prefix),
+        Some(Command::Resume { session_id }) => {
+            run_resume(&session_id, cli.roles_file, cli.sock, prefix)
+        }
         Some(Command::Gc { older_than, prune }) => run_gc(older_than, prune),
     }
 }
@@ -429,32 +558,73 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
 /// Blocks serving JSON-RPC over stdio until `stdin` reaches EOF (the parent
 /// Claude Code instance closed the pipe). A control-socket I/O failure is a
 /// per-call error surfaced as an MCP tool error, not a process exit.
-fn run_mcp_serve(control_sock: &std::path::Path) -> Result<ExitCode> {
-    crate::mcp::serve::run(control_sock).context("run caucus mcp-serve")?;
+fn run_mcp_serve(control_sock: &std::path::Path, caller: Option<PanelId>) -> Result<ExitCode> {
+    crate::mcp::serve::run(control_sock, caller).context("run caucus mcp-serve")?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// `caucus ctl [--sock P | --session ID] [--id ID] <method> [params]`.
+/// `caucus task update <id> --state … [--text …] [--artifact …]… [--artifact-file …]…`.
+fn run_task_update(
+    update: crate::task_cli::Update,
+    sock: PathBuf,
+    session: String,
+    panel: String,
+) -> Result<ExitCode> {
+    let (Ok(session_id), Ok(panel_id)) = (SessionId::from_str(&session), PanelId::from_str(&panel))
+    else {
+        eprintln!("caucus task update: invalid --session '{session}' or --panel '{panel}'");
+        return Ok(ExitCode::from(EXIT_USER_ERROR));
+    };
+    match crate::task_cli::run(&sock, session_id, panel_id, &update) {
+        Ok(()) => {
+            println!(
+                "report on task {} sent; caucus answers a refused report with a \
+                 [task {} from caucus] message",
+                update.task, update.task
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(crate::task_cli::Failure::Invalid(message)) => {
+            eprintln!("caucus task update: {message}");
+            Ok(ExitCode::from(EXIT_USER_ERROR))
+        }
+        Err(crate::task_cli::Failure::Unreachable(message)) => {
+            eprintln!("caucus task update: {message}");
+            Ok(ExitCode::from(EXIT_ENV_ERROR))
+        }
+    }
+}
+
+/// The control socket `--sock` names, or else `--session`'s; `None` (with
+/// the reason printed under `command`) when neither is usable.
+fn control_sock(sock: Option<PathBuf>, session: Option<String>, command: &str) -> Option<PathBuf> {
+    match (sock, session) {
+        (Some(sock), _) => Some(sock),
+        (None, Some(session)) => match SessionId::from_str(&session) {
+            Ok(session) => Some(crate::session::runtime::control_socket_path(session)),
+            Err(err) => {
+                eprintln!("{command}: invalid --session id '{session}': {err}");
+                None
+            }
+        },
+        (None, None) => {
+            eprintln!("{command}: pass --sock or --session (or set CAUCUS_SESSION_ID)");
+            None
+        }
+    }
+}
+
+/// `caucus ctl [--sock P | --session ID] [--id ID] [--caller PANEL] <method> [params]`.
 fn run_ctl(
     sock: Option<PathBuf>,
     session: Option<String>,
     id: String,
+    caller: Option<String>,
     method: String,
     params: Option<String>,
 ) -> Result<ExitCode> {
-    let sock = match (sock, session) {
-        (Some(sock), _) => sock,
-        (None, Some(session)) => match SessionId::from_str(&session) {
-            Ok(session) => crate::session::runtime::control_socket_path(session),
-            Err(err) => {
-                eprintln!("caucus ctl: invalid --session id '{session}': {err}");
-                return Ok(ExitCode::from(EXIT_USER_ERROR));
-            }
-        },
-        (None, None) => {
-            eprintln!("caucus ctl: pass --sock or --session (or set CAUCUS_SESSION_ID)");
-            return Ok(ExitCode::from(EXIT_USER_ERROR));
-        }
+    let Some(sock) = control_sock(sock, session, "caucus ctl") else {
+        return Ok(ExitCode::from(EXIT_USER_ERROR));
     };
     let params = match params.as_deref().map(serde_json::from_str) {
         None => serde_json::Value::Null,
@@ -471,7 +641,15 @@ fn run_ctl(
             return Ok(ExitCode::from(EXIT_ENV_ERROR));
         }
     };
-    let call = crate::mcp::protocol::ControlCall { id, method, params };
+    // This build speaks one A2A version; the other methods ignore it.
+    let call = crate::mcp::protocol::ControlCall {
+        caller,
+        service_params: Some(serde_json::Map::from_iter([(
+            "A2A-Version".to_string(),
+            crate::a2a::model::PROTOCOL_VERSION.into(),
+        )])),
+        ..crate::mcp::protocol::ControlCall::new(id, method, params)
+    };
     let ok = crate::ctl::exchange(stream, &call, &mut std::io::stdout().lock())?;
     Ok(if ok {
         ExitCode::SUCCESS
@@ -493,13 +671,23 @@ fn repo_root() -> Result<PathBuf> {
 /// panicking.
 fn run_tui(
     roles: &[String],
+    roles_file: Option<PathBuf>,
+    sock: Option<PathBuf>,
     main_cli: Option<AgentCli>,
     prefix: Option<char>,
     topic: Option<String>,
 ) -> Result<ExitCode> {
     let repo = repo_root()?;
-    crate::tui::run(&repo, roles, main_cli, prefix, topic)?;
+    let sock = absolute_sock(sock)?;
+    let (roles_file, sock) = (roles_file.as_deref(), sock.as_deref());
+    crate::tui::run(&repo, roles, roles_file, sock, main_cli, prefix, topic)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `--sock` as an absolute path: the session record keeps it for resume.
+fn absolute_sock(sock: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    sock.map(|p| std::path::absolute(&p).with_context(|| format!("--sock {}", p.display())))
+        .transpose()
 }
 
 /// `caucus init [--install-hook]` — create `.caucus/`, optionally write the
@@ -601,22 +789,21 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
             discover,
             kind,
         } => {
+            // When the hook fired, before anything is read: a hook ends a
+            // local command only if it fired after that command's Enter.
+            let fired_ns = crate::signal::mono_ns();
             if discover {
                 // No env, no identity: broadcast the payload as an unbound
                 // signal; each live caucus server resolves ownership itself
-                // (`docs/design.md` §7.8).
-                //
-                // Only a *turn* kind can ride the unbound path: `UnboundSignal`
-                // carries a `TurnKind`, and panel resolution reads the
-                // conversation's transcript lineage — which a lifecycle hook's
-                // payload names just as well, but which no lifecycle consumer
-                // is wired to yet (design §7.9, known bound). A lifecycle kind
-                // here posts nothing rather than failing: a hook process must
-                // never fail the panel it runs in.
-                let Some(kind) = kind.turn_kind() else {
-                    return Ok(ExitCode::SUCCESS);
-                };
-                crate::signal::post::run_discover(kind)?;
+                // (`docs/design.md` §7.8). A turn kind and a prompt submit
+                // ride it; `PostCompact` and `SessionStart` post nothing.
+                if let Some(kind) = kind.turn_kind() {
+                    crate::signal::post::run_discover(kind, fired_ns)?;
+                } else if kind.lifecycle_hook()
+                    == Some(crate::signal::post::LifecycleHook::PromptSubmit)
+                {
+                    crate::signal::post::run_discover_submit(fired_ns)?;
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             // clap enforces the three flags whenever --discover is absent.
@@ -633,7 +820,7 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
                 // A lifecycle hook (`PostCompact` / `SessionStart`) posts a
                 // fire-and-forget lifecycle signal; its payload's own
                 // `trigger` / `source` field is read from stdin.
-                crate::signal::post::run_lifecycle(&sock, session_id, panel_id, hook)?;
+                crate::signal::post::run_lifecycle(&sock, session_id, panel_id, hook, fired_ns)?;
                 return Ok(ExitCode::SUCCESS);
             }
             let kind = kind.turn_kind().expect("non-lifecycle kind is a turn kind");
@@ -643,7 +830,7 @@ fn run_signal(cmd: SignalCommand) -> Result<ExitCode> {
             // claude main panel alone — any other combination of binary ages
             // degrades to today's fire-and-forget post.
             let wants_reply = std::env::var("CAUCUS_HOOK_REPLY").as_deref() == Ok("1");
-            crate::signal::post::run(&sock, session_id, panel_id, kind, wants_reply)?;
+            crate::signal::post::run(&sock, session_id, panel_id, kind, wants_reply, fired_ns)?;
             Ok(ExitCode::SUCCESS)
         }
         SignalCommand::Note {
@@ -704,6 +891,14 @@ fn run_role(cmd: RoleCommand) -> Result<ExitCode> {
                 );
                 println!("permission_mode: {}", spec.permission_mode);
                 println!("allowed_tools:   {}", spec.allowed_tools_csv());
+                match &spec.tools {
+                    Some(tools) => println!("tools:           {}", tools.join(",")),
+                    None => println!("tools:           (CLI default)"),
+                }
+                if let Some(path) = &spec.mcp_config {
+                    println!("mcp_config:      {}", path.display());
+                }
+                println!("strict_mcp:      {}", spec.strict_mcp_config);
                 println!("prompt_template: {}", spec.system_prompt_template);
                 Ok(ExitCode::SUCCESS)
             }
@@ -764,11 +959,17 @@ fn humanize_age(d: chrono::Duration) -> String {
 }
 
 /// `caucus resume <session_id>` — relaunch the TUI restoring a session.
-fn run_resume(session_id: &str, prefix: Option<char>) -> Result<ExitCode> {
+fn run_resume(
+    session_id: &str,
+    roles_file: Option<PathBuf>,
+    sock: Option<PathBuf>,
+    prefix: Option<char>,
+) -> Result<ExitCode> {
     let repo = repo_root()?;
     let id = SessionId::from_str(session_id)
         .with_context(|| format!("invalid session id '{session_id}'"))?;
-    crate::tui::run_resumed(&repo, id, prefix)?;
+    let sock = absolute_sock(sock)?;
+    crate::tui::run_resumed(&repo, id, roles_file.as_deref(), sock.as_deref(), prefix)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -913,6 +1114,61 @@ mod tests {
     /// identity flag alongside `--discover` conflicts, and omitting both
     /// `--discover` and the identity flags is an error — the clap wiring the
     /// dispatch's `expect`s rely on.
+    /// `task update` reads the kebab-case state, repeats artifacts in order,
+    /// and takes the panel from the command line (or `CAUCUS_PANEL_ID`).
+    #[test]
+    fn task_update_parses_state_and_repeated_artifacts() {
+        let cli = Cli::try_parse_from([
+            "caucus",
+            "task",
+            "update",
+            "t-1",
+            "--state",
+            "input-required",
+            "--text",
+            "which branch?",
+            "--artifact",
+            "a",
+            "--artifact",
+            "b",
+            "--artifact-file",
+            "r.md",
+            "--panel",
+            "p",
+            "--sock",
+            "/tmp/c.sock",
+            "--session",
+            "s",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Task(TaskCommand::Update {
+                task,
+                state,
+                text,
+                artifacts,
+                artifact_files,
+                panel,
+                ..
+            })) => {
+                assert_eq!(task, "t-1");
+                assert_eq!(state, TaskStateArg::InputRequired);
+                assert_eq!(text.as_deref(), Some("which branch?"));
+                assert_eq!(artifacts, ["a", "b"]);
+                assert_eq!(artifact_files, [PathBuf::from("r.md")]);
+                assert_eq!(panel, "p");
+            }
+            other => panic!("expected task update, got {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "caucus", "task", "update", "t", "--state", "canceled", "--panel", "p"
+            ])
+            .is_err(),
+            "an assignee cannot report canceled"
+        );
+    }
+
     #[test]
     fn signal_post_discover_parses_and_excludes_identity_flags() {
         let cli = Cli::try_parse_from(["caucus", "signal", "post", "--discover", "--kind", "stop"])
@@ -949,7 +1205,8 @@ mod tests {
         );
     }
 
-    /// The lifecycle kinds parse (`--kind post-compact` / `session-start` are
+    /// The lifecycle kinds parse (`--kind post-compact` / `session-start` /
+    /// `prompt-submit` are
     /// what the shared hook script passes as its argument), and every kind maps
     /// to exactly one of the two dispatch paths: a turn kind or a lifecycle
     /// hook, never both, never neither — the invariant behind `run_signal`'s
@@ -963,6 +1220,7 @@ mod tests {
             (SignalKindArg::Error, "error"),
             (SignalKindArg::PostCompact, "post-compact"),
             (SignalKindArg::SessionStart, "session-start"),
+            (SignalKindArg::PromptSubmit, "prompt-submit"),
         ] {
             let cli = Cli::try_parse_from([
                 "caucus",
@@ -1027,16 +1285,23 @@ mod tests {
 
     #[test]
     fn mcp_serve_parses_control_sock() {
+        let panel = PanelId::new();
         let cli = Cli::try_parse_from([
             "caucus",
             "mcp-serve",
             "--control-sock",
             "/tmp/caucus-ctl.sock",
+            "--caller",
+            &panel.to_string(),
         ])
         .unwrap();
         match cli.command {
-            Some(Command::McpServe { control_sock }) => {
+            Some(Command::McpServe {
+                control_sock,
+                caller,
+            }) => {
                 assert_eq!(control_sock, PathBuf::from("/tmp/caucus-ctl.sock"));
+                assert_eq!(caller, Some(panel));
             }
             other => panic!("expected McpServe, got {other:?}"),
         }
@@ -1074,6 +1339,39 @@ mod tests {
     fn roles_flag_splits_on_comma() {
         let cli = Cli::try_parse_from(["caucus", "--roles", "architect,backend"]).unwrap();
         assert_eq!(cli.roles, vec!["architect", "backend"]);
+    }
+
+    /// `--sock` names the control socket path for a launch and a resume, as
+    /// `caucus ctl --sock` names it for a call.
+    #[test]
+    fn sock_flag_takes_a_path_for_launch_and_resume() {
+        let cli = Cli::try_parse_from(["caucus", "--sock", "/run/gate/ctl.sock"]).unwrap();
+        assert_eq!(cli.sock, Some(PathBuf::from("/run/gate/ctl.sock")));
+        let cli = Cli::try_parse_from(["caucus", "--sock", "ctl.sock", "resume", "01ABC"]).unwrap();
+        assert_eq!(cli.sock, Some(PathBuf::from("ctl.sock")));
+        assert!(matches!(cli.command, Some(Command::Resume { .. })));
+        let sock = absolute_sock(cli.sock).unwrap().unwrap();
+        assert_eq!(sock, std::env::current_dir().unwrap().join("ctl.sock"));
+    }
+
+    /// `--roles-file` is a path, separate from the `--roles` roster, and is
+    /// given before `resume` like `--prefix`.
+    #[test]
+    fn roles_file_flag_takes_a_path_for_launch_and_resume() {
+        let cli = Cli::try_parse_from([
+            "caucus",
+            "--roles",
+            "bl-daq",
+            "--roles-file",
+            "gate/roles.toml",
+        ])
+        .unwrap();
+        assert_eq!(cli.roles, vec!["bl-daq"]);
+        assert_eq!(cli.roles_file, Some(PathBuf::from("gate/roles.toml")));
+        let cli = Cli::try_parse_from(["caucus", "--roles-file", "/g/r.toml", "resume", "01ABC"])
+            .unwrap();
+        assert_eq!(cli.roles_file, Some(PathBuf::from("/g/r.toml")));
+        assert!(matches!(cli.command, Some(Command::Resume { .. })));
     }
 
     #[test]
@@ -1180,8 +1478,12 @@ mod tests {
                 claude_session_id: Some("conv-1".into()),
                 host: None,
                 agent_id: None,
+                panel_id: None,
+                attribution: Default::default(),
             }],
             role_counts: std::collections::HashMap::new(),
+            roles_file: None,
+            control_sock: None,
         };
         let root = repo
             .join(".caucus")

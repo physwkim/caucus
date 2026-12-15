@@ -48,8 +48,8 @@ pub struct Settings {
     pub capture_turn_limit: usize,
     /// In-memory byte cap for a single open (in-progress) turn.
     pub capture_open_turn_bytes: usize,
-    /// Whether caucus captures the mouse (`docs/design.md` §1). On, a scroll
-    /// wheel notch reaches caucus as a `PageUp`/`PageDown` keypress; off, the
+    /// Whether caucus captures the mouse (`docs/design.md` §1). On, the scroll
+    /// wheel is caucus's: it opens and pages the scrollback pager; off, the
     /// terminal keeps its native mouse behaviour (drag-to-select / copy).
     /// Default off — native selection/copy works out of the box; set
     /// `mouse = true` to capture the wheel for scrollback (the pager still

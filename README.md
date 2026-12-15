@@ -58,7 +58,7 @@ and renders the panels (`ratatui`). tmux and zellij are *not* dependencies —
 they are studied as references for the grid and layout design.
 
 **The main worker drives sub-agents over MCP.** caucus runs an MCP server.
-The main worker gets sixteen caucus tools (see [MCP tools](#mcp-tools) below)
+The main worker gets twenty-one caucus tools (see [MCP tools](#mcp-tools) below)
 so a single instruction from you turns into the main worker decomposing the
 task, spawning sub-agent panels, and feeding each one its sub-task as real
 keystrokes.
@@ -120,7 +120,7 @@ table below shows the default; substitute your prefix for `Ctrl-A`.
 | `Ctrl-A` then `t`             | toggle the transcript overlay            |
 | `Esc` (overlay open)          | hide the transcript overlay              |
 | `Ctrl-A` then `[`             | open the scrollback pager (focused panel) |
-| scroll wheel                  | `PageUp` / `PageDown` — sent to the focused panel, or paged in the pager (mouse capture on) |
+| scroll wheel                  | up opens the scrollback pager; in the pager, `PgUp` / `PgDn` (mouse capture on) |
 | `Ctrl-A` then `Ctrl-A`        | send a literal `Ctrl-A` to the panel     |
 
 The layout modes cycled by `Ctrl-A Space` are **Tiled**, **EvenHorizontal**,
@@ -144,15 +144,15 @@ the selection, then `y`/`Enter` copies it to your clipboard (via OSC 52),
 keys drive scrolling and none reach the panel's PTY — and shows a frozen
 snapshot (the panel keeps running; new output appears after you exit).
 
-The **scroll wheel** (with mouse capture on — the default; the `mouse` setting)
-has no binding of its own: a notch up/down is a `PageUp`/`PageDown` keypress. In
-the live view that goes to the focused panel, so the wheel scrolls the agent's
-own pager and you see what you scrolled to; while the caucus pager is open it
-pages the pager, exactly as the key does.
+The **scroll wheel** (with mouse capture on; the `mouse` setting) belongs to
+caucus and never reaches a panel, so it never disturbs a line caucus is typing.
+In the live view a notch up opens the scrollback pager on the focused panel, as
+tmux's wheel opens copy mode; a notch down does nothing. While the pager is open
+the wheel pages it.
 
 ## MCP tools
 
-caucus exposes sixteen tools to the main worker over MCP. The main worker
+caucus exposes twenty-one tools to the main worker over MCP. The main worker
 calls them to spawn, drive, observe, and reap sub-agent panels:
 
 | Tool              | What it does                                                              |
@@ -173,6 +173,11 @@ calls them to spawn, drive, observe, and reap sub-agent panels:
 | `read_menu`       | Read a panel's interactive selection menu (question + numbered options).  |
 | `select_option`   | Answer a panel's selection menu by picking an option number.              |
 | `wait`            | Hold the main worker's turn until one panel stops working, then return its `list_panels` entry. For a result the next step in this turn needs; otherwise end the turn and let caucus push it. |
+| `delegate`        | Hand a panel an A2A task. The panel reports with `caucus task update`; each settled report reaches the main worker once, by push, Stop hook or `collect_workers`. |
+| `task_reply`      | Answer an input-required task (or add to a running one).                  |
+| `task_cancel`     | Cancel a task the main worker delegated; the assignee is told to stop.    |
+| `task_get`        | Read one task in full: state, status message, history, artifacts.        |
+| `task_list`       | List tasks, filtered by state and assignee panel.                         |
 
 `read_panel` takes a `mode`: `screen` (the visible grid), `scrollback` (the
 full scrollback buffer), `since_last_turn` (everything since the last
@@ -410,11 +415,13 @@ on a prompt.
 
 The consequences you must account for:
 
-- **The tool allowlist is the only real boundary.** What an agent *can* do is
-  bounded by its role's `allowed_tools` (claude `--allowedTools` /
-  `--disallowedTools`, e.g. a `reviewer` with no `Edit`/`Write`/`Bash` cannot
-  modify files), **not** by interactive approval gating. Treat `allowed_tools`
-  as the security perimeter; pick a role whose tools match the trust you extend.
+- **`allowed_tools` is not a boundary.** It is claude's `--allowedTools`, the
+  tools that run without a prompt, so with every prompt skipped it takes nothing
+  away: a `reviewer` without `Edit`/`Write`/`Bash` there can still use them. A
+  role restricts tools with `tools = [...]` (claude `--tools`; `[]` is none),
+  `mcp_config = "<path>"` (`--mcp-config`, relative to the repo root) and
+  `strict_mcp_config = true` (`--strict-mcp-config`). Only claude enforces
+  these, so such a role does not spawn on codex. The shipped roles set none.
 - **`permission_mode` is not an approval gate here.** For `claude` it is still
   passed (`--permission-mode`), so its *behavioural* effect remains — notably
   `plan` keeps a role planning-first rather than editing — but it adds **no**

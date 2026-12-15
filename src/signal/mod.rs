@@ -13,7 +13,48 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::session::id::{PanelId, SessionId};
+use crate::session::id::{PanelId, SendId, SessionId};
+
+/// What starts the line that ends a text caucus submits to a claude panel:
+/// `[caucus send <id>]`. Claude keeps the line in the submit its hook sees
+/// and in the transcript records of the prompt, so the send is known there
+/// by its id alone. It counts only at the start of a line, and caucus
+/// writes it nowhere else ([`escape_markers`]).
+const SEND_MARKER: &str = "[caucus send ";
+
+/// `text`, its marker openers escaped, ending with the marker line of the
+/// send `id`.
+pub(crate) fn marked(text: &str, id: SendId) -> String {
+    format!("{}\n{SEND_MARKER}{id}]", escape_markers(text))
+}
+
+/// `text` with each marker opener in it written `\[caucus send `, as an
+/// envelope opener is, so only caucus starts a marker line.
+pub(crate) fn escape_markers(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(SEND_MARKER) {
+        std::borrow::Cow::Owned(text.replace(SEND_MARKER, &format!("\\{SEND_MARKER}")))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Whether `text` holds a marker opener anywhere, escaped or not.
+pub(crate) fn mentions_sends(text: &str) -> bool {
+    text.contains(SEND_MARKER)
+}
+
+/// The ids of the marker lines in `text`, in order.
+pub(crate) fn send_ids(text: &str) -> Vec<SendId> {
+    text.split('\n')
+        .filter_map(|line| {
+            line.strip_prefix(SEND_MARKER)?
+                .split_once(']')?
+                .0
+                .parse()
+                .ok()
+        })
+        .collect()
+}
 
 /// What kind of turn-completion event the signal carries (`docs/design.md`
 /// §7.4). Serialised lowercase: `stop | tool_blocked | error`.
@@ -56,11 +97,37 @@ pub struct TurnSignal {
     /// `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wants_reply: bool,
+    /// The claude that ran the hook. `None` from a poster that is not a
+    /// claude hook (codex `notify`), or from a claude or `caucus` too old to
+    /// say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<HookClaude>,
+    /// The caucus sends the transcript shows claude took into a turn, read
+    /// by the hook: the `[caucus send <id>]` markers in its prompts and in the
+    /// queued prompts it took in mid-turn. Empty when the transcript could
+    /// not be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends_taken: Vec<SendId>,
+    /// When the hook fired, on the monotonic clock of the machine it ran on
+    /// ([`mono_ns`]): stamped by `caucus signal post` before it reads
+    /// anything, and compared only there. `None` from an older poster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_ns: Option<u64>,
+    /// The panel's input offset past the last Enter written before the hook
+    /// fired, as the machine the panel runs on told it from `fired_ns`
+    /// (`Pty::entered_before`). Set by caucus as the signal comes in; `None`
+    /// when that machine could not tell.
+    #[serde(skip)]
+    pub entered: Option<u64>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
 
 impl TurnSignal {
+    pub fn conversation(&self) -> Option<&str> {
+        payload_conversation(&self.raw_hook_payload)
+    }
+
     /// Construct a signal stamped with `Utc::now()`. `transcript_path` is
     /// lifted from `raw_hook_payload` here, so a constructed signal can never
     /// disagree with its own payload about where the transcript lives.
@@ -80,8 +147,17 @@ impl TurnSignal {
             last_message,
             transcript_path,
             wants_reply: false,
+            claude: None,
+            sends_taken: Vec::new(),
+            fired_ns: Some(mono_ns()),
+            entered: None,
             raw_hook_payload,
         }
+    }
+
+    /// The turn that stopped, as the hook payload names it.
+    pub fn prompt_id(&self) -> Option<&str> {
+        self.raw_hook_payload.get("prompt_id")?.as_str()
     }
 
     /// Background work this session is still waiting on, as the hook payload
@@ -200,8 +276,9 @@ pub enum CompactTrigger {
 }
 
 /// What kind of lifecycle event a [`LifecycleSignal`] carries. Serialised
-/// internally tagged on `kind` (`post_compact` / `session_start`) so the wire
-/// vocabulary stays disjoint from turn signals and notes.
+/// internally tagged on `kind` (`post_compact` / `session_start` /
+/// `prompt_submit`) so the wire vocabulary stays disjoint from turn signals
+/// and notes.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LifecycleKind {
@@ -214,13 +291,39 @@ pub enum LifecycleKind {
     /// string so a source this binary does not know is ignored, not a parse
     /// failure that drops the line.
     SessionStart { source: String },
+    /// A prompt was submitted (`UserPromptSubmit` hook). `prompt_id` names
+    /// the turn it runs in: a new one, or the running turn's when claude
+    /// queued it. `sends`: the caucus sends it holds, by their markers; none
+    /// for a prompt someone typed.
+    PromptSubmit {
+        prompt_id: Option<String>,
+        #[serde(default)]
+        sends: Vec<SendId>,
+    },
+}
+
+impl LifecycleKind {
+    /// The local command this hook ends: a manual compaction ends
+    /// `/compact`, and a `SessionStart` of a clear ends `/clear`. An
+    /// automatic compaction runs inside a turn and ends nothing; every other
+    /// `SessionStart` source is a (re)launch.
+    pub fn ends_command(&self) -> Option<&'static str> {
+        match self {
+            Self::PostCompact {
+                trigger: CompactTrigger::Manual,
+            } => Some("/compact"),
+            Self::SessionStart { source } if source == "clear" => Some("/clear"),
+            _ => None,
+        }
+    }
 }
 
 /// One session-lifecycle signal, posted by the `PostCompact` / `SessionStart`
-/// hooks to the caucus socket (`docs/design.md` §7). Not a turn boundary by
-/// itself: the runtime (`Multiplexer::handle_lifecycle`) decides whether it
-/// closes a local-command phase (`/compact`, `/clear`) — the completions the
-/// Stop hook can never report, because a local builtin runs no agent turn.
+/// / `UserPromptSubmit` hooks to the caucus socket (`docs/design.md` §7). Not
+/// a turn boundary by itself: the runtime (`Multiplexer::handle_lifecycle`)
+/// decides whether it closes a local-command phase (`/compact`, `/clear`) —
+/// the completions the Stop hook can never report, because a local builtin
+/// runs no agent turn — and a submitted prompt opens a turn.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LifecycleSignal {
     pub session_id: SessionId,
@@ -228,6 +331,15 @@ pub struct LifecycleSignal {
     pub ts: DateTime<Utc>,
     #[serde(flatten)]
     pub kind: LifecycleKind,
+    /// The claude that ran the hook ([`TurnSignal::claude`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<HookClaude>,
+    /// When the hook fired ([`TurnSignal::fired_ns`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_ns: Option<u64>,
+    /// [`TurnSignal::entered`].
+    #[serde(skip)]
+    pub entered: Option<u64>,
     /// The raw Claude hook payload, retained verbatim for diagnostics.
     pub raw_hook_payload: serde_json::Value,
 }
@@ -245,6 +357,9 @@ impl LifecycleSignal {
             panel_id,
             ts: Utc::now(),
             kind,
+            claude: None,
+            fired_ns: Some(mono_ns()),
+            entered: None,
             raw_hook_payload,
         }
     }
@@ -256,9 +371,9 @@ impl LifecycleSignal {
 /// exactly what it already posts — discrimination is by shape, which cannot
 /// collide: the three `kind` vocabularies are disjoint
 /// (`stop|tool_blocked|error` vs `progress|artifact|question` vs
-/// `post_compact|session_start`), a note lacks `raw_hook_payload` while the
-/// others lack `body`, and an unbound line is the only one carrying the
-/// `unbound` marker while lacking `panel_id`.
+/// `post_compact|session_start|prompt_submit`), a note lacks
+/// `raw_hook_payload` while the others lack `body`, and an unbound line is the
+/// only one carrying the `unbound` marker while lacking `panel_id`.
 ///
 /// Serialising an event yields a line that parses back to the same variant,
 /// which is how a sub-host daemon forwards what its own signal server parsed.
@@ -274,9 +389,72 @@ pub enum SignalEvent {
     Unbound(UnboundSignal),
     /// A session-lifecycle event ([`LifecycleSignal`]).
     Lifecycle(LifecycleSignal),
+    /// An assignee's report on an A2A task ([`TaskReportSignal`]).
+    TaskReport(TaskReportSignal),
 }
 
-/// A turn-completion signal posted **without** panel identity
+impl SignalEvent {
+    /// When the hook that posted it fired, if it is a hook's.
+    pub fn fired_ns(&self) -> Option<u64> {
+        match self {
+            Self::Turn(s) => s.fired_ns,
+            Self::Unbound(s) => s.fired_ns,
+            Self::Lifecycle(s) => s.fired_ns,
+            Self::Note(_) | Self::TaskReport(_) => None,
+        }
+    }
+
+    /// Which time of an Enter its hook is measured against: the hook a
+    /// local command ends with may be set off by the command's own Enter
+    /// while that is still being written; any other is after an Enter only
+    /// once it was written.
+    pub(crate) fn enter_edge(&self) -> crate::pty::EnterEdge {
+        match self {
+            Self::Lifecycle(s) if s.kind.ends_command().is_some() => crate::pty::EnterEdge::Begun,
+            _ => crate::pty::EnterEdge::Written,
+        }
+    }
+
+    /// Its panel's answer to its hook ([`TurnSignal::entered`]).
+    pub fn set_entered(&mut self, entered: Option<u64>) {
+        match self {
+            Self::Turn(s) => s.entered = entered,
+            Self::Unbound(s) => s.entered = entered,
+            Self::Lifecycle(s) => s.entered = entered,
+            Self::Note(_) | Self::TaskReport(_) => {}
+        }
+    }
+}
+
+/// `caucus task update` (`docs/design.md` §13.7): a panel's report on a
+/// task it was handed. It rides the signal socket like a note, so a panel
+/// on a sub-host reports through its daemon exactly as a local one does.
+/// The required `report` member is what routes a line here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskReportSignal {
+    pub session_id: SessionId,
+    pub panel_id: PanelId,
+    pub ts: DateTime<Utc>,
+    pub report: crate::a2a::store::ReportParams,
+}
+
+/// What an [`UnboundSignal`] reports: a turn's end, or a prompt claude took.
+/// A turn kind keeps its wire spelling (`"stop"`); a submit is
+/// `{"prompt_submit": {…}}`.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnboundKind {
+    /// [`LifecycleKind::PromptSubmit`], without its panel.
+    PromptSubmit {
+        prompt_id: Option<String>,
+        #[serde(default)]
+        sends: Vec<SendId>,
+    },
+    #[serde(untagged)]
+    Turn(TurnKind),
+}
+
+/// A turn-completion or prompt-submit signal posted **without** panel identity
 /// (`caucus signal post --discover`, `docs/design.md` §7.8).
 ///
 /// The `CAUCUS_*` env the exact path relies on is inherited process state, and
@@ -284,9 +462,9 @@ pub enum SignalEvent {
 /// nothing from the panel's PTY — the `claude daemon` re-hosts a session
 /// (`--fork-session`) on auto-update restarts and crash recovery. The hook then
 /// still fires, but knows neither the socket nor the panel. This shape carries
-/// what the hook payload itself knows — Claude's own conversation id, the
-/// transcript path, the cwd — and the *server* side resolves which panel (if
-/// any) it belongs to (`Multiplexer::handle_unbound_signal`).
+/// what the hook payload itself knows — Claude's own conversation id and the
+/// transcript path — and the *server* side resolves which panel (if any) holds
+/// that conversation id (`Multiplexer::handle_unbound_signal`).
 ///
 /// The poster broadcasts it to every live caucus signal socket and always
 /// waits for one reply line per socket, so there is no `wants_reply` field:
@@ -298,23 +476,28 @@ pub struct UnboundSignal {
     /// is a required field with no default.
     pub unbound: bool,
     pub ts: DateTime<Utc>,
-    pub kind: TurnKind,
+    pub kind: UnboundKind,
     /// Claude Code's own conversation id, lifted from the hook payload's
     /// `session_id`. `None` when the payload carries none — such a signal can
     /// never be resolved to a panel.
     pub claude_session_id: Option<String>,
     /// Conversation transcript path, lifted from the payload (as on
-    /// [`TurnSignal`]). Doubles as the lineage source when the conversation id
-    /// is one caucus has never seen (a fork's fresh id).
+    /// [`TurnSignal`]).
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
-    /// The agent process's working directory, lifted from the payload's
-    /// `cwd`. Used to cheaply bound which caucus session could own the signal
-    /// before any transcript is read.
-    #[serde(default)]
-    pub cwd: Option<PathBuf>,
     /// The agent's final assistant message, as on [`TurnSignal`].
     pub last_message: Option<String>,
+    /// The caucus sends the transcript shows claude took, as on
+    /// [`TurnSignal`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends_taken: Vec<SendId>,
+    /// When the hook fired ([`TurnSignal::fired_ns`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_ns: Option<u64>,
+    /// [`TurnSignal::entered`]. A sub-host cannot tell it: the panel is not
+    /// known there.
+    #[serde(skip)]
+    pub entered: Option<u64>,
     /// The raw Claude hook payload, retained verbatim — and re-used by
     /// `record_turn_completed` to heal the manifest's conversation id.
     pub raw_hook_payload: serde_json::Value,
@@ -322,29 +505,38 @@ pub struct UnboundSignal {
 
 impl UnboundSignal {
     /// Construct an unbound signal stamped with `Utc::now()`, lifting the
-    /// conversation id, transcript path, and cwd out of `raw_hook_payload` so
-    /// a constructed signal can never disagree with its own payload.
-    pub fn now(kind: TurnKind, last_message: Option<String>, raw_hook_payload: Value) -> Self {
-        let claude_session_id = raw_hook_payload
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+    /// conversation id and transcript path out of `raw_hook_payload` so a
+    /// constructed signal can never disagree with its own payload.
+    pub fn now(kind: UnboundKind, last_message: Option<String>, raw_hook_payload: Value) -> Self {
+        let claude_session_id = payload_conversation(&raw_hook_payload).map(str::to_string);
         let transcript_path = extract_transcript_path(&raw_hook_payload);
-        let cwd = raw_hook_payload
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(PathBuf::from);
         Self {
             unbound: true,
             ts: Utc::now(),
             kind,
             claude_session_id,
             transcript_path,
-            cwd,
             last_message,
+            sends_taken: Vec::new(),
+            fired_ns: Some(mono_ns()),
+            entered: None,
             raw_hook_payload,
         }
     }
+}
+
+/// This machine's monotonic clock in nanoseconds: what a hook's fire time is
+/// stamped with, comparable only with readings on the same machine.
+pub fn mono_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec for the call to write.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let secs = u64::try_from(ts.tv_sec).unwrap_or_default();
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or_default();
+    secs * 1_000_000_000 + nanos
 }
 
 /// What the runtime tells a waiting main-panel Stop hook to do
@@ -367,6 +559,18 @@ pub enum StopDirective {
         /// (`Multiplexer::take_ready_round_deliveries`).
         reason: String,
     },
+}
+
+/// Longest reply line, newline included, the hook client takes; past it the
+/// client gives up and allows (fail-open), so a longer deliver reaches no one.
+pub(crate) const MAX_REPLY_LINE_BYTES: usize = 256 * 1024;
+
+/// Whether a deliver reply with `reason` fits the hook client's line cap.
+pub(crate) fn deliver_fits(reason: &str) -> bool {
+    let reply = SignalReply::Deliver {
+        reason: reason.to_string(),
+    };
+    serde_json::to_string(&reply).is_ok_and(|line| line.len() < MAX_REPLY_LINE_BYTES)
 }
 
 /// One reply line on the signal socket, server → `caucus signal post`
@@ -392,6 +596,12 @@ pub type SignalEnvelope = (
     Option<tokio::sync::oneshot::Sender<StopDirective>>,
 );
 
+/// The conversation a Claude hook payload names (`session_id`). `None` for a
+/// payload naming none — codex's notify JSON.
+pub(crate) fn payload_conversation(payload: &Value) -> Option<&str> {
+    payload.get("session_id").and_then(Value::as_str)
+}
+
 /// Lift the conversation-transcript path out of a hook payload. Claude Code's
 /// Stop hook documents the `transcript_path` field; codex's notify JSON has no
 /// counterpart, so codex signals carry `None`.
@@ -402,8 +612,74 @@ fn extract_transcript_path(payload: &serde_json::Value) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The claude that ran a hook, as the hook saw it (`docs/design.md` §7.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookClaude {
+    /// Its pid: the `CLAUDE_PID` Claude Code gives its hooks.
+    pub pid: u32,
+    /// What started it, read from the environment it was born with. `None`
+    /// when that environment could not be read or was empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<StartedBy>,
+}
+
+/// What a claude's birth environment says started it: Claude Code puts its
+/// own pid in `CLAUDE_PID` for everything it starts, and caucus strips that
+/// from a panel's agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartedBy {
+    /// No claude: it was born without another claude's `CLAUDE_PID`.
+    NoClaude,
+    /// The claude with this pid.
+    Claude(u32),
+}
+
+#[cfg(test)]
+impl HookClaude {
+    /// A panel's own claude, as its hook proves it.
+    pub(crate) fn own() -> Self {
+        Self {
+            pid: 1,
+            started_by: Some(StartedBy::NoClaude),
+        }
+    }
+}
+
+#[cfg(test)]
+impl TurnSignal {
+    /// This signal, posted by the panel's own claude.
+    pub(crate) fn proven(mut self) -> Self {
+        self.claude = Some(HookClaude::own());
+        self
+    }
+}
+
+#[cfg(test)]
+impl LifecycleSignal {
+    /// This signal, posted by the panel's own claude.
+    pub(crate) fn proven(mut self) -> Self {
+        self.claude = Some(HookClaude::own());
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A deliver fits while its line and newline are within the client's cap,
+    /// JSON escaping counted.
+    #[test]
+    fn a_deliver_fits_the_hook_line_cap() {
+        let frame = r#"{"action":"deliver","reason":""}"#.len();
+        let room = super::MAX_REPLY_LINE_BYTES - 1 - frame;
+        assert!(super::deliver_fits(&"a".repeat(room)));
+        assert!(!super::deliver_fits(&"a".repeat(room + 1)));
+        assert!(
+            !super::deliver_fits(&"\"".repeat(room / 2 + 1)),
+            "escaped quotes"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -507,12 +783,11 @@ mod tests {
     #[test]
     fn unbound_now_lifts_identity_from_payload() {
         let sig = UnboundSignal::now(
-            TurnKind::Stop,
+            UnboundKind::Turn(TurnKind::Stop),
             Some("done".into()),
             serde_json::json!({
                 "session_id": "conv-1",
                 "transcript_path": "/logs/conv-1.jsonl",
-                "cwd": "/repo",
             }),
         );
         assert!(sig.unbound);
@@ -521,7 +796,29 @@ mod tests {
             sig.transcript_path.as_deref(),
             Some(std::path::Path::new("/logs/conv-1.jsonl"))
         );
-        assert_eq!(sig.cwd.as_deref(), Some(std::path::Path::new("/repo")));
+    }
+
+    /// A turn kind is spelled as a bare [`TurnKind`], as an older caucus
+    /// posts it, and a submit reads back as one.
+    #[test]
+    fn an_unbound_kind_reads_back_as_written() {
+        for kind in [
+            UnboundKind::Turn(TurnKind::Stop),
+            UnboundKind::Turn(TurnKind::ToolBlocked),
+            UnboundKind::PromptSubmit {
+                prompt_id: Some("p1".into()),
+                sends: vec![SendId::new()],
+            },
+        ] {
+            let sig = UnboundSignal::now(kind.clone(), None, serde_json::json!({}));
+            let line = serde_json::to_string(&sig).unwrap();
+            let SignalEvent::Unbound(back) = serde_json::from_str(&line).unwrap() else {
+                panic!("not unbound: {line}");
+            };
+            assert_eq!(back.kind, kind, "{line}");
+        }
+        let line = serde_json::to_value(UnboundKind::Turn(TurnKind::Stop)).unwrap();
+        assert_eq!(line, serde_json::json!("stop"));
     }
 
     /// Untagged discrimination: an unbound line routes to `Unbound`, and the
@@ -529,7 +826,11 @@ mod tests {
     /// marker is what separates a panel-less turn line from garbage.
     #[test]
     fn signal_event_discriminates_unbound_lines() {
-        let unbound = UnboundSignal::now(TurnKind::Stop, None, serde_json::json!({}));
+        let unbound = UnboundSignal::now(
+            UnboundKind::Turn(TurnKind::Stop),
+            None,
+            serde_json::json!({}),
+        );
         let line = serde_json::to_string(&unbound).unwrap();
         assert!(matches!(
             serde_json::from_str::<SignalEvent>(&line).unwrap(),
@@ -595,7 +896,7 @@ mod tests {
                 "which base?".into(),
             )),
             SignalEvent::Unbound(UnboundSignal::now(
-                TurnKind::Stop,
+                UnboundKind::Turn(TurnKind::Stop),
                 None,
                 serde_json::json!({ "session_id": "conv-1" }),
             )),

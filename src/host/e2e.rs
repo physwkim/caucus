@@ -54,11 +54,21 @@ impl TestDaemon {
     }
 }
 
+/// A daemon's paths in `tmp`, its claude panels' hooks installed there and
+/// a `claude` on their `PATH` that echoes its input.
 pub(crate) fn test_paths(tmp: &tempfile::TempDir) -> HostPaths {
+    use std::os::unix::fs::PermissionsExt;
+    let claude_dir = tmp.path().join("claude");
+    crate::init::install_claude_hook(&claude_dir, crate::init::HookScript::Replace).unwrap();
+    let bin = tmp.path().join("state").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("claude"), "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
     HostPaths {
         state_dir: tmp.path().join("state"),
         control_sock: tmp.path().join("ctl").join("daemon.sock"),
         signal_sock: tmp.path().join("signal.sock"),
+        claude_dir: Some(claude_dir),
     }
 }
 
@@ -142,7 +152,7 @@ async fn a_remote_panel_echoes_input_and_hands_over_its_last_output_before_it_ex
             &sh("read line; printf 'last-%s' \"$line\""),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     assert_eq!(pty.host(), "sub-1");
@@ -206,7 +216,7 @@ async fn killing_a_remote_panel_kills_its_process_on_the_host() {
             &sh("echo pid=$$; exec sleep 60"),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     let mut out = String::new();
@@ -385,7 +395,7 @@ async fn a_signal_lost_with_its_connection_reaches_main_once() {
     link.wait_connected(WAIT).await.unwrap();
     let panel = PanelId::new();
     let mut pty = link
-        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, false)
+        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "ready").await;
@@ -451,7 +461,7 @@ async fn input_lost_with_its_connection_reaches_the_panel_once() {
             &sh("echo ready; for _ in 1 2 3 4; do read x; echo got-$x; done"),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     let mut out = String::new();
@@ -496,14 +506,15 @@ async fn a_reconnect_replays_exactly_the_output_missed_while_the_link_was_down()
     );
     link.wait_connected(WAIT).await.unwrap();
 
+    let (severed, printed) = (tmp.path().join("severed"), tmp.path().join("printed"));
+    let script = format!(
+        "echo start; while [ ! -e '{}' ]; do sleep 0.01; done; echo during; : > '{}'; \
+         read x; echo got-$x",
+        severed.display(),
+        printed.display()
+    );
     let mut pty = link
-        .spawn(
-            PanelId::new(),
-            &sh("echo start; sleep 1; echo during; read x; echo got-$x"),
-            80,
-            24,
-            false,
-        )
+        .spawn(PanelId::new(), &sh(&script), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "start").await;
@@ -511,7 +522,15 @@ async fn a_reconnect_replays_exactly_the_output_missed_while_the_link_was_down()
     relay.sever();
     wait_status(&link, |s| matches!(s, LinkStatus::Connecting { .. })).await;
     // `during` is printed while nothing is connected.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::write(&severed, b"").unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !printed.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the panel never printed `during`"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!out.contains("during"));
     relay.reopen();
     link.wait_connected(WAIT).await.unwrap();
@@ -537,18 +556,90 @@ async fn a_panel_signal_on_the_host_reaches_main() {
     link.wait_connected(WAIT).await.unwrap();
     let panel = PanelId::new();
     let mut pty = link
-        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, false)
+        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "ready").await;
 
-    // What `caucus signal post` writes for a Stop hook in that panel.
-    let signal = TurnSignal::now(session, panel, TurnKind::Stop, None, serde_json::json!({}));
-    let mut post = UnixStream::connect(&paths.signal_sock).await.unwrap();
-    let mut line = serde_json::to_string(&signal).unwrap();
-    line.push('\n');
-    post.write_all(line.as_bytes()).await.unwrap();
-    post.shutdown().await.unwrap();
+    // What `caucus signal post` writes for a Stop hook in that panel, its
+    // hook fired at `fired` on the host's clock.
+    let post = async |fired: u64| {
+        let mut signal =
+            TurnSignal::now(session, panel, TurnKind::Stop, None, serde_json::json!({}));
+        signal.fired_ns = Some(fired);
+        let mut post = UnixStream::connect(&paths.signal_sock).await.unwrap();
+        let mut line = serde_json::to_string(&signal).unwrap();
+        line.push('\n');
+        post.write_all(line.as_bytes()).await.unwrap();
+        post.shutdown().await.unwrap();
+    };
+    let mut recv = async || {
+        tokio::time::timeout(WAIT, signals.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    // A hook fired before the panel's first Enter: none was written yet.
+    let before = crate::signal::mono_ns();
+    pty.write(b"x\r").unwrap();
+    post(before).await;
+    let got = recv().await;
+    assert_eq!(got.host, "sub-1");
+    assert!(matches!(
+        ingest(&got.line).unwrap(),
+        SignalEvent::Turn(sig) if sig.panel_id == panel && sig.session_id == session
+    ));
+    assert_eq!(got.entered, Some(0));
+
+    // A hook fired after the host wrote that Enter: the host tells it by
+    // its own clock, as the input offset past it.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        post(crate::signal::mono_ns()).await;
+        let got = recv().await;
+        if got.entered == Some(2) {
+            break;
+        }
+        assert_eq!(got.entered, Some(0));
+        assert!(Instant::now() < deadline, "the host never wrote the Enter");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    link.close(WAIT).await;
+    host.stop().await;
+}
+
+/// `caucus task update` in a panel on the host posts to the daemon's
+/// signal socket, and the report reaches main like any other signal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_report_on_the_host_reaches_main() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = test_paths(&tmp);
+    let mut host = TestDaemon::start(&paths).await;
+    let session = SessionId::new();
+    let (link, mut signals) = link(&paths, session);
+    link.wait_connected(WAIT).await.unwrap();
+    let panel = PanelId::new();
+    let mut pty = link
+        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, None)
+        .unwrap();
+    let mut out = String::new();
+    read_until(&mut pty, &mut out, "ready").await;
+
+    let update = crate::task_cli::Update {
+        task: uuid::Uuid::new_v4().to_string(),
+        state: crate::a2a::model::TaskState::Completed,
+        text: Some("done".into()),
+        artifacts: vec!["result".into()],
+        files: Vec::new(),
+    };
+    let task = update.task.clone();
+    let sock = paths.signal_sock.clone();
+    tokio::task::spawn_blocking(move || crate::task_cli::run(&sock, session, panel, &update))
+        .await
+        .unwrap()
+        .unwrap();
 
     let got = tokio::time::timeout(WAIT, signals.recv())
         .await
@@ -557,7 +648,7 @@ async fn a_panel_signal_on_the_host_reaches_main() {
     assert_eq!(got.host, "sub-1");
     assert!(matches!(
         ingest(&got.line).unwrap(),
-        SignalEvent::Turn(sig) if sig.panel_id == panel && sig.session_id == session
+        SignalEvent::TaskReport(r) if r.panel_id == panel && r.report.task == task
     ));
 
     link.close(WAIT).await;
@@ -574,7 +665,7 @@ async fn a_restarted_host_reports_the_old_panels_gone() {
     let (link, _signals) = link(&paths, SessionId::new());
     link.wait_connected(WAIT).await.unwrap();
     let mut pty = link
-        .spawn(PanelId::new(), &sh("echo up; exec cat"), 80, 24, false)
+        .spawn(PanelId::new(), &sh("echo up; exec cat"), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "up").await;
@@ -610,7 +701,7 @@ async fn a_panel_runs_the_daemons_own_caucus_by_name() {
             &sh("echo \"found $(command -v caucus)\"; exec cat"),
             200,
             24,
-            false,
+            None,
         )
         .unwrap();
     let mut out = String::new();
@@ -709,7 +800,7 @@ impl StalledHost {
         wait_load(&link, 1).await;
 
         let panel = PanelId::new();
-        let mut pty = link.spawn(panel, &sh("cat"), 80, 24, false).unwrap();
+        let mut pty = link.spawn(panel, &sh("cat"), 80, 24, None).unwrap();
         // Full and staying full: the writer drains into the socket until
         // the host's buffer is full too, so refill until a pause frees nothing.
         let chunk = vec![b'x'; 4096];
@@ -805,6 +896,7 @@ async fn a_signal_seen_while_the_queue_is_full_is_still_confirmed() {
         panel: Some(panel),
         seq: 0,
         line: "{}".into(),
+        entered: None,
     });
     // The load report goes after the signal, so once main holds it, main
     // has dealt with the signal while the queue was still full.
@@ -839,7 +931,7 @@ async fn an_adopted_panel_takes_input_after_what_it_took_before() {
             &sh("echo ready; for _ in 1 2; do read x; echo got-$x; done"),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     let mut out = String::new();
@@ -885,7 +977,7 @@ async fn an_adopted_panel_keeps_the_modes_its_dropped_output_set() {
             )),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     let deadline = Instant::now() + WAIT;
@@ -943,7 +1035,7 @@ async fn two_hosts_on_one_daemon_stay_connected_side_by_side() {
     for link in &links {
         let script = format!("read line; echo {}-$line; exec cat", link.name());
         ptys.push(
-            link.spawn(PanelId::new(), &sh(&script), 80, 24, false)
+            link.spawn(PanelId::new(), &sh(&script), 80, 24, None)
                 .unwrap(),
         );
     }
