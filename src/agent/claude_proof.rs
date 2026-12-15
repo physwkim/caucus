@@ -220,38 +220,19 @@ fn claude_sets_pid(answer: &str) -> Result<(), String> {
 }
 
 fn claude_version() -> Result<String, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("claude")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("cannot run claude --version: {err}"))?;
-    let deadline = Instant::now() + VERSION_PROBE_LIMIT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(status)) => return Err(format!("claude --version failed: {status}")),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("claude --version did not answer".into());
-            }
-        }
+    version_of("claude", VERSION_PROBE_LIMIT)
+}
+
+/// What `program --version` writes, run and read within `limit`.
+fn version_of(program: &str, limit: Duration) -> Result<String, String> {
+    let out = crate::child_output::output_within(
+        std::process::Command::new(program).arg("--version"),
+        limit,
+    )?;
+    if !out.status.success() {
+        return Err(format!("claude --version failed: {}", out.status));
     }
-    let mut answer = String::new();
-    child
-        .stdout
-        .take()
-        .map(|mut out| out.read_to_string(&mut answer))
-        .transpose()
-        .map_err(|err| format!("cannot read claude --version: {err}"))?;
-    Ok(answer)
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Whether a child born as a panel's claude is, without `CLAUDE_PID`, reads
@@ -352,6 +333,43 @@ mod tests {
         assert_eq!(
             proof(|| Ok("2.1.246".into()), || Err("unread".into())),
             Err("unread".into())
+        );
+    }
+
+    /// A fake `claude` that answers with `script`.
+    fn fake_claude(dir: &tempfile::TempDir, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = dir.path().join("claude");
+        std::fs::write(&fake, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake.to_str().unwrap().to_owned()
+    }
+
+    /// A version probe ends within its limit even when `claude` exits
+    /// leaving a process that keeps its output open; one whose output
+    /// closes is read whole.
+    #[test]
+    fn a_version_probe_ends_on_time_though_a_child_keeps_its_output() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let held = fake_claude(&tmp, "echo '2.1.300 (Claude Code)'\nsleep 3 &");
+        let started = Instant::now();
+        let probed = version_of(&held, Duration::from_millis(300));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            probed
+                .as_ref()
+                .is_err_and(|why| why.contains("kept its output open past 300ms")),
+            "{probed:?}"
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let closed = fake_claude(&tmp, "echo '2.1.300 (Claude Code)'");
+        assert_eq!(
+            version_of(&closed, Duration::from_secs(5)),
+            Ok("2.1.300 (Claude Code)\n".into())
         );
     }
 

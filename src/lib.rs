@@ -6,6 +6,7 @@
 
 pub mod a2a;
 pub mod agent;
+mod child_output;
 pub mod cli;
 pub mod config;
 pub mod ctl;

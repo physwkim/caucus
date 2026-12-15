@@ -17,11 +17,12 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::child_output::{output_within, read_apart, read_back};
 use crate::config::Config;
 use crate::config::hosts::{HostConfig, HostReach};
 use crate::host::HostPaths;
@@ -256,53 +257,6 @@ fn ask_daemon(mut stream: UnixStream) -> Result<HostReport, String> {
         Err(_) if line.is_empty() => Err("the daemon closed without a report".into()),
         Err(e) => Err(format!("unreadable report from the daemon: {e}")),
     }
-}
-
-/// Run `command` to its end, or kill it once `wait` has passed.
-fn output_within(command: &mut Command, wait: Duration) -> Result<Output, String> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run {:?}: {e}", command.get_program()))?;
-    let stdout = child.stdout.take().map(read_apart);
-    let stderr = child.stderr.take().map(read_apart);
-    let deadline = Instant::now() + wait;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("no answer within {wait:?}"));
-            }
-            Err(e) => return Err(format!("cannot wait for {:?}: {e}", command.get_program())),
-        }
-    };
-    Ok(Output {
-        status,
-        stdout: read_back(stdout),
-        stderr: read_back(stderr),
-    })
-}
-
-/// Read a child's `pipe` to its end on a thread of its own, so the child
-/// never stalls on a full pipe while it is waited for.
-fn read_apart(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = pipe.read_to_end(&mut out);
-        out
-    })
-}
-
-/// What [`read_apart`] read.
-fn read_back(pipe: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    pipe.and_then(|pipe| pipe.join().ok()).unwrap_or_default()
 }
 
 /// The report `caucus host doctor` printed in `out`, after anything the host
@@ -832,7 +786,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     child
         .wait()
         .map_err(|e| format!("hook did not deliver and could not be reaped: {e}"))?;
-    let stderr = read_back(stderr);
+    let stderr = read_back(stderr, std::time::Instant::now() + EXIT_GRACE).unwrap_or_default();
     let stderr = String::from_utf8_lossy(&stderr);
     let stderr = stderr.trim();
     if stderr.is_empty() {
@@ -850,6 +804,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use tempfile::TempDir;
 
     #[test]
@@ -915,6 +870,20 @@ mod tests {
         // turn-signal script when $CAUCUS_SOCK's caucus binary is absent.
         let check = signal_selftest("exit 0");
         assert_eq!(check.severity, Severity::Warn, "detail: {}", check.detail);
+    }
+
+    /// A hook that leaves a process holding its stderr is diagnosed on time,
+    /// not waited on until that process ends.
+    #[test]
+    fn a_hook_leaving_its_stderr_held_is_diagnosed_on_time() {
+        let started = Instant::now();
+        let check = signal_selftest("sleep 5 >/dev/null &");
+        assert_eq!(check.severity, Severity::Warn, "detail: {}", check.detail);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// A hook that writes more to stderr than a pipe holds still exits, so
@@ -1209,26 +1178,6 @@ mod tests {
             .unwrap();
         let report = ssh_host_report(&shell, &RemoteCaucus::Managed).unwrap();
         assert_eq!(report.version, "9.9.9");
-    }
-
-    #[test]
-    fn a_command_past_its_wait_is_killed() {
-        let started = Instant::now();
-        let out = output_within(Command::new("sleep").arg("10"), Duration::from_millis(100));
-        assert!(out.is_err_and(|e| e.contains("within")));
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    /// More output than a pipe holds is read as it comes, not taken for a
-    /// command that never ends.
-    #[test]
-    fn a_command_writing_past_a_pipe_still_answers() {
-        let out = output_within(
-            Command::new("sh").args(["-c", "yes o | head -c 200000; yes e | head -c 200000 >&2"]),
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        assert_eq!((out.stdout.len(), out.stderr.len()), (200_000, 200_000));
     }
 
     #[test]

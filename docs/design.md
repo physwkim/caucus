@@ -1128,7 +1128,7 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   checking claude; retry in a few seconds"로 곧바로 거부한다. daemon은 링크를 받기
   전에(`daemon::run`) 한다 — 그래서 welcome은 언제나 끝난 결과를 싣고, 링크가 다시
   보내는 Spawn도 끝난 결과를 만난다. 증명이 기다릴 수 있는 한계(`PROVE_LIMIT`: 두 번 ×
-  (`claude --version` 5초 + 읽기 1초))는 main의 handshake 대기(`HANDSHAKE_WAIT`, 15초)
+  (`claude --version`의 실행·출력 읽기까지 5초 + 태생 env 읽기 1초))는 main의 handshake 대기(`HANDSHAKE_WAIT`, 15초)
   안에 ssh·bridge·daemon 시작 몫 3초를 남기고 들어가며, 이는 컴파일 때 확인한다.
   claude spawn은 그 결과를 읽기만 하고
   기다리지 않는다: 통과면 예전처럼 띄우는 그 호출에서 패널을 올리고, 실패면 그
@@ -1176,7 +1176,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 **알려진 한계**
 
 - 증명할 수 없는 claude는 띄우지 않는다: 태생 env를 읽지 못하는 OS, 2.1.246보다
-  오래된 Claude Code, `claude --version`이 10초 안에 답하지 않는 호스트에서는 claude
+  오래된 Claude Code, `claude --version`이 5초 안에 답하고 출력을 닫지 않는 호스트(그것이 띄운
+  프로세스가 출력을 쥐고 있는 래퍼 포함)에서는 claude
   패널을 쓸 수 없고 codex 패널만 쓸 수 있다. 서브호스트의 거부는 `spawn_role`의
   답이 아니라 그 패널의 종료 이유로 온다.
 - 검사는 PATH의 `claude`와 그 호스트를 본다. hook이 부르는 `caucus`가 PATH의 이 변경
