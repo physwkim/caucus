@@ -3,7 +3,8 @@
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::process::{Command, Output, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long a wait goes between looks at whether the command has exited,
@@ -13,10 +14,13 @@ const LOOK_EVERY: Duration = Duration::from_millis(20);
 /// Run `command` and read its output until it has exited and closed its
 /// stdout, or give up once `wait` has passed. Its stderr is what has come by
 /// then: a process it started may hold that open for as long as it lives.
+/// Given up, it is killed with every process it started in its own group,
+/// so none is left to hold its output.
 pub(crate) fn output_within(command: &mut Command, wait: Duration) -> Result<Output, String> {
     let deadline = Instant::now() + wait;
     let program = command.get_program().to_owned();
     let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -24,17 +28,13 @@ pub(crate) fn output_within(command: &mut Command, wait: Duration) -> Result<Out
         .map_err(|e| format!("cannot run {program:?}: {e}"))?;
     let mut stdout = Drain::new(child.stdout.take());
     let mut stderr = Drain::new(child.stderr.take());
-    let mut status = None;
     loop {
-        if status.is_none() {
-            status = child
-                .try_wait()
-                .map_err(|e| format!("cannot wait for {program:?}: {e}"))?;
-        }
-        if let Some(status) = status
-            && stdout.closed()
-        {
+        let exited = has_exited(&child);
+        if exited && stdout.closed() {
             stderr.read_ready();
+            let status = child
+                .wait()
+                .map_err(|e| format!("cannot wait for {program:?}: {e}"))?;
             return Ok(Output {
                 status,
                 stdout: stdout.into_bytes(),
@@ -43,17 +43,42 @@ pub(crate) fn output_within(command: &mut Command, wait: Duration) -> Result<Out
         }
         let now = Instant::now();
         if now >= deadline {
-            let _ = child.kill();
+            // Its group's id is its own pid, which it keeps unreaped until
+            // after the kill.
+            // SAFETY: killpg takes any id; a group no longer there is ESRCH.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
             let _ = child.wait();
-            return Err(match status {
-                Some(_) => format!(
+            return Err(if exited {
+                format!(
                     "{program:?} exited, but a process it started kept its output open past \
                      {wait:?}"
-                ),
-                None => format!("{program:?} gave no answer within {wait:?}"),
+                )
+            } else {
+                format!("{program:?} gave no answer within {wait:?}")
             });
         }
         read_until([&mut stdout, &mut stderr], deadline.min(now + LOOK_EVERY));
+    }
+}
+
+/// Whether `child` has exited, left unreaped.
+fn has_exited(child: &Child) -> bool {
+    // SAFETY: an all-zero `siginfo_t` is valid; `waitid` writes into it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is valid for the call.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        // SAFETY: a `waitid` that found no exit leaves `si_pid` zero.
+        unsafe { info.si_pid() != 0 }
+    } else {
+        std::io::Error::last_os_error().kind() != ErrorKind::Interrupted
     }
 }
 

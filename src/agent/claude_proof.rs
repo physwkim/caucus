@@ -383,6 +383,39 @@ mod tests {
         );
     }
 
+    /// A probe given up leaves nothing its `claude` started running, whether
+    /// the wrapper exited leaving a child that holds its output or still
+    /// runs.
+    #[test]
+    fn a_probe_whose_wrapper_leaves_a_child_leaves_nothing_running() {
+        for wrapper_ends in ["", "exec sleep 31"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let pid_file = tmp.path().join("child");
+            let fake = fake_claude(
+                &tmp,
+                &format!(
+                    "echo '2.1.300 (Claude Code)'\nsleep 30 &\necho $! > {}\n{wrapper_ends}",
+                    pid_file.display()
+                ),
+            );
+            assert!(version_of(&fake, Duration::from_millis(300)).is_err());
+            let child: libc::pid_t = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            // SAFETY: signal 0 only asks whether `child` is there.
+            while unsafe { libc::kill(child, 0) } == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "{wrapper_ends:?}: its child still runs"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
     /// The version is the one on the line naming Claude Code, never another
     /// number the output carries; output naming none is refused, quoting its
     /// first line.
