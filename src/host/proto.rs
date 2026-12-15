@@ -36,8 +36,10 @@ use crate::session::id::{PanelId, SessionId};
 /// `prompt_submit` lifecycle signal, a kind a build of 5 fails to read. 7:
 /// the welcome says whether the host's claude hooks are installed. 8: a
 /// signal carries how long ago its hook fired, on the host's clock. 10: the
-/// welcome says whether a claude started there proves its hook signals.
-pub const PROTO_VERSION: u32 = 10;
+/// welcome says whether a claude started there proves its hook signals. 11:
+/// a spawn says it starts a claude, which the daemon starts only once it
+/// proves its hook signals.
+pub const PROTO_VERSION: u32 = 11;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's
@@ -81,6 +83,10 @@ pub struct SpawnSpec {
     /// (`agent::codex_trust`); main cannot write that file.
     #[serde(default)]
     pub trust_codex_cwd: bool,
+    /// It starts a claude, which runs only once it proves its hook signals
+    /// (`agent::claude_proof`); one that cannot is refused with the reason.
+    #[serde(default)]
+    pub claude: bool,
 }
 
 impl SpawnSpec {
@@ -110,6 +116,7 @@ impl SpawnSpec {
             cols,
             rows,
             trust_codex_cwd: false,
+            claude: false,
         })
     }
 
@@ -214,9 +221,9 @@ pub struct HostInfo {
     /// Whether caucus's claude hooks are installed for the daemon's user, or
     /// why not: a claude panel is started here only when they are.
     pub claude_hooks: Result<(), String>,
-    /// Whether a claude started here proves its hook signals, or why not
-    /// (`signal::post::claude_proof`): a claude panel here runs in
-    /// Hook mode only when it does.
+    /// The daemon's verdict on its `claude` version so far
+    /// (`agent::claude_proof`): proven, why not, or not yet known. Each
+    /// claude spawn is decided there, by a verdict that may differ.
     pub claude_proof: Result<(), String>,
 }
 

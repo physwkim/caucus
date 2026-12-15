@@ -146,7 +146,7 @@ async fn a_remote_panel_echoes_input_and_hands_over_its_last_output_before_it_ex
             &sh("read line; printf 'last-%s' \"$line\""),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     assert_eq!(pty.host(), "sub-1");
@@ -210,7 +210,7 @@ async fn killing_a_remote_panel_kills_its_process_on_the_host() {
             &sh("echo pid=$$; exec sleep 60"),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     let mut out = String::new();
@@ -389,7 +389,7 @@ async fn a_signal_lost_with_its_connection_reaches_main_once() {
     link.wait_connected(WAIT).await.unwrap();
     let panel = PanelId::new();
     let mut pty = link
-        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, false)
+        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "ready").await;
@@ -455,7 +455,7 @@ async fn input_lost_with_its_connection_reaches_the_panel_once() {
             &sh("echo ready; for _ in 1 2 3 4; do read x; echo got-$x; done"),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     let mut out = String::new();
@@ -508,7 +508,7 @@ async fn a_reconnect_replays_exactly_the_output_missed_while_the_link_was_down()
         printed.display()
     );
     let mut pty = link
-        .spawn(PanelId::new(), &sh(&script), 80, 24, false)
+        .spawn(PanelId::new(), &sh(&script), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "start").await;
@@ -550,7 +550,7 @@ async fn a_panel_signal_on_the_host_reaches_main() {
     link.wait_connected(WAIT).await.unwrap();
     let panel = PanelId::new();
     let mut pty = link
-        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, false)
+        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "ready").await;
@@ -616,7 +616,7 @@ async fn a_task_report_on_the_host_reaches_main() {
     link.wait_connected(WAIT).await.unwrap();
     let panel = PanelId::new();
     let mut pty = link
-        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, false)
+        .spawn(panel, &sh("echo ready; exec cat"), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "ready").await;
@@ -659,7 +659,7 @@ async fn a_restarted_host_reports_the_old_panels_gone() {
     let (link, _signals) = link(&paths, SessionId::new());
     link.wait_connected(WAIT).await.unwrap();
     let mut pty = link
-        .spawn(PanelId::new(), &sh("echo up; exec cat"), 80, 24, false)
+        .spawn(PanelId::new(), &sh("echo up; exec cat"), 80, 24, None)
         .unwrap();
     let mut out = String::new();
     read_until(&mut pty, &mut out, "up").await;
@@ -695,7 +695,7 @@ async fn a_panel_runs_the_daemons_own_caucus_by_name() {
             &sh("echo \"found $(command -v caucus)\"; exec cat"),
             200,
             24,
-            false,
+            None,
         )
         .unwrap();
     let mut out = String::new();
@@ -796,7 +796,7 @@ impl StalledHost {
         wait_load(&link, 1).await;
 
         let panel = PanelId::new();
-        let mut pty = link.spawn(panel, &sh("cat"), 80, 24, false).unwrap();
+        let mut pty = link.spawn(panel, &sh("cat"), 80, 24, None).unwrap();
         // Full and staying full: the writer drains into the socket until
         // the host's buffer is full too, so refill until a pause frees nothing.
         let chunk = vec![b'x'; 4096];
@@ -927,7 +927,7 @@ async fn an_adopted_panel_takes_input_after_what_it_took_before() {
             &sh("echo ready; for _ in 1 2; do read x; echo got-$x; done"),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     let mut out = String::new();
@@ -973,7 +973,7 @@ async fn an_adopted_panel_keeps_the_modes_its_dropped_output_set() {
             )),
             80,
             24,
-            false,
+            None,
         )
         .unwrap();
     let deadline = Instant::now() + WAIT;
@@ -1031,7 +1031,7 @@ async fn two_hosts_on_one_daemon_stay_connected_side_by_side() {
     for link in &links {
         let script = format!("read line; echo {}-$line; exec cat", link.name());
         ptys.push(
-            link.spawn(PanelId::new(), &sh(&script), 80, 24, false)
+            link.spawn(PanelId::new(), &sh(&script), 80, 24, None)
                 .unwrap(),
         );
     }

@@ -99,11 +99,6 @@ pub struct AgentManifest {
     /// (`transcript_path`, `worktree_path`) are on that host.
     #[serde(default)]
     pub(crate) host: Option<String>,
-    /// A claude caucus could not read the birth environment of when it
-    /// started it, so none of its hooks can prove it its own: in Screen mode
-    /// for life (`Multiplexer::hook_mode`), decided at its spawn.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) screen_mode: bool,
     /// The agent's most recent mid-turn note (`caucus signal note`), rendered
     /// as `[kind] body`. The full history is in the lane events; this scalar
     /// is the display convenience `list_panels` surfaces, like `last_message`.
@@ -158,7 +153,6 @@ impl AgentManifest {
             conversation_started: false,
             transcript_path: None,
             host: None,
-            screen_mode: false,
             last_note: None,
             last_notification: None,
             published: 0,

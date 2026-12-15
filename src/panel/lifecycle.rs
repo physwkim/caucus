@@ -277,10 +277,12 @@ pub(crate) fn spawn(
     // first time it runs in a directory, before the turn caucus drives. The
     // trust entry lives in the codex config of the machine the panel runs on,
     // so a sub-host's daemon writes it there.
-    let trust_codex = request.effective_cli() == AgentCli::Codex;
+    let agent = request.effective_cli();
     let pty = match host {
         None => {
-            if trust_codex && let Some(cwd) = command.cwd.as_deref() {
+            if agent == AgentCli::Codex
+                && let Some(cwd) = command.cwd.as_deref()
+            {
                 // Best-effort: the panel still launches and the gate can be
                 // answered by hand.
                 if let Err(err) = crate::agent::codex_trust::ensure_trusted(cwd) {
@@ -294,7 +296,7 @@ pub(crate) fn spawn(
             Pty::spawn(&command, cols, rows)
         }
         Some(link) => link
-            .spawn(panel_id, &command, cols, rows, trust_codex)
+            .spawn(panel_id, &command, cols, rows, Some(agent))
             .map(Pty::Remote),
     }
     .map_err(|e| PanelError::Spawn(e.to_string()))?;

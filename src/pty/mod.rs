@@ -445,10 +445,8 @@ impl LocalPty {
         self.input_end
     }
 
-    pub(crate) fn birth_env_readable(&self) -> bool {
-        self.child
-            .process_id()
-            .is_some_and(crate::signal::post::birth_env_readable)
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.process_id()
     }
 
     /// The input offset past the last Enter this machine wrote whose `edge`

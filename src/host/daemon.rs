@@ -169,6 +169,7 @@ pub async fn run(
     let accept = tokio::spawn(accept_loop(listener, events_tx));
     let (chores_done, mut chore_replies) = mpsc::unbounded_channel();
     let mut daemon = Daemon::new(paths.clone(), chores_done);
+    daemon.claude.version.ask();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut load_tick = tokio::time::interval(LOAD_EVERY);
@@ -503,11 +504,22 @@ impl SignalLog {
     }
 }
 
+#[derive(Debug)]
+enum Proof {
+    /// Waiting for the claude version probe; then `spec` launches.
+    Version(SpawnSpec),
+    /// Launched; its claude is being read.
+    Read(std::sync::mpsc::Receiver<Result<(), String>>),
+}
+
 /// Where a panel's child is in dying. A child seen dead stays `Dying` for one
 /// probe interval so output its reader thread still holds reaches the ring
 /// before the panel is reported gone.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum Life {
+    /// A claude not yet shown to prove its hook signals: it runs only once
+    /// it is (`agent::claude_proof`), and is refused with the reason if not.
+    Starting(Proof),
     Running,
     Dying,
     Exited(Option<String>),
@@ -621,6 +633,12 @@ impl DPanel {
             self.exit_sent = true;
         }
         true
+    }
+
+    /// End the panel without its child: `program` could not start, for `why`.
+    fn refuse(&mut self, program: &str, why: String) {
+        self.append(format!("caucus host: cannot start {program}: {why}\r\n").as_bytes());
+        self.life = Life::Exited(Some(why));
     }
 
     /// Write main's input from byte `offset` on to the child, skipping what
@@ -747,6 +765,8 @@ struct Daemon {
     caucus_bin: PathBuf,
     /// `PATH` for panels ([`panel_path`]).
     panel_path: Option<String>,
+    /// Whether a claude started here proves its hook signals.
+    claude: crate::agent::claude_proof::ClaudeProof,
     panels: HashMap<PanelId, DPanel>,
     /// Every link with a connection or a panel here.
     links: HashMap<Link, LinkState>,
@@ -764,6 +784,7 @@ impl Daemon {
             hostname: hostname(),
             machine_id: super::machine_id(),
             panel_path: panel_path(&paths.state_dir, &caucus_bin),
+            claude: crate::agent::claude_proof::ClaudeProof::new(),
             caucus_bin,
             paths,
             panels: HashMap::new(),
@@ -876,7 +897,7 @@ impl Daemon {
                     .as_deref()
                     .ok_or_else(|| "$HOME is not set".to_owned())
                     .and_then(crate::hook::check_installed),
-                claude_proof: crate::signal::post::claude_proof(),
+                claude_proof: self.claude.version.known(),
                 caucus_bin: self.caucus_bin.clone(),
                 signal_sock: self.paths.signal_sock.clone(),
                 session_dir,
@@ -1039,9 +1060,14 @@ impl Daemon {
             | ClientFrame::RemoveWorktree { .. }
             | ClientFrame::SignalsSeen { panel: None, .. } => unreachable!("answered above"),
             ClientFrame::Spawn { panel, spec } => {
-                self.panels.entry(panel).or_insert_with(|| {
-                    spawn_panel(link.clone(), &spec, self.panel_path.as_deref())
-                });
+                if !self.panels.contains_key(&panel) {
+                    if spec.claude {
+                        // A claude spawn probes a failed version again.
+                        self.claude.version.ask();
+                    }
+                    let started = spawn_panel(link.clone(), spec, self.panel_path.as_deref());
+                    self.panels.insert(panel, started);
+                }
                 self.reply(&link, &DaemonFrame::Spawned { panel });
             }
             ClientFrame::Input {
@@ -1054,7 +1080,13 @@ impl Daemon {
                 }
             }
             ClientFrame::Resize { panel, cols, rows } => {
-                if let Some(pty) = self.panels.get_mut(&panel).and_then(|p| p.pty.as_mut())
+                let Some(p) = self.panels.get_mut(&panel) else {
+                    return;
+                };
+                if let Life::Starting(Proof::Version(spec)) = &mut p.life {
+                    (spec.cols, spec.rows) = (cols, rows);
+                }
+                if let Some(pty) = p.pty.as_mut()
                     && let Err(err) = pty.resize(cols, rows)
                 {
                     warn!(%panel, error = %err, "sub-host panel resize failed");
@@ -1146,6 +1178,7 @@ impl Daemon {
     }
 
     fn pump(&mut self, now: Instant) {
+        self.start_claudes();
         for panel in self.panels.values_mut() {
             if let Some(pty) = panel.pty.as_mut()
                 && let Ok(bytes) = pty.read()
@@ -1158,6 +1191,7 @@ impl Daemon {
             self.last_probe = now;
             for panel in self.panels.values_mut() {
                 match &panel.life {
+                    Life::Starting(_) => {}
                     Life::Running => {
                         if panel.pty.as_mut().is_some_and(|pty| !pty.is_alive()) {
                             panel.life = Life::Dying;
@@ -1169,6 +1203,52 @@ impl Daemon {
             }
         }
         self.stream();
+    }
+
+    /// Move each starting claude on as far as it goes without waiting: it
+    /// launches once the version probe passes and runs once it is read as
+    /// its hooks will read it; a failure ends the panel with the reason.
+    fn start_claudes(&mut self) {
+        let mut refused = Vec::new();
+        for panel in self.panels.values_mut() {
+            let Life::Starting(proof) = &mut panel.life else {
+                continue;
+            };
+            let outcome = match proof {
+                Proof::Version(spec) => match self.claude.version.verdict() {
+                    None => continue,
+                    Some(Err(why)) => Err(why),
+                    Some(Ok(())) => match launch(spec, self.panel_path.as_deref()) {
+                        Ok(pty) => {
+                            let read = self.claude.read_off_loop(pty.pid().unwrap_or(0));
+                            panel.pty = Some(pty);
+                            panel.life = Life::Starting(Proof::Read(read));
+                            continue;
+                        }
+                        Err(err) => Err(err.to_string()),
+                    },
+                },
+                Proof::Read(read) => match read.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(why)) => Err(why),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Err("the read of its claude ended without an answer".into())
+                    }
+                },
+            };
+            match outcome {
+                Ok(()) => panel.life = Life::Running,
+                Err(why) => {
+                    refused.extend(panel.pty.take());
+                    panel.refuse("claude", why);
+                }
+            }
+        }
+        for mut pty in refused {
+            pty.hang_up();
+            self.chore(Chore::Kill(pty));
+        }
     }
 
     /// Remove `panel` and have its child killed.
@@ -1323,7 +1403,23 @@ fn panel_path(state_dir: &Path, caucus_bin: &Path) -> Option<String> {
     Some(format!("{bin}:{path}"))
 }
 
-fn spawn_panel(link: Link, spec: &SpawnSpec, path: Option<&str>) -> DPanel {
+/// A panel for `spec`: running, refused with the reason, or — a claude —
+/// starting until it shows it proves its hook signals.
+fn spawn_panel(link: Link, spec: SpawnSpec, path: Option<&str>) -> DPanel {
+    let mut panel = DPanel::new(link, None);
+    panel.sent = Some(0);
+    if spec.claude {
+        panel.life = Life::Starting(Proof::Version(spec));
+        return panel;
+    }
+    match launch(&spec, path) {
+        Ok(pty) => panel.pty = Some(pty),
+        Err(err) => panel.refuse(&spec.program, err.to_string()),
+    }
+    panel
+}
+
+fn launch(spec: &SpawnSpec, path: Option<&str>) -> Result<LocalPty, crate::pty::PtyError> {
     let mut command = spec.to_command();
     command.cwd = command.cwd.map(home_relative);
     if let Some(path) = path {
@@ -1338,22 +1434,7 @@ fn spawn_panel(link: Link, spec: &SpawnSpec, path: Option<&str>) -> DPanel {
     {
         warn!(cwd = %cwd.display(), error = %err, "codex directory-trust pre-grant failed");
     }
-    match LocalPty::spawn(&command, spec.cols, spec.rows) {
-        Ok(pty) => {
-            let mut panel = DPanel::new(link, Some(pty));
-            panel.sent = Some(0);
-            panel
-        }
-        Err(err) => {
-            let mut panel = DPanel::new(link, None);
-            panel.append(
-                format!("caucus host: cannot start {}: {err}\r\n", spec.program).as_bytes(),
-            );
-            panel.life = Life::Exited(Some(err.to_string()));
-            panel.sent = Some(0);
-            panel
-        }
-    }
+    LocalPty::spawn(&command, spec.cols, spec.rows)
 }
 
 /// Resize one row short and back, so the child gets a `SIGWINCH` and redraws.
@@ -1425,6 +1506,72 @@ mod tests {
             },
         );
         (daemon, rx, tmp)
+    }
+
+    /// A claude spawn here waits for the daemon's version probe off its
+    /// loop, and one the probe fails ends with the reason. The failure is
+    /// not kept: the next claude spawn probes again, and once it passes the
+    /// claude launches and, read as its hooks will read it, runs.
+    #[test]
+    fn a_claude_starts_here_only_once_it_proves_itself() {
+        use crate::agent::claude_proof::ClaudeProof;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let session = SessionId::new();
+        let (mut daemon, mut rx, _state) = daemon_with_client(link(session, "sub-1"));
+        daemon.claude = ClaudeProof::scripted(
+            || match CALLS.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246".into()),
+                _ => Ok(()),
+            },
+            |_| Ok(()),
+        );
+        let spawn = |daemon: &mut Daemon| {
+            let panel = PanelId::new();
+            let spec = SpawnSpec {
+                program: "/bin/cat".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: Default::default(),
+                cols: 80,
+                rows: 24,
+                trust_codex_cwd: false,
+                claude: true,
+            };
+            daemon.on_frame(link(session, "sub-1"), ClientFrame::Spawn { panel, spec });
+            panel
+        };
+        let settle = |daemon: &mut Daemon, panel| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(daemon.panels[&panel].life, Life::Starting(_)) {
+                assert!(Instant::now() < deadline, "still starting");
+                daemon.pump(Instant::now());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let refused = spawn(&mut daemon);
+        assert!(frames(&mut rx).contains(&DaemonFrame::Spawned { panel: refused }));
+        settle(&mut daemon, refused);
+        let p = &daemon.panels[&refused];
+        assert!(p.pty.is_none());
+        assert!(
+            matches!(&p.life, Life::Exited(Some(why)) if why.contains("update claude to ≥2.1.246")),
+            "{:?}",
+            p.life
+        );
+        let shown = String::from_utf8_lossy(p.log.as_slices().0).into_owned();
+        assert!(
+            shown.contains("cannot start claude: claude 2.1.200"),
+            "{shown}"
+        );
+
+        let started = spawn(&mut daemon);
+        settle(&mut daemon, started);
+        assert!(matches!(daemon.panels[&started].life, Life::Running));
+        assert!(daemon.panels[&started].pty.is_some());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        daemon.kill(started);
     }
 
     /// A panel's turn signal goes out only after the output in front of it,

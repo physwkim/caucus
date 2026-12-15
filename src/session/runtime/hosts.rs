@@ -675,7 +675,7 @@ mod tests {
         let id = PanelId::new();
         let link = mux.remote_target(host).unwrap().repo.link;
         let pty = link
-            .spawn(id, &PtyCommand::new("/bin/cat"), 80, 24, false)
+            .spawn(id, &PtyCommand::new("/bin/cat"), 80, 24, None)
             .map(Pty::Remote)
             .unwrap();
         let mut manifest = AgentManifest::new(
@@ -1264,7 +1264,17 @@ mod tests {
         let nothing = (String::new(), false);
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("broken".into(), Some("box".into()), None, None, None, tx);
+        mux.begin_spawn_role(
+            "broken".into(),
+            crate::mcp::protocol::Placement {
+                host: Some("box".into()),
+                worktree: true,
+            },
+            None,
+            None,
+            None,
+            tx,
+        );
         until("the spawn to finish", || {
             mux.poll_pending_spawns();
             mux.pending_spawns.is_empty()
@@ -1278,7 +1288,17 @@ mod tests {
         .await;
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("reviewer".into(), Some("box".into()), None, None, None, tx);
+        mux.begin_spawn_role(
+            "reviewer".into(),
+            crate::mcp::protocol::Placement {
+                host: Some("box".into()),
+                worktree: true,
+            },
+            None,
+            None,
+            None,
+            tx,
+        );
         mux.shutdown();
         let err = error_of(rx.await.unwrap());
         assert!(err.contains("shutting down"), "{err}");
@@ -1363,9 +1383,9 @@ mod tests {
         // exited.
         let link = gone.remote_target("box").unwrap().repo.link;
         let cat = PtyCommand::new("/bin/cat");
-        let running = link.spawn(PanelId::new(), &cat, 80, 24, false).unwrap();
+        let running = link.spawn(PanelId::new(), &cat, 80, 24, None).unwrap();
         let true_ = PtyCommand::new("/bin/true");
-        let mut exited = link.spawn(PanelId::new(), &true_, 80, 24, false).unwrap();
+        let mut exited = link.spawn(PanelId::new(), &true_, 80, 24, None).unwrap();
         until("the second to exit", || {
             let _ = exited.read();
             !exited.is_alive()

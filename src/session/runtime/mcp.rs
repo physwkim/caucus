@@ -166,11 +166,11 @@ impl McpToolSurface for Multiplexer {
         agent_cli: Option<AgentCli>,
         prompt: Option<&str>,
     ) -> Result<PanelId, McpError> {
-        // Worktree creation is the slow part (`git worktree add`). The real
-        // socket path defers it off the event loop (see
-        // [`Multiplexer::begin_spawn_role_worktree`] / `poll_pending_spawns`);
-        // this synchronous trait method — kept for direct callers and tests —
-        // creates it inline, then shares the same finish path.
+        // Worktree creation (`git worktree add`) and a claude's version probe
+        // and read are the slow parts. The real socket path defers them off
+        // the event loop (see [`Multiplexer::begin_spawn_role`] /
+        // `poll_pending_spawns`); this synchronous trait method — kept for
+        // direct callers and tests — runs them inline.
         if placement.worktree {
             self.admit_role(role, agent_cli, model, prompt.is_some())
                 .map_err(|e| McpError::Tool(format!("spawn_role: {e}")))?;
@@ -941,16 +941,18 @@ impl Multiplexer {
 }
 
 impl Multiplexer {
-    /// Whether `panel` is in Hook mode, for life: a claude caucus started
-    /// once its hooks were installed ([`crate::hook::check_installed`]), so
-    /// its hooks report its submits, turns and local commands, and caucus
-    /// marks the texts it submits to it, which its submit hook and transcript
-    /// give back. Every other panel is in Screen mode: its turns are its
-    /// `\r`s' and its screen's, and no hook changes them or its commands.
+    /// Whether `panel` is in Hook mode, for life: it runs claude, which
+    /// caucus started only once its hooks were installed
+    /// ([`crate::hook::check_installed`]) and it proved its hook signals
+    /// (`agent::claude_proof`), so its hooks report its submits, turns and
+    /// local commands, and caucus marks the texts it submits to it, which its
+    /// submit hook and transcript give back. Every other panel is in Screen
+    /// mode: its turns are its `\r`s' and its screen's, and no hook changes
+    /// them or its commands.
     pub(super) fn hook_mode(&self, panel: PanelId) -> bool {
         self.manifests
             .get(&panel)
-            .is_some_and(|m| m.agent_cli == AgentCli::Claude && !m.screen_mode)
+            .is_some_and(|m| m.agent_cli == AgentCli::Claude)
     }
     /// Render a panel's turn at absolute `index` for the `turn` read mode.
     ///

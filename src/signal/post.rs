@@ -417,86 +417,6 @@ pub(crate) fn claude_of(pid: u32) -> HookClaude {
     HookClaude { pid, started_by }
 }
 
-/// Whether this machine can read the environment the process `pid` was
-/// started with, as [`claude_of`] reads a claude's. What it reads may be
-/// empty while `pid` is between its fork and its exec.
-pub(crate) fn birth_env_readable(pid: u32) -> bool {
-    birth_env(pid).is_some()
-}
-
-/// The oldest Claude Code known to set `CLAUDE_PID` for its hooks.
-const CLAUDE_PID_SINCE: [u32; 3] = [2, 1, 246];
-
-/// Longest wait for `claude --version`.
-const VERSION_PROBE_LIMIT: Duration = Duration::from_secs(10);
-
-/// Whether a claude this machine starts proves its hook signals
-/// (`docs/design.md` §7.10): a process's birth environment is readable here,
-/// and the `claude` on `PATH` sets `CLAUDE_PID`. Probed once per process.
-pub(crate) fn claude_proof() -> Result<(), String> {
-    static PROOF: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    PROOF
-        .get_or_init(|| {
-            if !birth_env_readable(std::process::id()) {
-                return Err("this machine cannot read a process's birth environment".into());
-            }
-            claude_sets_pid(&claude_version()?)
-        })
-        .clone()
-}
-
-/// Whether `claude --version`'s answer names a Claude Code that sets
-/// `CLAUDE_PID`.
-fn claude_sets_pid(answer: &str) -> Result<(), String> {
-    let version: Option<Vec<u32>> = answer
-        .split_whitespace()
-        .next()
-        .map(|v| v.split('.').map(|n| n.parse().ok()).collect())
-        .and_then(|v: Option<Vec<u32>>| v.filter(|v| v.len() == 3));
-    match version {
-        Some(v) if v.as_slice() >= CLAUDE_PID_SINCE.as_slice() => Ok(()),
-        Some(v) => Err(format!(
-            "claude {} predates {}, which sets CLAUDE_PID",
-            v.iter().map(u32::to_string).collect::<Vec<_>>().join("."),
-            CLAUDE_PID_SINCE.map(|n| n.to_string()).join(".")
-        )),
-        None => Err(format!("cannot read a claude version from {answer:?}")),
-    }
-}
-
-fn claude_version() -> Result<String, String> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("claude")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("cannot run claude --version: {err}"))?;
-    let deadline = std::time::Instant::now() + VERSION_PROBE_LIMIT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("claude --version did not answer".into());
-            }
-        }
-    }
-    let mut answer = String::new();
-    child
-        .stdout
-        .take()
-        .map(|mut out| out.read_to_string(&mut answer))
-        .transpose()
-        .map_err(|err| format!("cannot read claude --version: {err}"))?;
-    Ok(answer)
-}
-
 /// The environment the process `pid` was started with, NUL-separated.
 #[cfg(target_os = "linux")]
 fn birth_env(pid: u32) -> Option<Vec<u8>> {
@@ -779,21 +699,6 @@ mod tests {
 
     /// A Claude Code at or past the first to set `CLAUDE_PID` proves its
     /// hooks; an older one, or an answer naming no version, does not.
-    #[test]
-    fn only_a_claude_that_sets_its_pid_proves_its_hooks() {
-        for (answer, proves) in [
-            ("2.1.246 (Claude Code)\n", true),
-            ("2.1.334 (Claude Code)", true),
-            ("2.2.0", true),
-            ("2.1.245 (Claude Code)", false),
-            ("1.9.999", false),
-            ("Claude Code", false),
-            ("", false),
-        ] {
-            assert_eq!(claude_sets_pid(answer).is_ok(), proves, "{answer:?}");
-        }
-    }
-
     /// A non-`agent-turn-complete` codex event is a silent no-op: it must not
     /// even open the socket (so a missing socket is no error), since codex fires
     /// `notify` for events other than turn completion.

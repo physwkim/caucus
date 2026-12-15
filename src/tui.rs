@@ -460,8 +460,9 @@ fn setup(
     terminal.clear().ok();
     // Panels tile the *body* — the whole screen minus the one-row status bar.
     let area = body_area(whole_screen(&terminal)?);
-    let (mux, signal_server, control_server) =
+    let (mut mux, signal_server, control_server) =
         Multiplexer::new(session, config, area, prefix, mode).context("build multiplexer")?;
+    mux.probe_claude_version();
     Ok((terminal, mux, signal_server, control_server))
 }
 
@@ -502,9 +503,9 @@ fn spawn_fresh_roster(
 /// last.
 fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
     const NOT_RESTORED: &str = "could not be restored on resume";
-    // Checked once, before anything is restored, so a missing hook refuses
-    // the whole resume.
-    if let Err(why) = mux.check_resume_hooks(record) {
+    // Checked once, before anything is restored, so a missing hook or an
+    // unproven claude refuses the whole resume.
+    if let Err(why) = mux.check_resume_claude(record) {
         bail!("cannot resume session {}: {why}", record.id);
     }
     let bin = caucus_bin();
@@ -1112,14 +1113,28 @@ mod tests {
     use super::*;
     use crate::session::record::PanelRecord;
 
-    /// A resume that would start a claude where caucus's hooks are missing
-    /// is refused with how to install them, before anything is restored:
-    /// no panel is started and the session record is left as it was.
+    /// A resume that would start a claude where caucus's hooks are missing,
+    /// or where the claude cannot prove its hook signals, is refused with
+    /// the reason before anything is restored: no panel is started and the
+    /// session record is left as it was.
     #[tokio::test]
-    async fn a_resume_without_claude_hooks_restores_nothing() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut mux = crate::session::runtime::test_support::mux(&tmp);
-        crate::session::runtime::test_support::without_claude_hooks(&mut mux, &tmp);
+    async fn a_resume_where_a_claude_cannot_start_restores_nothing() {
+        use crate::session::runtime::test_support::{mux, old_claude, without_claude_hooks};
+        for (setup, says) in [
+            (
+                without_claude_hooks as fn(&mut Multiplexer, &tempfile::TempDir),
+                "caucus init --install-hook",
+            ),
+            (old_claude, "update claude to ≥2.1.246"),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            setup(&mut mux, &tmp);
+            resume_is_refused(&mut mux, &tmp, says);
+        }
+    }
+
+    fn resume_is_refused(mux: &mut Multiplexer, tmp: &tempfile::TempDir, says: &str) {
         let panel = |role: &str, agent_cli, order_index| PanelRecord {
             role: role.into(),
             agent_cli,
@@ -1146,8 +1161,8 @@ mod tests {
             roles_file: None,
             control_sock: None,
         };
-        let err = restore_roster(&mut mux, &record).unwrap_err().to_string();
-        assert!(err.contains("caucus init --install-hook"), "{err}");
+        let err = restore_roster(mux, &record).unwrap_err().to_string();
+        assert!(err.contains(says), "{err}");
         assert!(mux.panels().is_empty());
         mux.shutdown();
     }

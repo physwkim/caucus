@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+use crate::role::spec::AgentCli;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -334,10 +336,11 @@ impl HostLink {
         command: &PtyCommand,
         cols: u16,
         rows: u16,
-        trust_codex_cwd: bool,
+        agent: Option<AgentCli>,
     ) -> Result<RemotePty, PtyError> {
         let spec = SpawnSpec {
-            trust_codex_cwd,
+            trust_codex_cwd: agent == Some(AgentCli::Codex),
+            claude: agent == Some(AgentCli::Claude),
             ..SpawnSpec::from_command(command, cols, rows).map_err(PtyError::Spawn)?
         };
         self.open(

@@ -175,6 +175,7 @@ fn a_bridge_starts_the_daemon_once_and_runs_panels_behind_it() {
             cols: 80,
             rows: 24,
             trust_codex_cwd: false,
+            claude: false,
         },
     });
     first.send(&ClientFrame::Input {
@@ -546,6 +547,7 @@ fn an_idle_daemon_steps_aside_for_its_upgraded_caucus() {
             cols: 80,
             rows: 24,
             trust_codex_cwd: false,
+            claude: false,
         },
     });
     assert!(matches!(main.recv(), DaemonFrame::Spawned { .. }));

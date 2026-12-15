@@ -13,7 +13,8 @@ pub(crate) fn area() -> Rect {
 /// Build a multiplexer rooted in a temp dir. The tokio runtime is needed
 /// because `SignalServer::bind` and `CleanupQueue::spawn` call
 /// `tokio::spawn`. Its claude panels run their hooks from a Claude Code
-/// config in the temp dir, where caucus's hooks are installed.
+/// config in the temp dir, where caucus's hooks are installed, and its
+/// claude's version is taken as proven.
 pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
     let session = Session::new("test", tmp.path().to_path_buf());
     let config = Config::load(tmp.path()).unwrap();
@@ -22,6 +23,7 @@ pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
     let claude_dir = tmp.path().join(".claude-config");
     crate::init::install_claude_hook(&claude_dir).unwrap();
     mux.claude_dir = Some(claude_dir);
+    mux.claude = crate::agent::claude_proof::ClaudeProof::proven();
     mux
 }
 
@@ -29,6 +31,14 @@ pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
 /// hooks.
 pub(crate) fn without_claude_hooks(mux: &mut Multiplexer, tmp: &TempDir) {
     mux.claude_dir = Some(tmp.path().join("bare-claude-config"));
+}
+
+/// Make `mux`'s `claude` one too old to prove its hook signals.
+pub(crate) fn old_claude(mux: &mut Multiplexer, _tmp: &TempDir) {
+    mux.claude = crate::agent::claude_proof::ClaudeProof::scripted(
+        || Err("claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246".into()),
+        |_| Ok(()),
+    );
 }
 
 /// `panel`'s agent turned bracketed paste on, as a claude does once its
@@ -53,7 +63,7 @@ pub(crate) fn cut_feed(mux: &mut Multiplexer, panel: PanelId, tmp: &TempDir) {
         None,
     );
     let cat = crate::pty::PtyCommand::new("/bin/cat");
-    let remote = link.spawn(panel, &cat, 80, 24, false).unwrap();
+    let remote = link.spawn(panel, &cat, 80, 24, None).unwrap();
     assert!(!link.connected());
     let p = mux.panels.iter_mut().find(|p| p.id == panel).unwrap();
     p.pty = crate::pty::Pty::Remote(remote);
