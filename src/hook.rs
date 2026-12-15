@@ -69,10 +69,12 @@ pub(crate) fn hook_script_path(claude_dir: &Path) -> PathBuf {
 }
 
 /// Whether caucus's hooks are installed under `claude_dir`: the turn-signal
-/// script is there and runnable, and `settings.json` runs it for every event
-/// of [`HOOK_EVENTS`]. A claude panel is started only where they are, so its
-/// hooks report its submits, turns and local commands from its first byte;
-/// `Err` says what is missing.
+/// script is there, runnable and the one this caucus writes, and
+/// `settings.json` runs it for every event of [`HOOK_EVENTS`]. A claude panel
+/// is started only where they are, so its hooks report its submits, turns and
+/// local commands from its first byte; `Err` says what is missing. An older
+/// script runs another build's caucus by name, so it fails too; caucus never
+/// rewrites it unasked.
 pub(crate) fn check_installed(claude_dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     const FIX: &str = "run `caucus init --install-hook`";
@@ -82,6 +84,13 @@ pub(crate) fn check_installed(claude_dir: &Path) -> Result<(), String> {
     if !runnable {
         return Err(format!(
             "the turn-signal hook script {} is missing or not executable; {FIX}",
+            script.display()
+        ));
+    }
+    if std::fs::read_to_string(&script).ok().as_deref() != Some(crate::init::TURN_SIGNAL_SCRIPT) {
+        return Err(format!(
+            "the turn-signal hook script {} is outdated: it is not the one this caucus \
+             writes; {FIX}",
             script.display()
         ));
     }
@@ -209,6 +218,23 @@ mod tests {
         std::fs::write(&path, "{").unwrap();
         let err = check_installed(&dir).unwrap_err();
         assert!(err.contains("not JSON"), "{err}");
+    }
+
+    /// A script another caucus wrote, still executable and still listed for
+    /// every event, is refused with the fix, and left as it was.
+    #[test]
+    fn check_installed_refuses_an_outdated_script() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("claude");
+        crate::init::install_claude_hook(&dir).unwrap();
+        let script = hook_script_path(&dir);
+        let old = "#!/bin/sh\nexec caucus signal post --kind \"${1:-stop}\"\n";
+        std::fs::write(&script, old).unwrap();
+
+        let err = check_installed(&dir).unwrap_err();
+        assert!(err.contains("outdated"), "{err}");
+        assert!(err.contains("run `caucus init --install-hook`"), "{err}");
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), old);
     }
 
     /// The current, machine-wide hook script.

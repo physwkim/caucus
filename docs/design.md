@@ -1257,9 +1257,13 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 claude 패널은 언제나 Hook 모드다 — caucus가 띄운 claude는 첫 바이트부터 caucus의
 hook을 돌린다. 그 신호를 귀속할 수 없는 claude도 띄우되 한 번 알린다(§7.10): caucus는
 claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고(`hook::check_installed` —
-스크립트가 실행 가능하고 `settings.json`이 hook 이벤트마다 현재 명령을 돌리는지;
-서브호스트는 그 daemon이 spawn이 올 때 확인한다), 없으면 spawn을 거부한다
-(`caucus init --install-hook`). `caucus resume`은 아무것도 복원하기 전에 이 확인을 한 번
+스크립트가 실행 가능하고 그 내용이 이 caucus가 쓰는 `TURN_SIGNAL_SCRIPT`와 같으며
+`settings.json`이 hook 이벤트마다 현재 명령을 돌리는지; 서브호스트는 그 daemon이 spawn이
+올 때 확인한다), 없으면 spawn을 거부한다(`caucus init --install-hook`). 낡은 스크립트는
+이름으로 찾은 다른 판의 caucus를 부르므로 설치되지 않은 것과 같다. 확인은 아무것도
+고쳐 쓰지 않는다 — 고치는 것은 그 안내를 따르는 사용자다(서브호스트는 bridge가 연결마다
+설치한다, §7.2).
+`caucus doctor`도 같은 확인을 `claude-hooks`로 보인다. `caucus resume`은 아무것도 복원하기 전에 이 확인을 한 번
 하고(`check_resume_claude`), 실패하면 그 안내와 함께 resume을 거부한다 — 패널을 하나씩
 실패시키거나 hook 때문에 Task를 닫지 않는다. 서브호스트의 claude 패널은 resume에서
 그 호스트가 연결되면 곧바로 spawn을 보낸다; 호스트가 거부하면(hook이 없으면) Task를 그 이유와 함께 닫으며 그 호스트를 고친 뒤 다시 resume하라고

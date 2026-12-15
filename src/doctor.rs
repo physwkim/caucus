@@ -556,7 +556,8 @@ fn stop_hook_checks() -> Vec<Check> {
             detail: "$HOME unset — cannot locate ~/.claude/settings.json".into(),
         }];
     };
-    let settings = PathBuf::from(home).join(".claude").join("settings.json");
+    let claude_dir = PathBuf::from(home).join(".claude");
+    let settings = claude_dir.join("settings.json");
     let text = match std::fs::read_to_string(&settings) {
         Ok(t) => t,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -623,7 +624,26 @@ fn stop_hook_checks() -> Vec<Check> {
         },
         signal_selftest(command),
         lifecycle_hooks_check(&settings_value),
+        claude_spawn_check(&claude_dir),
     ]
+}
+
+/// The check a claude spawn makes first ([`crate::hook::check_installed`]),
+/// so doctor does not pass where every claude panel is refused.
+fn claude_spawn_check(claude_dir: &Path) -> Check {
+    let name = "claude-hooks".to_string();
+    match crate::hook::check_installed(claude_dir) {
+        Ok(()) => Check {
+            name,
+            severity: Severity::Ok,
+            detail: "caucus's hooks are installed and current".into(),
+        },
+        Err(why) => Check {
+            name,
+            severity: Severity::Warn,
+            detail: format!("{why}; until then caucus starts no claude panel"),
+        },
+    }
 }
 
 /// Presence check for the lifecycle hook events (`PostCompact`, `SessionStart`).
@@ -1023,6 +1043,18 @@ mod tests {
         // no warning — the live selftest decides whether the chain works.
         let check = caucus_check_from("0.9.1", Some(Path::new("/usr/bin/caucus")), None);
         assert_eq!(check.severity, Severity::Ok, "{}", check.detail);
+    }
+
+    #[test]
+    fn claude_spawn_check_warns_on_an_outdated_script() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("claude");
+        crate::init::install_claude_hook(&dir).unwrap();
+        assert_eq!(claude_spawn_check(&dir).severity, Severity::Ok);
+        std::fs::write(crate::hook::hook_script_path(&dir), "#!/bin/sh\n").unwrap();
+        let check = claude_spawn_check(&dir);
+        assert_eq!(check.severity, Severity::Warn, "{}", check.detail);
+        assert!(check.detail.contains("outdated"), "{}", check.detail);
     }
 
     #[test]

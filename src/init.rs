@@ -40,7 +40,7 @@ use crate::hook::{
 /// without either the hook exits quietly. The kind rides that branch unchanged
 /// — the binary, not the script, decides which kinds the unbound path can
 /// carry.
-const TURN_SIGNAL_SCRIPT: &str = "#!/bin/sh\n\
+pub(crate) const TURN_SIGNAL_SCRIPT: &str = "#!/bin/sh\n\
 # caucus turn-signal hook. CAUCUS_* env is injected by caucus at panel spawn;\n\
 # the Claude hook payload is read from stdin by `caucus signal post`.\n\
 #\n\
