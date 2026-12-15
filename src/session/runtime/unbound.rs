@@ -76,12 +76,20 @@ impl Multiplexer {
         match self.signal_owner(signal.panel_id, signal.claude) {
             SignalOwner::Panel => true,
             SignalOwner::Nested => false,
-            SignalOwner::Unproven => self
-                .manifests
-                .get(&signal.panel_id)
-                .and_then(|m| m.claude_session_id())
-                .zip(signal.transcript_path.as_deref())
-                .is_some_and(|(current, transcript)| succeeds(transcript, current)),
+            SignalOwner::Unproven => {
+                let Some(current) = self
+                    .manifests
+                    .get(&signal.panel_id)
+                    .and_then(|m| m.claude_session_id())
+                else {
+                    return false;
+                };
+                payload_conversation(&signal.raw_hook_payload) == Some(current)
+                    || signal
+                        .transcript_path
+                        .as_deref()
+                        .is_some_and(|transcript| succeeds(transcript, current))
+            }
         }
     }
 
@@ -928,6 +936,24 @@ mod tests {
         assert_eq!(state_of(&mux, hook), PanelState::Idle, "it counts");
         assert_eq!(mux.manifests[&hook].last_message_since(mark), None);
         assert_eq!(transcript(&mux, hook).as_deref(), Some("/t/conv-own.jsonl"));
+        mux.shutdown();
+    }
+
+    /// An unproven Stop of the panel's own conversation needs no lineage:
+    /// its transcript is not read, here one that does not exist.
+    #[tokio::test]
+    async fn an_unproven_stop_of_the_current_conversation_reads_no_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let panel = panel_with_known_id(&mut mux, "conv-a");
+        let missing = tmp.path().join("missing.jsonl");
+        let payload = serde_json::json!({
+            "session_id": "conv-a", "transcript_path": missing.display().to_string(),
+        });
+        let SignalEvent::Turn(stop) = env_stop(&mux, panel, None, payload) else {
+            unreachable!()
+        };
+        assert!(mux.conversation_moves(&stop));
         mux.shutdown();
     }
 
