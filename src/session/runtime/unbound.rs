@@ -79,14 +79,39 @@ impl Attribution {
     }
 }
 
-/// What caucus tells, once, of a claude panel whose hook signals it cannot
-/// attribute: a claude before 2.1.246 gives its hooks no `CLAUDE_PID`.
-pub(super) fn unattributed(panel: PanelId) -> String {
-    format!(
-        "claude in panel {panel} sends hook signals caucus cannot attribute: Claude Code \
-         2.1.246 or later is needed. Its turns are not tracked; a round with it ends at its \
-         fallback."
-    )
+/// Why a claude panel's first signal could not be attributed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unattributable {
+    /// Its hook got no `CLAUDE_PID`: a claude before 2.1.246.
+    NoClaudePid,
+    /// The environment claude `pid` was started with could not be read.
+    BirthUnread(u32),
+}
+
+impl Unattributable {
+    /// Why the hook of `claude`, judged [`SignalOwner::Unproven`] on a
+    /// claude panel, could not be attributed.
+    fn of(claude: Option<HookClaude>) -> Self {
+        match claude {
+            None => Self::NoClaudePid,
+            Some(claude) => Self::BirthUnread(claude.pid),
+        }
+    }
+
+    /// What caucus tells, once, of `panel` left untracked for it.
+    pub(super) fn told(self, panel: PanelId) -> String {
+        match self {
+            Self::NoClaudePid => format!(
+                "claude in panel {panel} sends hook signals caucus cannot attribute: Claude \
+                 Code 2.1.246 or later is needed. Its turns are not tracked; a round with it \
+                 ends at its fallback."
+            ),
+            Self::BirthUnread(pid) => format!(
+                "caucus cannot read the environment claude {pid} was started with (platform \
+                 or permissions); its turns are not tracked."
+            ),
+        }
+    }
 }
 
 impl Multiplexer {
@@ -123,7 +148,8 @@ impl Multiplexer {
         let was = self.attribution.get(&panel).copied().unwrap_or_default();
         let now = was.after(owner);
         if now == Attribution::Untracked && was != now {
-            let body = unattributed(panel);
+            let cause = Unattributable::of(claude);
+            let body = cause.told(panel);
             warn!(%panel, "{body}");
             if let Some(mf) = self.manifests.get_mut(&panel)
                 && let Err(err) =
@@ -131,7 +157,7 @@ impl Multiplexer {
             {
                 warn!(%panel, error = %err, "manifest write failed");
             }
-            self.enqueue_notice(super::rounds::PanelNotice::Unattributed { panel });
+            self.enqueue_notice(super::rounds::PanelNotice::Unattributed { panel, cause });
         }
         self.attribution.insert(panel, now);
         match now {
@@ -544,45 +570,59 @@ mod tests {
     }
 
     /// The first hook signal of a claude panel's that caucus cannot
-    /// attribute, a claude before 2.1.246 giving its hooks no `CLAUDE_PID`,
-    /// is told once: on the panel's timeline and to the main worker. Later
-    /// ones, of any kind, are dropped untold, and a codex panel's notify,
-    /// which names no claude, is told nothing.
+    /// attribute is told once, on the panel's timeline and to the main
+    /// worker, naming its cause: no `CLAUDE_PID`, a claude before 2.1.246; or
+    /// a birth environment caucus cannot read. Later ones, of any kind, are
+    /// dropped untold, and a codex panel's notify, which names no claude, is
+    /// told nothing.
     #[tokio::test]
-    async fn an_unattributable_signal_is_told_once() {
+    async fn an_unattributable_signal_is_told_once_with_its_cause() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let main = panel_with_known_id(&mut mux, "conv-main");
         mux.main_panel_id = Some(main);
-        let panel = panel_with_known_id(&mut mux, "conv-1");
-        let payload = || serde_json::json!({ "session_id": "conv-1" });
+        let old = panel_with_known_id(&mut mux, "conv-1");
+        let unread = panel_with_known_id(&mut mux, "conv-2");
+        let birth_unread = Some(HookClaude {
+            pid: 4242,
+            started_by: None,
+        });
+        for (panel, claude, sid) in [(old, None, "conv-1"), (unread, birth_unread, "conv-2")] {
+            let payload = || serde_json::json!({ "session_id": sid });
+            mux.ingest_signal(env_stop(&mux, panel, claude, payload()), None, None);
+            mux.ingest_signal(env_stop(&mux, panel, claude, payload()), None, None);
+            mux.ingest_signal(env_submit(&mux, panel, claude, "turn-1"), None, None);
+            assert_eq!(state_of(&mux, panel), PanelState::Working);
+        }
 
-        mux.ingest_signal(env_stop(&mux, panel, None, payload()), None, None);
-        mux.ingest_signal(env_stop(&mux, panel, None, payload()), None, None);
-        mux.ingest_signal(env_submit(&mux, panel, None, "turn-1"), None, None);
-
-        assert_eq!(state_of(&mux, panel), PanelState::Working);
-        let told = mux.take_main_notice_texts();
-        assert_eq!(
-            told,
-            vec![format!(
-                "[caucus] claude in panel {panel} sends hook signals caucus cannot attribute: \
-                 Claude Code 2.1.246 or later is needed. Its turns are not tracked; a round \
-                 with it ends at its fallback."
-            )]
+        let old_told = format!(
+            "claude in panel {old} sends hook signals caucus cannot attribute: Claude Code \
+             2.1.246 or later is needed. Its turns are not tracked; a round with it ends at \
+             its fallback."
         );
-        let timeline: Vec<_> = mux.manifests[&panel]
-            .lane_events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    &e.kind,
-                    crate::agent::lane_event::LaneEventKind::HooksUnattributed { body }
-                        if *body == super::unattributed(panel)
-                )
-            })
-            .collect();
-        assert_eq!(timeline.len(), 1, "{:?}", mux.manifests[&panel].lane_events);
+        let unread_told = "caucus cannot read the environment claude 4242 was started with \
+                           (platform or permissions); its turns are not tracked.";
+        assert_eq!(
+            mux.take_main_notice_texts(),
+            vec![
+                format!("[caucus] {old_told}"),
+                format!("[caucus] {unread_told}")
+            ]
+        );
+        for (panel, told) in [(old, old_told.as_str()), (unread, unread_told)] {
+            let timeline: Vec<_> = mux.manifests[&panel]
+                .lane_events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        &e.kind,
+                        crate::agent::lane_event::LaneEventKind::HooksUnattributed { body }
+                            if body == told
+                    )
+                })
+                .collect();
+            assert_eq!(timeline.len(), 1, "{:?}", mux.manifests[&panel].lane_events);
+        }
 
         let codex = push_cat_panel(&mut mux, "serious-reviewer", PanelState::Working);
         mux.manifests.insert(

@@ -212,15 +212,18 @@ pub(super) enum PanelNotice {
         reason: String,
     },
     /// For the main worker: `panel`'s claude posts hook signals caucus
-    /// cannot attribute.
-    Unattributed { panel: PanelId },
+    /// cannot attribute, for `cause`.
+    Unattributed {
+        panel: PanelId,
+        cause: super::unbound::Unattributable,
+    },
 }
 
 impl PanelNotice {
     fn panel(&self) -> PanelId {
         match self {
             Self::Question(question) => question.panel,
-            Self::Undelivered { panel, .. } | Self::Unattributed { panel } => *panel,
+            Self::Undelivered { panel, .. } | Self::Unattributed { panel, .. } => *panel,
         }
     }
 
@@ -1715,11 +1718,9 @@ impl Multiplexer {
                  through: {reason}"
             ))
             .into_owned(),
-            PanelNotice::Unattributed { panel } => visible(&format!(
-                "[caucus] {}",
-                super::unbound::unattributed(*panel)
-            ))
-            .into_owned(),
+            PanelNotice::Unattributed { panel, cause } => {
+                visible(&format!("[caucus] {}", cause.told(*panel))).into_owned()
+            }
         }
     }
 
