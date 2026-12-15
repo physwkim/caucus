@@ -162,7 +162,7 @@ calls them to spawn, drive, observe, and reap sub-agent panels:
 | `broadcast`       | Send the same text to several panels at once — a round's fan-out.         |
 | `ctrl_c`          | Send `Ctrl-C` (interrupt) to a panel.                                     |
 | `read_panel`      | Read a panel's captured output (modes below).                             |
-| `spawn_role`      | Spawn a sub-agent panel. `role` is a free-form label; an inline `prompt` becomes the role's instructions; `worktree` / `model` / `agent_cli` overrides; `host` runs it on a sub-host. |
+| `spawn_role`      | Spawn a sub-agent panel. `role` is a free-form label; an inline `prompt` becomes the role's instructions; `worktree` / `model` / `agent_cli` overrides; `host` runs it on a sub-host; `label` is your own name for the panel, kept across resume and restart and shown in `list_panels`. |
 | `kill_panel`      | Kill a panel; its worktree (if any) is enqueued for cleanup.              |
 | `restart_panel`   | Restart a panel's agent CLI in place, reusing its role and worktree.      |
 | `list_panels`     | List every live panel with its role and derived state.                   |

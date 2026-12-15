@@ -142,7 +142,7 @@ agent별 manifest는 `agents/`에 남지만, *roster*(어떤 role이 어떤 순�
 `.caucus/sessions/<session_id>/session.json`을 원자적으로 쓴다. 레코드에는
 세션 id·topic·repo 경로·생성 시각·레이아웃 모드·`--roles-file` 경로(§6, 있으면)·`--sock` 경로(§10.3,
 있으면), 그리고 패널별로
-role·`agent_cli`·`model`·정렬 인덱스·worktree 브랜치·Claude 대화 id가 담긴다.
+role·`agent_cli`·`model`·`label`·정렬 인덱스·worktree 브랜치·Claude 대화 id가 담긴다.
 
 `caucus resume <session_id>`는 그 레코드를 읽어 패널을 재생성한다 — worktree
 브랜치에 worktree를 다시 attach하고(`worktree::manager::attach`), Claude 대화는
@@ -398,6 +398,12 @@ role을 만들어 낸다 — 이름을 붙이고, inline `prompt`로 지시문�
 model·backend를 스스로 고른다. 알 수 없는 role 이름은 더 이상 에러가 아니다
 (generic worker로 뜬다). `spawn_role(prompt=…)`로 넘긴 inline `prompt`는 그
 role의 system prompt가 되어 template을 대체한다(없으면 spec의 template을 해석).
+
+**label.** `spawn_role(label=…)`은 부르는 쪽이 패널에 붙이는 이름이다. caucus에게는 불투명한
+문자열이라 해석하지 않고, 패널의 manifest와 session record에 두어 `caucus resume`·`restart_panel`·
+sub-host 복귀 뒤에도 같은 패널(lane)에 남긴다. `list_panels` 행(그러므로 `panel_updated`)과 lane
+event 줄에 실린다 — 한 role의 패널 여럿을 가르는 것이 이것이다. role을 바꾸지 않으므로 닫힌 role
+집합도 받는다.
 
 `agent_cli` 미지정 시 `claude`. `model` 미지정 시 해당 CLI 기본. main worker는
 `spawn_role` 호출 시 role의 기본 `model`·`agent_cli`를 무시하고 자체 판단으로
@@ -1452,6 +1458,7 @@ Stop(§7.8)이 Hook 모드 패널로 해석되면 그 Stop도 transcript에서 �
   "agent_cli": "claude",
   "worktree_path": null,
   "model": "opus",
+  "label": null,
   "status": "live",
   "created_at": "2026-05-16T14:20:00Z",
   "started_at": "2026-05-16T14:20:02Z",
@@ -2015,11 +2022,12 @@ id로, lane event의 `session_id`·shim의 `CAUCUS_SESSION_ID`와 같다 — 행
 → {"id":"l1","method":"subscribe_lane_events"}
 ← {"id":"l1","result":{"type":"ok"}}
 ← {"id":"l1","event":{"session_id":"…","panel_id":"…","agent_id":"…","agent_name":"worker-1",
-    "role":"worker","index":3,"lane_event":{"kind":{"kind":"turn_completed"},"ts":"…"},
+    "role":"worker","label":"fft-a","index":3,"lane_event":{"kind":{"kind":"turn_completed"},"ts":"…"},
     "transcript_path":"/…/conv.jsonl","host":"local"}}
 ← {"id":"l1","error":{"code":"events_lost","message":"..."}}
 ```
 
+- `label`은 그 패널이 spawn 때 받은 label(§6)이고, 없으면 `null`이다. `list_panels` 행의 `label`과 같다.
 - `index`는 그 agent timeline에서의 위치(`Started`가 0)로 agent마다 빈틈이 없다.
   `lane_event`는 manifest JSON의 `lane_events` 항목과 같은 모양이다.
 - `transcript_path`는 그 event가 persist될 때 manifest가 알던 트랜스크립트 경로다.

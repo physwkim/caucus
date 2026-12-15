@@ -593,6 +593,7 @@ fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
                 // A restored panel keeps its preset role's prompt template; the
                 // inline-prompt path is live `spawn_role` only.
                 None,
+                panel.label.clone(),
                 None,
             )
         };
@@ -1173,6 +1174,7 @@ mod tests {
             role: role.into(),
             agent_cli,
             model: None,
+            label: None,
             order_index,
             is_main: order_index == 0,
             worktree_branch: None,
@@ -1202,11 +1204,66 @@ mod tests {
         mux.shutdown();
     }
 
+    /// A resumed panel comes back with the label it was spawned with, so two
+    /// panels of one role are still told apart, and the record the resume
+    /// writes keeps both.
+    #[tokio::test]
+    async fn a_resume_keeps_each_panels_label() {
+        use crate::mcp::McpToolSurface;
+        use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement, RoleAsk};
+        use crate::session::runtime::test_support::mux;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut gone = mux(&tmp);
+        for label in ["fft-a", "fft-b"] {
+            let spawn = ControlRequest::SpawnRole {
+                ask: RoleAsk {
+                    label: Some(label.into()),
+                    ..RoleAsk::role("reviewer")
+                },
+                placement: Placement::default(),
+            };
+            if !matches!(gone.execute_control(spawn), ControlResponse::Spawned { .. }) {
+                eprintln!("skipping: no agent CLI on PATH");
+                gone.shutdown();
+                return;
+            }
+        }
+        let root = gone.session.root_dir.clone();
+        gone.shutdown();
+        let mut record = SessionRecord::read(&root).unwrap();
+        // The session ran no main worker: keep its first panel out of the
+        // slot a record without one restores as main.
+        for panel in &mut record.panels {
+            panel.order_index += 1;
+        }
+
+        let mut back = mux(&tmp);
+        restore_roster(&mut back, &record).unwrap();
+        let labels = |labels: Vec<Option<String>>| {
+            let mut labels: Vec<String> = labels.into_iter().map(Option::unwrap).collect();
+            labels.sort();
+            labels
+        };
+        let rows = back.list_panels();
+        assert!(rows.iter().all(|row| row.role == "reviewer"));
+        assert_eq!(
+            labels(rows.into_iter().map(|row| row.label).collect()),
+            ["fft-a", "fft-b"]
+        );
+        let rewritten = SessionRecord::read(&back.session.root_dir).unwrap();
+        assert_eq!(
+            labels(rewritten.panels.into_iter().map(|p| p.label).collect()),
+            ["fft-a", "fft-b"]
+        );
+        back.shutdown();
+    }
+
     fn resume_is_refused(mux: &mut Multiplexer, tmp: &tempfile::TempDir, says: &str) {
         let panel = |role: &str, agent_cli, order_index| PanelRecord {
             role: role.into(),
             agent_cli,
             model: None,
+            label: None,
             order_index,
             is_main: order_index == 0,
             worktree_branch: None,
@@ -1303,6 +1360,7 @@ mod tests {
             role: format!("role-{order_index}"),
             agent_cli: AgentCli::Claude,
             model: None,
+            label: None,
             order_index,
             is_main,
             worktree_branch: None,

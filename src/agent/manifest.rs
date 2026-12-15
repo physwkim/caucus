@@ -63,6 +63,9 @@ pub struct AgentManifest {
     pub agent_cli: AgentCli,
     pub worktree_path: Option<PathBuf>,
     pub model: Option<String>,
+    /// The opaque label `spawn_role` was given; caucus only keeps and shows it.
+    #[serde(default)]
+    pub label: Option<String>,
     pub(crate) status: AgentStatus,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -140,6 +143,7 @@ impl AgentManifest {
             agent_cli,
             worktree_path: None,
             model,
+            label: None,
             status: AgentStatus::Live,
             created_at: now,
             started_at: Some(now),
@@ -675,6 +679,7 @@ fn to_disk(manifest: &mut AgentManifest, session_root: &Path) -> Result<(), Mani
             agent_id: manifest.agent_id,
             agent_name: manifest.agent_name.clone(),
             role: manifest.role.clone(),
+            label: manifest.label.clone(),
             index,
             lane_event: event.clone(),
             transcript_path: manifest.transcript_path.clone(),

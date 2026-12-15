@@ -170,6 +170,7 @@ pub(crate) fn test_row(panel_id: PanelId, state: &str) -> PanelSummary {
     PanelSummary {
         panel_id,
         role: "worker".into(),
+        label: None,
         state: state.into(),
         agent_cli: crate::role::spec::AgentCli::Claude,
         host: crate::config::hosts::LOCAL_HOST.into(),

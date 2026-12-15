@@ -33,22 +33,12 @@ impl Multiplexer {
                 Ok(text) => ControlResponse::Panel { text },
                 Err(err) => ControlResponse::error(err),
             },
-            ControlRequest::SpawnRole {
-                role,
-                placement,
-                model,
-                agent_cli,
-                prompt,
-            } => match self.spawn_role(
-                &role,
-                placement,
-                model.as_deref(),
-                agent_cli,
-                prompt.as_deref(),
-            ) {
-                Ok(panel) => ControlResponse::Spawned { panel },
-                Err(err) => ControlResponse::error(err),
-            },
+            ControlRequest::SpawnRole { ask, placement } => {
+                match self.spawn_role(&ask, placement) {
+                    Ok(panel) => ControlResponse::Spawned { panel },
+                    Err(err) => ControlResponse::error(err),
+                }
+            }
             ControlRequest::KillPanel { panel } => {
                 // The trait method (McpError) — the inherent `kill_panel`
                 // (anyhow) is shadowed, so call it through the trait.
@@ -169,18 +159,13 @@ impl Multiplexer {
                 // Defer the worktree create off the event loop; the reply is
                 // moved into the pending entry and answered on completion.
                 ControlRequest::SpawnRole {
-                    role,
+                    ask,
                     placement:
                         Placement {
                             host,
                             worktree: true,
                         },
-                    model,
-                    agent_cli,
-                    prompt,
-                } => {
-                    self.begin_spawn_role_worktree(role, host, model, agent_cli, prompt, reply);
-                }
+                } => self.begin_spawn_role_worktree(ask, host, reply),
                 ControlRequest::Wait {
                     panel,
                     timeout_secs,

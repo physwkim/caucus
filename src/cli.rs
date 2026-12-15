@@ -1472,6 +1472,7 @@ mod tests {
                 role: "main".into(),
                 agent_cli: AgentCli::Claude,
                 model: None,
+                label: None,
                 order_index: 0,
                 is_main: true,
                 worktree_branch: None,

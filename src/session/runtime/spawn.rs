@@ -4,6 +4,7 @@ use crate::agent::lane_event::{LaneEvent, LaneEventKind};
 use crate::agent::manifest::{self};
 use crate::agent::spawn::{CaucusMcp, ClaudeSession, SpawnRequest};
 use crate::mcp::McpError;
+use crate::mcp::protocol::RoleAsk;
 use crate::panel::lifecycle;
 use crate::render::Layout;
 use crate::role::registry::{Admission, RoleRejected, SpawnOverrides};
@@ -31,6 +32,8 @@ struct SpawnPanelOpts<'a> {
     /// `Some`, it *is* the role's instructions and replaces the spec's prompt
     /// template; when `None`, the template is resolved as before.
     inline_prompt: Option<String>,
+    /// The caller's opaque name for the panel, kept on its manifest.
+    label: Option<String>,
     /// caucus MCP server registration — set only for the main worker panel, so
     /// it can drive the sub-agents. `None` for every sub-agent panel.
     caucus_mcp: Option<CaucusMcp>,
@@ -119,6 +122,7 @@ impl Multiplexer {
                 worktree_branch: None,
                 resume_session_id: None,
                 inline_prompt: None,
+                label: None,
                 caucus_mcp: None,
             },
             None,
@@ -172,6 +176,7 @@ impl Multiplexer {
                 worktree_branch: None,
                 resume_session_id,
                 inline_prompt: None,
+                label: None,
                 caucus_mcp: Some(caucus_mcp),
             },
             None,
@@ -189,7 +194,8 @@ impl Multiplexer {
     /// `inline_prompt`, when `Some`, becomes the role's system prompt and
     /// replaces the spec's prompt template (`docs/design.md` §6); `None` keeps
     /// the template-resolved prompt. The resume path passes `None` (a restored
-    /// agent keeps its preset role's prompt). `host` names the sub-host to run
+    /// agent keeps its preset role's prompt). `label` is the panel's own: a
+    /// relaunch passes the lane's. `host` names the sub-host to run
     /// the panel on (`None`: this machine) and what the spawn is, kept until
     /// the host answers it ([`Multiplexer::settle_host_spawn`]).
     #[allow(clippy::too_many_arguments)]
@@ -202,6 +208,7 @@ impl Multiplexer {
         worktree_branch: Option<String>,
         resume_session_id: Option<String>,
         inline_prompt: Option<String>,
+        label: Option<String>,
         host: Option<OnHost>,
     ) -> Result<PanelId> {
         self.spawn_panel_inner(
@@ -213,6 +220,7 @@ impl Multiplexer {
                 worktree_branch,
                 resume_session_id,
                 inline_prompt,
+                label,
                 caucus_mcp: None,
             },
             host,
@@ -257,6 +265,7 @@ impl Multiplexer {
             worktree_branch,
             resume_session_id,
             inline_prompt,
+            label,
             caucus_mcp,
         } = opts;
 
@@ -392,6 +401,7 @@ impl Multiplexer {
         // intention recorded earlier and hoped for.
         let mut mf = outcome.manifest;
         mf.worktree_path = worktree_path;
+        mf.label = label;
         let created = mf
             .worktree_path
             .clone()
@@ -596,6 +606,7 @@ impl Multiplexer {
             .get(&panel_id)
             .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
         let role = manifest.role.clone();
+        let label = manifest.label.clone();
         let relaunch = self.relaunch_plan(
             &role,
             manifest.agent_cli,
@@ -655,6 +666,7 @@ impl Multiplexer {
             // A restarted panel keeps its preset role's prompt; the inline
             // prompt is a live-`spawn_role` concern only.
             None,
+            label,
             on_host,
         ) {
             Ok(id) => id,
@@ -824,23 +836,23 @@ impl Multiplexer {
             .and_then(crate::hook::check_installed)
     }
 
-    /// What a `spawn_role(worktree=true)` on `host` is refused for before
-    /// its worktree is made: a role not admitted, a host that cannot take a
-    /// panel now, or a claude that may not start on this machine.
-    pub(crate) fn admit_worktree_spawn(
-        &mut self,
-        role: &str,
-        host: Option<&str>,
-        agent_cli: Option<AgentCli>,
-        model: Option<&str>,
-        inline_prompt: bool,
-    ) -> Result<()> {
-        let cli = match self.admit_role(role, agent_cli, model, inline_prompt)? {
+    /// What a `spawn_role(worktree=true)` of `ask` on `host` is refused for
+    /// before its worktree is made: a role not admitted, a host that cannot
+    /// take a panel now, or a claude that may not start on this machine.
+    pub(crate) fn admit_worktree_spawn(&mut self, ask: &RoleAsk, host: Option<&str>) -> Result<()> {
+        let role = &ask.role;
+        let admitted = self.admit_role(
+            role,
+            ask.agent_cli,
+            ask.model.as_deref(),
+            ask.prompt.is_some(),
+        )?;
+        let cli = match admitted {
             Admission::Registered(spec) => spec.agent_cli,
             Admission::AdHoc => self.generic_role_spec(role).agent_cli,
         };
         let remote = host.map(|host| self.remote_target(host)).transpose()?;
-        if agent_cli.unwrap_or(cli) == AgentCli::Claude
+        if ask.agent_cli.unwrap_or(cli) == AgentCli::Claude
             && remote.is_none()
             && let Err(why) = self.claude_may_start_here()
         {
@@ -951,7 +963,7 @@ impl Multiplexer {
         let inflight = self
             .pending_spawns
             .iter()
-            .filter(|s| s.role == role)
+            .filter(|s| s.ask.role == role)
             .count();
         let next = self.role_counts.get(role).copied().unwrap_or(0) + inflight + 1;
         let stem = role_worktree_stem(role);
@@ -1008,7 +1020,7 @@ impl Multiplexer {
 
 #[cfg(test)]
 mod tests {
-    use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement};
+    use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement, RoleAsk};
     use crate::session::id::PanelId;
     use crate::session::runtime::test_support::*;
     use std::collections::HashMap;
@@ -1057,14 +1069,11 @@ mod tests {
         let worktrees = tmp.path().join(".caucus").join("worktrees");
 
         let resp = mux.execute_control(ControlRequest::SpawnRole {
-            role: "bad-template".into(),
+            ask: RoleAsk::role("bad-template"),
             placement: Placement {
                 host: None,
                 worktree: true,
             },
-            model: None,
-            agent_cli: None,
-            prompt: None,
         });
         assert!(
             matches!(resp, ControlResponse::Error { .. }),
@@ -1102,14 +1111,15 @@ mod tests {
 
         let spawn = |role: &str, worktree, model: Option<&str>, prompt: Option<&str>| {
             ControlRequest::SpawnRole {
-                role: role.into(),
+                ask: RoleAsk {
+                    model: model.map(str::to_string),
+                    prompt: prompt.map(str::to_string),
+                    ..RoleAsk::role(role)
+                },
                 placement: crate::mcp::protocol::Placement {
                     host: None,
                     worktree,
                 },
-                model: model.map(str::to_string),
-                agent_cli: None,
-                prompt: prompt.map(str::to_string),
             }
         };
         for (req, expected) in [
@@ -1139,6 +1149,64 @@ mod tests {
             }
         }
         assert!(mux.panels().is_empty(), "a refused spawn launches no panel");
+    }
+
+    /// A label changes nothing about the role, so a closed role set takes it.
+    /// It tells two panels of one role apart in `list_panels` and in their
+    /// lane events, and a restart keeps it, in the rows and in the session
+    /// record.
+    #[tokio::test]
+    async fn a_label_tells_panels_of_one_role_apart_across_a_restart() {
+        use crate::mcp::McpToolSurface;
+        let tmp = TempDir::new().unwrap();
+        write_closed_roles(tmp.path());
+        let mut mux = mux(&tmp);
+        let mut lane_events = crate::agent::lane_bus::subscribe();
+        let spawn = |label: &str| ControlRequest::SpawnRole {
+            ask: RoleAsk {
+                label: Some(label.into()),
+                ..RoleAsk::role("bl-daq")
+            },
+            placement: Placement::default(),
+        };
+        let a = match mux.execute_control(spawn("daq-a")) {
+            ControlResponse::Spawned { panel } => panel,
+            other => {
+                eprintln!("skipping: no agent CLI on PATH ({other:?})");
+                return;
+            }
+        };
+        let ControlResponse::Spawned { panel: b } = mux.execute_control(spawn("daq-b")) else {
+            panic!("the second labelled spawn was refused");
+        };
+        let labels = |mux: &mut crate::session::Multiplexer| -> HashMap<PanelId, Option<String>> {
+            mux.list_panels()
+                .into_iter()
+                .map(|row| (row.panel_id, row.label))
+                .collect()
+        };
+        let rows = labels(&mut mux);
+        assert_eq!(rows[&a].as_deref(), Some("daq-a"));
+        assert_eq!(rows[&b].as_deref(), Some("daq-b"));
+        let mut published = HashMap::new();
+        while let Ok(record) = lane_events.try_recv() {
+            published.insert(record.panel_id, record.label);
+        }
+        assert_eq!(published[&a].as_deref(), Some("daq-a"));
+        assert_eq!(published[&b].as_deref(), Some("daq-b"));
+
+        let restarted = mux.restart_panel(a).unwrap();
+        let rows = labels(&mut mux);
+        assert_eq!(rows[&restarted].as_deref(), Some("daq-a"));
+        assert_eq!(rows[&b].as_deref(), Some("daq-b"));
+        let record = crate::session::record::SessionRecord::read(&mux.session.root_dir).unwrap();
+        let mut recorded: Vec<_> = record.panels.iter().map(|p| p.label.clone()).collect();
+        recorded.sort();
+        assert_eq!(
+            recorded,
+            [Some("daq-a".to_string()), Some("daq-b".to_string())]
+        );
+        mux.shutdown();
     }
 
     /// A closed role set takes no override, so a restart relaunches a panel

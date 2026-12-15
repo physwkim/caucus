@@ -212,6 +212,7 @@ impl Multiplexer {
             branch.clone(),
             relaunch.resume,
             None,
+            record.label.clone(),
             Some(super::host_spawn::OnHost {
                 name: host.clone(),
                 kind: super::host_spawn::SpawnKind::Restore(Box::new(record.clone())),

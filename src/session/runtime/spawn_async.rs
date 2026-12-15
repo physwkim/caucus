@@ -18,8 +18,7 @@ use super::hosts::{HostRepo, within};
 use super::spawn::Orphan;
 use super::*;
 use crate::mcp::McpError;
-use crate::mcp::protocol::ControlResponse;
-use crate::role::spec::AgentCli;
+use crate::mcp::protocol::{ControlResponse, RoleAsk};
 use crate::session::id::PanelId;
 use crate::worktree::manager::{WorktreeHandle, WorktreeRequest, create as create_worktree};
 use crate::worktree::remote::push_head;
@@ -50,13 +49,11 @@ enum Making {
 /// loop. Once it arrives, the panel is launched on the event loop and `reply`
 /// answers the deferred MCP tool call.
 pub(crate) struct PendingSpawn {
-    /// The role label — also counted by [`Multiplexer::role_worktree_request`]
-    /// so a second concurrent same-role spawn gets a distinct sequence number.
-    pub(crate) role: String,
+    /// What the call asks for. Its role is also counted by
+    /// [`Multiplexer::role_worktree_request`] so a second concurrent same-role
+    /// spawn gets a distinct sequence number.
+    pub(crate) ask: RoleAsk,
     making: Making,
-    model: Option<String>,
-    agent_cli: Option<AgentCli>,
-    prompt: Option<String>,
     /// The control-socket oneshot the MCP call is blocked on.
     reply: oneshot::Sender<ControlResponse>,
 }
@@ -69,10 +66,7 @@ impl Multiplexer {
     /// deleted, Invariant I-3). The single place this finish logic lives.
     pub(crate) fn finish_spawn_role(
         &mut self,
-        role: &str,
-        model: Option<&str>,
-        agent_cli: Option<AgentCli>,
-        prompt: Option<&str>,
+        ask: &RoleAsk,
         site: Site,
     ) -> Result<PanelId, McpError> {
         let Site {
@@ -86,13 +80,14 @@ impl Multiplexer {
         // inline `prompt`, when set, becomes the role's system prompt — the
         // free-form-role path (`docs/design.md` §6).
         let spawned = self.spawn_panel_resume(
-            role,
-            agent_cli,
-            model.map(str::to_string),
+            &ask.role,
+            ask.agent_cli,
+            ask.model.clone(),
             worktree_path,
             worktree_branch,
             None,
-            prompt.map(str::to_string),
+            ask.prompt.clone(),
+            ask.label.clone(),
             host.clone().map(|name| super::host_spawn::OnHost {
                 name,
                 kind: super::host_spawn::SpawnKind::Fresh,
@@ -121,24 +116,15 @@ impl Multiplexer {
     /// claude that may not start, is refused at once.
     pub(crate) fn begin_spawn_role_worktree(
         &mut self,
-        role: String,
+        ask: RoleAsk,
         host: Option<String>,
-        model: Option<String>,
-        agent_cli: Option<AgentCli>,
-        prompt: Option<String>,
         reply: oneshot::Sender<ControlResponse>,
     ) {
-        if let Err(e) = self.admit_worktree_spawn(
-            &role,
-            host.as_deref(),
-            agent_cli,
-            model.as_deref(),
-            prompt.is_some(),
-        ) {
+        if let Err(e) = self.admit_worktree_spawn(&ask, host.as_deref()) {
             let _ = reply.send(ControlResponse::error(format!("spawn_role: {e:#}")));
             return;
         }
-        let req = self.role_worktree_request(&role);
+        let req = self.role_worktree_request(&ask.role);
         let making = match host {
             None => {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -164,14 +150,8 @@ impl Multiplexer {
                 }
             },
         };
-        self.pending_spawns.push(PendingSpawn {
-            role,
-            making,
-            model,
-            agent_cli,
-            prompt,
-            reply,
-        });
+        self.pending_spawns
+            .push(PendingSpawn { ask, making, reply });
     }
 
     /// Push this repo's `HEAD` to `repo` as `req`'s branch and have the host
@@ -262,10 +242,7 @@ impl Multiplexer {
             };
             let response = match outcome {
                 Ok(handle) => match self.finish_spawn_role(
-                    &pending.role,
-                    pending.model.as_deref(),
-                    pending.agent_cli,
-                    pending.prompt.as_deref(),
+                    &pending.ask,
                     Site {
                         host,
                         worktree: Some(handle),
@@ -316,7 +293,7 @@ impl Multiplexer {
 
 #[cfg(test)]
 mod tests {
-    use crate::mcp::protocol::ControlResponse;
+    use crate::mcp::protocol::{ControlResponse, RoleAsk};
     use crate::session::runtime::test_support::*;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -365,7 +342,7 @@ mod tests {
         // Register an in-flight spawn (its git add will fail outside a repo, but
         // the pending entry is recorded immediately — we never poll it).
         let (tx, _rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("worker".into(), None, None, None, None, tx);
+        mux.begin_spawn_role_worktree(RoleAsk::role("worker"), None, tx);
         assert_eq!(mux.pending_spawns.len(), 1);
 
         let second = mux.role_worktree_request("worker");
@@ -385,7 +362,7 @@ mod tests {
         let mut mux = mux(&tmp);
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("worker".into(), None, None, None, None, tx);
+        mux.begin_spawn_role_worktree(RoleAsk::role("worker"), None, tx);
         assert!(mux.pending_spawns.is_empty(), "no worktree is started");
         match rx.await.expect("a reply is delivered") {
             ControlResponse::Error { message } => {
@@ -403,7 +380,7 @@ mod tests {
         let mut mux = mux(&tmp);
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("reviewer".into(), None, None, None, None, tx);
+        mux.begin_spawn_role_worktree(RoleAsk::role("reviewer"), None, tx);
         assert!(
             drain(&mut mux).await,
             "a failed worktree create still drains"
@@ -428,7 +405,7 @@ mod tests {
         let mut mux = mux(&tmp);
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("reviewer".into(), None, None, None, None, tx);
+        mux.begin_spawn_role_worktree(RoleAsk::role("reviewer"), None, tx);
         assert_eq!(
             mux.pending_spawns.len(),
             1,
@@ -456,7 +433,7 @@ mod tests {
         let worktrees = tmp.path().join(".caucus").join("worktrees");
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("reviewer".into(), None, None, None, None, tx);
+        mux.begin_spawn_role_worktree(RoleAsk::role("reviewer"), None, tx);
 
         // Tear down without ever polling: abort owns the cleanup.
         mux.abort_pending_spawns();

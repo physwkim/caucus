@@ -162,6 +162,34 @@ pub struct Placement {
     pub worktree: bool,
 }
 
+/// What `spawn_role` asks for, past where the panel runs. `role` is a
+/// free-form label — a known preset name (`worker`, `reviewer`, …) reuses that
+/// preset's tool allowlist and permission mode, any other name is an ad-hoc
+/// role built on the generic `worker` defaults. `model` / `agent_cli` are main
+/// worker overrides; `prompt` is an inline system prompt that, when set, *is*
+/// the role's instructions (replacing the preset's prompt template) — the
+/// mechanism by which the main worker invents a role on the fly. `label` is
+/// the caller's opaque name for the panel: kept with it across every relaunch
+/// and shown in its rows and events, it changes nothing about the role.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoleAsk {
+    pub role: String,
+    pub model: Option<String>,
+    pub agent_cli: Option<AgentCli>,
+    pub prompt: Option<String>,
+    pub label: Option<String>,
+}
+
+impl RoleAsk {
+    /// `role` with nothing else asked.
+    pub fn role(role: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            ..Self::default()
+        }
+    }
+}
+
 /// One decoded control call ([`ControlRequest::from_call`]), executed by
 /// [`crate::session::Multiplexer::execute_control`].
 #[derive(Debug, Clone, PartialEq)]
@@ -196,21 +224,8 @@ pub enum ControlRequest {
     CtrlC { panel: PanelId },
     /// Read a panel's captured output in `mode`.
     ReadPanel { panel: PanelId, mode: ReadPanelMode },
-    /// Spawn a new panel for `role`. `role` is a free-form label — a known
-    /// preset name (`worker`, `reviewer`, …) reuses that preset's tool
-    /// allowlist and permission mode, any other name is an ad-hoc role built on
-    /// the generic `worker` defaults. `placement` is where the panel runs;
-    /// `model` / `agent_cli` are main worker overrides; `prompt` is an
-    /// inline system prompt that, when set, *is* the role's instructions
-    /// (replacing the preset's prompt template) — the mechanism by which the
-    /// main worker invents a role on the fly.
-    SpawnRole {
-        role: String,
-        placement: Placement,
-        model: Option<String>,
-        agent_cli: Option<AgentCli>,
-        prompt: Option<String>,
-    },
+    /// Spawn a new panel for `ask` at `placement`.
+    SpawnRole { ask: RoleAsk, placement: Placement },
     /// Kill a panel; its worktree (if any) is enqueued for cleanup.
     KillPanel { panel: PanelId },
     /// Restart a sub-agent panel in place: tear it down and respawn a fresh
@@ -599,12 +614,19 @@ impl ControlRequest {
                     .get("prompt")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let label = args
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 Ok(Self::SpawnRole {
-                    role,
+                    ask: RoleAsk {
+                        role,
+                        model,
+                        agent_cli,
+                        prompt,
+                        label,
+                    },
                     placement,
-                    model,
-                    agent_cli,
-                    prompt,
                 })
             }
             "kill_panel" => Ok(Self::KillPanel {
@@ -1260,20 +1282,21 @@ mod tests {
         assert_eq!(
             req,
             ControlRequest::SpawnRole {
-                role: "backend".into(),
+                ask: RoleAsk {
+                    agent_cli: Some(AgentCli::Codex),
+                    ..RoleAsk::role("backend")
+                },
                 placement: Placement {
                     host: None,
                     worktree: true,
                 },
-                model: None,
-                agent_cli: Some(AgentCli::Codex),
-                prompt: None,
             }
         );
     }
 
-    /// A free-form role: an arbitrary label plus the inline `prompt` that
-    /// becomes its system prompt is decoded off the MCP tool args.
+    /// A free-form role: an arbitrary role name plus the inline `prompt`
+    /// that becomes its system prompt, and the panel's own `label`, are
+    /// decoded off the MCP tool args.
     #[test]
     fn build_spawn_role_request_with_inline_prompt() {
         let req = ControlRequest::from_call(
@@ -1282,18 +1305,22 @@ mod tests {
                 "role": "perf-profiler",
                 "model": "opus",
                 "agent_cli": "codex",
-                "prompt": "You profile hot paths and report findings."
+                "prompt": "You profile hot paths and report findings.",
+                "label": "decoder"
             }),
         )
         .unwrap();
         assert_eq!(
             req,
             ControlRequest::SpawnRole {
-                role: "perf-profiler".into(),
+                ask: RoleAsk {
+                    role: "perf-profiler".into(),
+                    model: Some("opus".into()),
+                    agent_cli: Some(AgentCli::Codex),
+                    prompt: Some("You profile hot paths and report findings.".into()),
+                    label: Some("decoder".into()),
+                },
                 placement: Placement::default(),
-                model: Some("opus".into()),
-                agent_cli: Some(AgentCli::Codex),
-                prompt: Some("You profile hot paths and report findings.".into()),
             }
         );
     }
@@ -1546,11 +1573,8 @@ mod tests {
         assert_eq!(
             req,
             ControlRequest::SpawnRole {
-                role: "backend".into(),
+                ask: RoleAsk::role("backend"),
                 placement: Placement::default(),
-                model: None,
-                agent_cli: None,
-                prompt: None,
             }
         );
     }
