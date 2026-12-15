@@ -190,6 +190,13 @@ pub struct Multiplexer {
     /// The turn a paste whose Enter is owed opened: closed if the user takes
     /// the line ([`Multiplexer::withdraw_pasted_turn`]).
     pasted_turn: HashMap<PanelId, input::PastedTurn>,
+    /// Panels whose latest turn holds a task envelope: opened by one, or
+    /// joined by one while it ran. Written only by
+    /// [`Multiplexer::open_turn`], where every panel goes `Working`, so a
+    /// working panel's entry is its current turn's. It says where the turn
+    /// came from, not how its task stands: a panel goes on to finish that
+    /// turn after the task settles.
+    task_turns: HashSet<PanelId>,
     /// The marked sends caucus pasted to claude panels that no Stop has
     /// reported claude took. While one submitted is left, the panel is
     /// working: claude runs it as a turn to come.
@@ -441,6 +448,7 @@ impl Multiplexer {
                 hooked_turns: HashMap::new(),
                 attribution: HashMap::new(),
                 pasted_turn: HashMap::new(),
+                task_turns: HashSet::new(),
                 sends: sends::SendBook::default(),
                 lost_turn_probe: HashMap::new(),
                 main_stranded_last_nudge: None,

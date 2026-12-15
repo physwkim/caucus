@@ -33,6 +33,9 @@ pub struct PanelRecord {
     /// Model override, if any.
     #[serde(default)]
     pub model: Option<String>,
+    /// The label `spawn_role` was given; every relaunch of the lane keeps it.
+    #[serde(default)]
+    pub label: Option<String>,
     /// Position in the panel/focus-cycle order — panels resume in this order.
     pub order_index: usize,
     /// Whether this panel was the main worker. Persisted independently from
@@ -246,6 +249,7 @@ mod tests {
                     role: "main".into(),
                     agent_cli: AgentCli::Claude,
                     model: None,
+                    label: None,
                     order_index: 0,
                     is_main: true,
                     worktree_branch: None,
@@ -259,6 +263,7 @@ mod tests {
                     role: "backend".into(),
                     agent_cli: AgentCli::Codex,
                     model: Some("gpt-5".into()),
+                    label: Some("db-migrations".into()),
                     order_index: 1,
                     is_main: false,
                     worktree_branch: Some("caucus/s1/backend".into()),

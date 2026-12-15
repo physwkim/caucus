@@ -5,7 +5,9 @@ use super::spawn_async::Site;
 use super::*;
 use crate::agent::derive_state::DerivedState;
 use crate::config::hosts::LOCAL_HOST;
-use crate::mcp::protocol::{BroadcastSend, ControlResponse, Placement, SendCondition, SendStatus};
+use crate::mcp::protocol::{
+    BroadcastSend, ControlResponse, Placement, RoleAsk, SendCondition, SendStatus,
+};
 use crate::mcp::{HostSummary, McpError, McpToolSurface, PanelSummary, ReadPanelMode};
 use crate::panel::lifecycle::PanelState;
 use crate::role::spec::AgentCli;
@@ -158,32 +160,19 @@ impl McpToolSurface for Multiplexer {
         })
     }
 
-    fn spawn_role(
-        &mut self,
-        role: &str,
-        placement: Placement,
-        model: Option<&str>,
-        agent_cli: Option<AgentCli>,
-        prompt: Option<&str>,
-    ) -> Result<PanelId, McpError> {
+    fn spawn_role(&mut self, ask: &RoleAsk, placement: Placement) -> Result<PanelId, McpError> {
         // Worktree creation is the slow part (`git worktree add`). The real
         // socket path defers it off the event loop (see
         // [`Multiplexer::begin_spawn_role_worktree`] / `poll_pending_spawns`);
         // this synchronous trait method — kept for direct callers and tests —
         // creates it inline, then shares the same finish path.
         if placement.worktree {
-            self.admit_worktree_spawn(
-                role,
-                placement.host.as_deref(),
-                agent_cli,
-                model,
-                prompt.is_some(),
-            )
-            .map_err(|e| McpError::Tool(format!("spawn_role: {e:#}")))?;
+            self.admit_worktree_spawn(ask, placement.host.as_deref())
+                .map_err(|e| McpError::Tool(format!("spawn_role: {e:#}")))?;
         }
         let worktree = match (placement.worktree, &placement.host) {
             (false, _) => None,
-            (true, None) => Some(self.create_role_worktree(role)?),
+            (true, None) => Some(self.create_role_worktree(&ask.role)?),
             (true, Some(host)) => {
                 return Err(McpError::Tool(format!(
                     "spawn_role: a worktree on host {host} is made only on the control socket's deferred path"
@@ -194,7 +183,7 @@ impl McpToolSurface for Multiplexer {
             host: placement.host,
             worktree,
         };
-        self.finish_spawn_role(role, model, agent_cli, prompt, site)
+        self.finish_spawn_role(ask, site)
     }
 
     fn kill_panel(&mut self, panel: PanelId) -> Result<(), McpError> {
@@ -235,6 +224,7 @@ impl McpToolSurface for Multiplexer {
                 PanelSummary {
                     panel_id: p.id,
                     role: p.role.clone(),
+                    label: manifest.and_then(|m| m.label.clone()),
                     state: state.as_str().to_string(),
                     agent_cli: manifest.map_or(AgentCli::Claude, |m| m.agent_cli),
                     host: p.pty.host().unwrap_or(LOCAL_HOST).to_string(),

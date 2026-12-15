@@ -48,7 +48,7 @@ use thiserror::Error;
 use crate::host::HostLoad;
 use crate::role::spec::AgentCli;
 use crate::session::id::PanelId;
-use protocol::Placement;
+use protocol::{Placement, RoleAsk};
 
 use jsonrpc::ToolDef;
 
@@ -77,6 +77,9 @@ pub enum ReadPanelMode {
 pub struct PanelSummary {
     pub panel_id: PanelId,
     pub role: String,
+    /// The label the panel was spawned with (`spawn_role(label=...)`), which
+    /// tells apart panels of one role; `None` when it was given none.
+    pub label: Option<String>,
     /// Derived state as its canonical `snake_case` name (`working` / `idle` /
     /// `awaiting_selection` / `blocked_*` / `exited`), from
     /// [`crate::agent::derive_state::DerivedState::as_str`].
@@ -166,20 +169,9 @@ pub trait McpToolSurface {
     /// §8.5).
     fn read_panel(&self, panel: PanelId, mode: ReadPanelMode) -> Result<String, McpError>;
 
-    /// Spawn a new panel for `role`. `role` is a free-form label: a known
-    /// preset reuses that preset's tool allowlist and permission mode, any
-    /// other name is an ad-hoc role on the generic `worker` defaults.
-    /// `placement` is where it runs; `model`/`agent_cli` are main worker
-    /// overrides; `prompt`, when set, is the role's system prompt (replacing
-    /// the preset's template) (`docs/design.md` §5, §6).
-    fn spawn_role(
-        &mut self,
-        role: &str,
-        placement: Placement,
-        model: Option<&str>,
-        agent_cli: Option<AgentCli>,
-        prompt: Option<&str>,
-    ) -> Result<PanelId, McpError>;
+    /// Spawn a new panel for `ask` at `placement`
+    /// (`docs/design.md` §5, §6).
+    fn spawn_role(&mut self, ask: &RoleAsk, placement: Placement) -> Result<PanelId, McpError>;
 
     /// Kill a panel; its worktree (if any) is enqueued for cleanup.
     fn kill_panel(&mut self, panel: PanelId) -> Result<(), McpError>;
@@ -411,6 +403,14 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
                         "type": "string",
                         "enum": ["claude", "codex"],
                         "description": "Backend CLI override."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Your own name for this panel, opaque to \
+                                        caucus. It is kept across resume and \
+                                        restart_panel and shown in list_panels, \
+                                        so it tells apart panels of one role. \
+                                        It does not change the role."
                     }
                 },
                 "required": ["role"]

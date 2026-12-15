@@ -627,7 +627,7 @@ mod tests {
     use crate::config::hosts::HostReach;
     use crate::host::e2e::{TestDaemon, test_paths};
     use crate::mcp::McpToolSurface;
-    use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement};
+    use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement, RoleAsk};
     use crate::panel::lifecycle::{Panel, PanelState};
     use crate::pty::{Pty, PtyCommand};
     use crate::role::spec::AgentCli;
@@ -657,14 +657,11 @@ mod tests {
 
     fn spawn_on(mux: &mut Multiplexer, host: &str) -> ControlResponse {
         mux.execute_control(ControlRequest::SpawnRole {
-            role: "reviewer".into(),
+            ask: RoleAsk::role("reviewer"),
             placement: Placement {
                 host: Some(host.into()),
                 worktree: false,
             },
-            model: None,
-            agent_cli: None,
-            prompt: None,
         })
     }
 
@@ -888,7 +885,7 @@ mod tests {
         assert!(mux.panels.is_empty());
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        mux.begin_spawn_role_worktree("reviewer".into(), Some("box".into()), None, None, None, tx);
+        mux.begin_spawn_role_worktree(RoleAsk::role("reviewer"), Some("box".into()), tx);
         refused(answered(&mut mux, rx).await, "spawn_role");
         assert!(mux.panels.is_empty());
         until("its worktree and branch to go", || {
@@ -1103,14 +1100,11 @@ mod tests {
         let (mut mux, mut daemon, _there) = with_host_checkout(&tmp, &host_tmp).await;
 
         let err = error_of(mux.execute_control(ControlRequest::SpawnRole {
-            role: "gated".into(),
+            ask: RoleAsk::role("gated"),
             placement: Placement {
                 host: Some("box".into()),
                 worktree: false,
             },
-            model: None,
-            agent_cli: None,
-            prompt: None,
         }));
         assert!(err.contains("cannot run on a sub-host"), "{err}");
         assert!(mux.panels.is_empty());
@@ -1464,7 +1458,7 @@ mod tests {
         let nothing = (String::new(), false);
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("broken".into(), Some("box".into()), None, None, None, tx);
+        mux.begin_spawn_role_worktree(RoleAsk::role("broken"), Some("box".into()), tx);
         until("the spawn to finish", || {
             mux.poll_pending_spawns();
             mux.pending_spawns.is_empty()
@@ -1478,7 +1472,7 @@ mod tests {
         .await;
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("reviewer".into(), Some("box".into()), None, None, None, tx);
+        mux.begin_spawn_role_worktree(RoleAsk::role("reviewer"), Some("box".into()), tx);
         mux.shutdown();
         let err = error_of(rx.await.unwrap());
         assert!(err.contains("shutting down"), "{err}");
@@ -1675,7 +1669,8 @@ mod tests {
     }
 
     /// A sub-host lane its caucus shut down starts again on resume in its
-    /// old worktree, checked out again on the branch the host kept.
+    /// old worktree, checked out again on the branch the host kept, under
+    /// the label it was spawned with.
     #[tokio::test(flavor = "multi_thread")]
     async fn resume_restarts_a_sub_host_lane_on_its_kept_branch() {
         let tmp = TempDir::new().unwrap();
@@ -1692,6 +1687,7 @@ mod tests {
             .unwrap();
         let (path, branch) = (handle.path.clone(), handle.branch.clone());
         let old = push_remote_lane(&mut gone, "box", Some((path.clone(), branch.clone())));
+        gone.manifests.get_mut(&old).unwrap().label = Some("lane-a".into());
         std::fs::write(path.join("a.txt"), "lane").unwrap();
         git(&path, &["add", "a.txt"]).unwrap();
         git(&path, &["commit", "-q", "-m", "lane work"]).unwrap();
@@ -1717,11 +1713,13 @@ mod tests {
             branch
         );
         assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), sha);
+        assert_eq!(back.manifests[&panel.id].label.as_deref(), Some("lane-a"));
         let recorded = SessionRecord::read(&back.session.root_dir).unwrap();
         assert_eq!(
             recorded.panels[0].worktree_branch.as_deref(),
             Some(branch.as_str())
         );
+        assert_eq!(recorded.panels[0].label.as_deref(), Some("lane-a"));
 
         back.shutdown();
         back.close_hosts().await;
@@ -1855,6 +1853,7 @@ mod tests {
             role: "reviewer".into(),
             agent_cli: AgentCli::Claude,
             model: None,
+            label: None,
             order_index: 3,
             is_main: false,
             worktree_branch: Some("caucus/x/reviewer-1".into()),

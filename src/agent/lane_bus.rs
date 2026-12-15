@@ -32,6 +32,8 @@ pub struct LaneEventRecord {
     pub agent_id: AgentId,
     pub agent_name: String,
     pub role: String,
+    /// The label the panel was spawned with (`spawn_role`'s `label`).
+    pub label: Option<String>,
     /// The event's position in this agent's timeline (`Started` is 0). Per
     /// agent it runs without gaps, so a reader that lost the stream resumes
     /// from the manifest JSON at the next index.

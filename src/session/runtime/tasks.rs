@@ -3189,6 +3189,45 @@ mod tests {
             mux.shutdown();
         }
 
+        /// A panel that reports its task completed and goes on typing until
+        /// its turn ends is finishing the turn its task's envelope opened, so
+        /// main idle beside it is not stranded, though no report of that
+        /// task comes to main. The next turn no envelope opened is the
+        /// panel's own again.
+        #[tokio::test]
+        async fn a_panel_finishing_its_tasks_turn_does_not_strand_main() {
+            let state = |mux: &Multiplexer, id: PanelId| {
+                mux.panels.iter().find(|p| p.id == id).unwrap().state()
+            };
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let main = agent(&mut mux, "main");
+            mux.main_panel_id = Some(main);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            deliver(&mut mux);
+            deliver(&mut mux);
+            assert_eq!(state(&mux, worker), PanelState::Working);
+
+            report(&mut mux, task, worker, Report::Completed, None, Vec::new());
+            deliver(&mut mux);
+            assert_eq!(state(&mux, worker), PanelState::Working);
+            mux.poll_stranded_main();
+            assert!(mux.main_stranded_last_nudge.is_none(), "not stranded");
+            assert_eq!(state(&mux, main), PanelState::Idle);
+
+            stop(&mut mux, worker);
+            assert_eq!(state(&mux, worker), PanelState::Idle);
+            mux.handle_prompt_submit(worker, Some("own".into()), &[], None);
+            assert!(matches!(mux.stop_watching(worker), ControlResponse::Ok));
+            mux.poll_stranded_main();
+            assert!(
+                mux.main_stranded_last_nudge.is_some(),
+                "a turn of its own strands main"
+            );
+            mux.shutdown();
+        }
+
         /// A panel whose role's `tools` leave out Bash, and so cannot run
         /// `caucus task update`, is handed no task unless its role reports
         /// through a tool.

@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use caucus::config::Config;
-use caucus::mcp::protocol::{ControlRequest, ControlResponse, Placement};
+use caucus::mcp::protocol::{ControlRequest, ControlResponse, Placement, RoleAsk};
 use caucus::mcp::{McpToolSurface, ReadPanelMode};
 use caucus::render::Rect;
 use caucus::session::state::Session;
@@ -312,11 +312,8 @@ async fn main_spawns_an_architect_and_three_reviewers() {
     // disambiguated by a per-role counter).
     for role in ["architect", "reviewer", "reviewer", "reviewer"] {
         match mux.execute_control(ControlRequest::SpawnRole {
-            role: role.to_string(),
+            ask: RoleAsk::role(role),
             placement: Placement::default(),
-            model: None,
-            agent_cli: None,
-            prompt: None,
         }) {
             ControlResponse::Spawned { .. } => {}
             ControlResponse::Error { message } => {

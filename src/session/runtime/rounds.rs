@@ -1523,11 +1523,13 @@ impl Multiplexer {
     /// Nothing owes main that panel's result, so without this main sits idle
     /// indefinitely. A `Spawning` panel is not busy: it runs nothing caucus
     /// did not hand it, and a task sent while it boots turns it `Working`.
+    /// A turn a task envelope opened or joined (`task_turns`) was handed to
+    /// the panel, and stays so until it ends, whatever its task's state.
     ///
     /// Stranded ⟺ main exists and is `Idle`, `watches` is empty (a
     /// pending round *is* a wake path), and ≥1 non-main panel is
-    /// `Working`. Fires only while stranded, the shared
-    /// deliverability gate is open (`Multiplexer::main_deliverable`), and at
+    /// `Working` on a turn no task envelope is in. Fires only while stranded,
+    /// the shared deliverability gate is open (`Multiplexer::main_deliverable`), and at
     /// least `STRANDED_NUDGE_COOLDOWN` has passed since the last nudge. The
     /// `main_stranded_last_nudge` latch is cleared the instant main is no longer
     /// stranded, so a fresh stranding re-arms without waiting out the cooldown.
@@ -1537,15 +1539,13 @@ impl Multiplexer {
         };
         // A live watch is itself a wake path; with one armed, main is not
         // stranded — that worker's delivery (or its stall alarm) will re-prompt it.
-        // A panel working on an open task was handed that work, and its report
-        // is the wake path.
         let working: Vec<PanelId> = if self.watches.is_empty() {
             self.panels
                 .iter()
                 .filter(|p| {
                     p.id != main_id
                         && p.state() == PanelState::Working
-                        && !self.tasks.has_running_assigned_to(p.id)
+                        && !self.task_turns.contains(&p.id)
                 })
                 .map(|p| p.id)
                 .collect()

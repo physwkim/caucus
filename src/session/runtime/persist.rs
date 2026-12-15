@@ -42,6 +42,7 @@ impl Multiplexer {
             role: panel.role.clone(),
             agent_cli: manifest.map(|m| m.agent_cli).unwrap_or(AgentCli::Claude),
             model: manifest.and_then(|m| m.model.clone()),
+            label: manifest.and_then(|m| m.label.clone()),
             order_index: idx,
             is_main: self.main_panel_id == Some(panel.id),
             worktree_branch: self.worktree_branches.get(&panel.id).cloned(),
@@ -145,7 +146,7 @@ impl Multiplexer {
 
 #[cfg(test)]
 mod tests {
-    use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement};
+    use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement, RoleAsk};
     use crate::panel::lifecycle::{Panel, PanelState};
     use crate::pty::{Pty, PtyCommand};
     use crate::render::LayoutMode;
@@ -302,14 +303,11 @@ mod tests {
 
         let mut mux = mux(&tmp);
         let resp = mux.execute_control(ControlRequest::SpawnRole {
-            role: "worker".into(),
+            ask: RoleAsk::role("worker"),
             placement: Placement {
                 host: None,
                 worktree: true,
             },
-            model: None,
-            agent_cli: None,
-            prompt: None,
         });
         let panel_id = match resp {
             ControlResponse::Spawned { panel } => panel,
