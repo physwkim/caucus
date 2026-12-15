@@ -738,6 +738,7 @@ impl Multiplexer {
         self.hooked_turns.remove(&panel_id);
         self.attribution.remove(&panel_id);
         self.pasted_turn.remove(&panel_id);
+        self.task_turns.remove(&panel_id);
         self.sends.forget(panel_id);
         self.lost_turn_probe.remove(&panel_id);
 

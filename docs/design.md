@@ -2629,8 +2629,11 @@ problem"으로 보여 주므로, 보고는 main의 턴이 끝나 idle이 된 뒤
 맡긴 패널 자신의 blocking `SendMessage`가 그 status로 답을 받았으면 그것이 보고다. 답(blocking 답, pull
 답)에 실린 보고는 그 답 줄이 실제로 쓰였을 때만 표시된다 — 제어 서버가 `ControlJob::written`으로
 알린다. 쓰였는지 모르는 동안에는 표시도 envelope도 없고 다른 답도 그 보고를 가져가지 않는다. 쓰이지 않았으면(읽는 쪽이 이미 끊김) 보고는 빚으로 남아 다음 경로로 간다. 사용자가 맡긴 Task는 이벤트로만 알린다. `collect_workers`는 아직 정착하지 않은, main이 맡긴
-Task를 `task(s) still running`으로 함께 보여 준다. 정착하지 않은 Task를 맡은 패널이 `Working`이면 main은
-stranded가 아니다(§7.6의 nudge 대상에서 빠진다) — 그 보고가 깨우는 경로다.
+Task를 `task(s) still running`으로 함께 보여 준다. Task envelope이 열었거나 돌던 중에 들어간 턴을 도는
+패널은 main을 stranded로 만들지 않는다(§7.6의 nudge 대상에서 빠진다): 그 일은 caucus가 준 것이다. 판정은
+턴이 어디서 왔는지로 하고 Task의 지금 상태로 하지 않는다 — Task를 completed로 보고하고 턴이 끝날 때까지 몇
+초 더 쓰는 패널은 그 턴을 마무리하는 중이다. 턴이 열리는 단 한 곳(`open_turn`)이 그것을 적는다
+(`task_turns`).
 
 **main의 MCP 도구.** `delegate(panel, text)`, `task_reply(task, text)`, `task_cancel(task)`,
 `task_get(task)`, `task_list(state?, panel?)`. `decode_tool`이 각각을 A2A 호출(SendMessage, SendMessage
