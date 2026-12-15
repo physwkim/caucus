@@ -204,7 +204,6 @@ impl AgentManifest {
         self.turn_ended_between(mark, self.mark())
     }
 
-    /// Whether a turn ended at or after `from` and before `to`.
     pub fn turn_ended_between(&self, from: TurnMark, to: TurnMark) -> bool {
         self.lane_events
             .get(from.0..to.0)
