@@ -666,7 +666,7 @@ impl Multiplexer {
         self.checked_branch_tips.remove(&panel_id);
         self.compose_since.remove(&panel_id);
         self.hooked_turns.remove(&panel_id);
-        self.unattributed.remove(&panel_id);
+        self.untracked.remove(&panel_id);
         self.pasted_turn.remove(&panel_id);
         self.sends.forget(panel_id);
         self.lost_turn_probe.remove(&panel_id);

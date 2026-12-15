@@ -1131,7 +1131,12 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   수명 동안 꼭 한 번 — 그 패널의 타임라인에 lane event(`HooksUnattributed`)로, main에
   notice로 — 알린다(`Multiplexer::owner_of`): "claude in panel <id> sends hook signals
   caucus cannot attribute: Claude Code 2.1.246 or later is needed. Its turns are not
-  tracked; a round with it ends at its fallback." 뒤의 신호는 알리지 않고 drop한다.
+  tracked; a round with it ends at its fallback." 그 패널은 그때부터 추적되지 않는다
+  (`SignalOwner::Untracked`): 그런 claude는 자식에게도 `CLAUDE_PID`를 주지 않아 그것이
+  띄운 claude가 `no_claude`로 읽히므로, `Panel`로 판정되는 신호든 env 없는 신호든 그
+  패널의 신호는 모두 알리지 않고 drop한다 — 대화 id를 옮기거나 턴을 끝내지 못한다.
+  패널 자신의 claude는 뜨면서 `SessionStart`를 보내고, 다른 claude는 턴 안에서만 띄울
+  수 있으므로 그 표시가 먼저 온다.
 - **Screen 모드는 claude가 아닌 CLI(codex)뿐이다.** 턴은 화면이 정하고, Stop은
   메시지만 알린다: 대화를 적지 않은 codex notify만 센다. 그 밖의 신호(lifecycle
   포함)는 버리고, watch는 화면 캡처로 결과를 읽는다.
