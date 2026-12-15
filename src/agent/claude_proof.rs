@@ -177,11 +177,14 @@ fn probe_claude_version() -> Result<(), String> {
 /// Whether `claude --version`'s answer names a Claude Code that sets
 /// `CLAUDE_PID`.
 fn claude_sets_pid(answer: &str) -> Result<(), String> {
-    let version: Option<Vec<u32>> = answer
-        .split_whitespace()
-        .next()
-        .map(|v| v.split('.').map(|n| n.parse().ok()).collect())
-        .and_then(|v: Option<Vec<u32>>| v.filter(|v| v.len() == 3));
+    let version = answer.split_whitespace().find_map(|word| {
+        let release = word.split('-').next()?;
+        let parts: Vec<u32> = release
+            .split('.')
+            .map(|n| n.parse().ok())
+            .collect::<Option<_>>()?;
+        (parts.len() == 3).then_some(parts)
+    });
     let since = CLAUDE_PID_SINCE.map(|n| n.to_string()).join(".");
     match version {
         Some(v) if v.as_slice() >= CLAUDE_PID_SINCE.as_slice() => Ok(()),
@@ -206,7 +209,8 @@ fn claude_version() -> Result<String, String> {
     let deadline = Instant::now() + VERSION_PROBE_LIMIT;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => return Err(format!("claude --version failed: {status}")),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -257,7 +261,10 @@ mod tests {
             ("2.1.246 (Claude Code)\n", true),
             ("2.1.334 (Claude Code)", true),
             ("2.2.0", true),
+            ("2.1.300-rc.1 (Claude Code)", true),
+            ("Update available!\n2.1.250 (Claude Code)", true),
             ("2.1.245 (Claude Code)", false),
+            ("2.1.245-beta.2", false),
             ("1.9.999", false),
             ("Claude Code", false),
             ("", false),
