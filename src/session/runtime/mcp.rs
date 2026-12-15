@@ -3002,15 +3002,34 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A Hook-mode panel's command ends only by its own claude's hook: a
-    /// nested claude's `PostCompact` leaves it running. One that cannot tell
-    /// whose it is leaves the panel untracked, so not even its own then ends
-    /// it.
+    /// A proven Hook-mode panel's command ends only by its own claude's
+    /// hook: a `PostCompact` that does not prove it, a nested claude's or one
+    /// that cannot tell, leaves it running.
     #[tokio::test]
     async fn a_command_ends_only_by_its_own_claudes_hook() {
         use crate::signal::{HookClaude, SignalEvent, StartedBy};
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        let mut compact = send(&mut mux, id, "/compact", true);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(compact.try_recv(), Ok(ControlResponse::Ok));
+        mux.enters_written(id);
+
+        let session = mux.session.id;
+        let compacted = |claude| {
+            let mut signal = crate::signal::LifecycleSignal::now(
+                session,
+                id,
+                crate::signal::LifecycleKind::PostCompact {
+                    trigger: crate::signal::CompactTrigger::Manual,
+                },
+                serde_json::Value::Null,
+            );
+            signal.claude = claude;
+            SignalEvent::Lifecycle(signal)
+        };
         let nested = HookClaude {
             pid: 200,
             started_by: Some(StartedBy::Claude(1)),
@@ -3019,32 +3038,12 @@ mod tests {
             pid: 300,
             started_by: None,
         };
-        for (first, own_ends) in [(Some(nested), true), (Some(untold), false), (None, false)] {
-            let id = hooked_worker(&mut mux);
-            let mut compact = send(&mut mux, id, "/compact", true);
-            enters_due(&mut mux);
-            mux.poll_pending_submits();
-            assert_eq!(compact.try_recv(), Ok(ControlResponse::Ok));
-            mux.enters_written(id);
-            let session = mux.session.id;
-            let compacted = |claude| {
-                let mut signal = crate::signal::LifecycleSignal::now(
-                    session,
-                    id,
-                    crate::signal::LifecycleKind::PostCompact {
-                        trigger: crate::signal::CompactTrigger::Manual,
-                    },
-                    serde_json::Value::Null,
-                );
-                signal.claude = claude;
-                SignalEvent::Lifecycle(signal)
-            };
-
-            mux.ingest_signal(compacted(first), None, None);
-            assert!(mux.command_of(id).is_some(), "{first:?}");
-            mux.ingest_signal(compacted(Some(HookClaude::own())), None, None);
-            assert_eq!(mux.command_of(id).is_none(), own_ends, "{first:?}");
+        for claude in [Some(nested), Some(untold), None] {
+            mux.ingest_signal(compacted(claude), None, None);
+            assert!(mux.command_of(id).is_some(), "{claude:?}");
         }
+        mux.ingest_signal(compacted(Some(HookClaude::own())), None, None);
+        assert!(mux.command_of(id).is_none());
         mux.shutdown();
     }
 

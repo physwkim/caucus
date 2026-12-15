@@ -46,10 +46,37 @@ pub(super) enum SignalOwner {
     /// codex panel it is codex's notify when it names no conversation
     /// ([`Multiplexer::turn_claim`]).
     Unproven,
-    /// Any signal on a claude panel once one could not be attributed: its
-    /// own claude gives its hooks no `CLAUDE_PID`, so a claude it starts
-    /// reads as born from none. Dropped ([`Multiplexer::owner_of`]).
+    /// Any signal on a claude panel left [`Attribution::Untracked`].
+    /// Dropped.
     Untracked,
+}
+
+/// Whether a claude panel's hook signals can be told its own, decided once
+/// by its first signal that is not a nested claude's and kept for the
+/// panel's life.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Attribution {
+    /// No deciding signal yet.
+    #[default]
+    Unknown,
+    /// Its own claude proved itself: a later unproven signal is a claude it
+    /// started whose hook could not tell, and only that signal is dropped.
+    Proven,
+    /// Its first signal could not be attributed. Its own claude gives no
+    /// `CLAUDE_PID` to what it starts, so a claude it starts reads as born
+    /// from none: every signal is dropped.
+    Untracked,
+}
+
+impl Attribution {
+    /// The state once a signal judged `owner` comes.
+    fn after(self, owner: SignalOwner) -> Self {
+        match (self, owner) {
+            (Self::Unknown, SignalOwner::Panel) => Self::Proven,
+            (Self::Unknown, SignalOwner::Unproven) => Self::Untracked,
+            (state, _) => state,
+        }
+    }
 }
 
 /// What caucus tells, once, of a claude panel whose hook signals it cannot
@@ -84,18 +111,18 @@ impl Multiplexer {
         }
     }
 
-    /// [`Self::signal_owner`] on a panel still tracked. A claude panel's
-    /// first signal that cannot be attributed leaves it untracked for life,
-    /// told once on its timeline and to the main worker. Its own claude
-    /// posts its `SessionStart` as it starts, before any turn in which it
-    /// could start another.
+    /// [`Self::signal_owner`], moving a claude panel's [`Attribution`].
+    /// Its own claude posts its `SessionStart` as it starts, before any turn
+    /// in which it could start another, so that signal decides it. Left
+    /// untracked, it is told once on its timeline and to the main worker.
     pub(super) fn owner_of(&mut self, panel: PanelId, claude: Option<HookClaude>) -> SignalOwner {
-        if self.untracked.contains(&panel) {
-            return SignalOwner::Untracked;
-        }
         let owner = self.signal_owner(panel, claude);
-        if owner == SignalOwner::Unproven && self.hook_mode(panel) {
-            self.untracked.insert(panel);
+        if !self.hook_mode(panel) {
+            return owner;
+        }
+        let was = self.attribution.get(&panel).copied().unwrap_or_default();
+        let now = was.after(owner);
+        if now == Attribution::Untracked && was != now {
             let body = unattributed(panel);
             warn!(%panel, "{body}");
             if let Some(mf) = self.manifests.get_mut(&panel)
@@ -105,9 +132,17 @@ impl Multiplexer {
                 warn!(%panel, error = %err, "manifest write failed");
             }
             self.enqueue_notice(super::rounds::PanelNotice::Unattributed { panel });
-            return SignalOwner::Untracked;
         }
-        owner
+        self.attribution.insert(panel, now);
+        match now {
+            Attribution::Untracked => SignalOwner::Untracked,
+            Attribution::Unknown | Attribution::Proven => owner,
+        }
+    }
+
+    /// Whether `panel` was left [`Attribution::Untracked`].
+    fn untracked(&self, panel: PanelId) -> bool {
+        self.attribution.get(&panel) == Some(&Attribution::Untracked)
     }
 
     /// What `signal` is to its panel (`docs/design.md` §7.10). On a claude
@@ -177,7 +212,7 @@ impl Multiplexer {
         else {
             return;
         };
-        if self.untracked.contains(&panel_id) {
+        if self.untracked(panel_id) {
             debug!(panel = %panel_id, "unbound signal of an untracked panel; dropped");
             return;
         }
@@ -571,14 +606,15 @@ mod tests {
     }
 
     /// An old claude gives its hooks no `CLAUDE_PID`, so a claude it starts
-    /// reads as born from none, as the panel's own would. Its own
-    /// `SessionStart`, posted as it starts and so before any turn that could
-    /// start another, leaves the panel untracked: no later signal moves its
-    /// conversation or ends its turn, not a nested claude's `/clear` or Stop,
-    /// not its own Stop, and not an env-less Stop naming its conversation.
-    /// On a panel not yet left untracked the nested `/clear` would move it.
+    /// reads as born from none, as the panel's own would. On a panel never
+    /// proven, its own `SessionStart`, posted as it starts and so before any
+    /// turn that could start another, leaves it untracked: no later signal
+    /// moves its conversation or ends its turn, not a nested claude's
+    /// `/clear` or Stop, not its own Stop, and not an env-less Stop naming
+    /// its conversation. On a panel not yet decided the nested `/clear`
+    /// would move it.
     #[tokio::test]
-    async fn an_untracked_panel_counts_no_later_signal() {
+    async fn a_never_proven_panel_is_untracked_by_its_first_signal() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let nested = Some(HookClaude {
@@ -623,6 +659,36 @@ mod tests {
             "{:?}",
             mux.manifests[&panel].lane_events
         );
+        mux.shutdown();
+    }
+
+    /// A panel whose own claude proved itself stays tracked when a claude it
+    /// started posts a signal that cannot be attributed, one in a sandbox
+    /// whose birth cannot be read: only that signal is dropped, untold, and
+    /// the panel's own Stop still ends its turn.
+    #[tokio::test]
+    async fn a_proven_panel_survives_an_unattributable_nested_signal() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = panel_with_known_id(&mut mux, "conv-main");
+        mux.main_panel_id = Some(main);
+        let panel = panel_with_known_id(&mut mux, "conv-1");
+        let (own, _) = claudes();
+        let sandboxed = Some(HookClaude {
+            pid: 300,
+            started_by: None,
+        });
+
+        mux.ingest_signal(env_start(&mux, panel, own, "startup", "conv-1"), None, None);
+        let payload = serde_json::json!({ "session_id": "conv-n" });
+        mux.ingest_signal(env_stop(&mux, panel, sandboxed, payload), None, None);
+        assert_eq!(state_of(&mux, panel), PanelState::Working);
+        assert!(mux.take_main_notice_texts().is_empty());
+
+        let payload = serde_json::json!({ "session_id": "conv-1" });
+        mux.ingest_signal(env_stop(&mux, panel, own, payload), None, None);
+        assert_eq!(state_of(&mux, panel), PanelState::Idle);
+        assert!(mux.take_main_notice_texts().is_empty());
         mux.shutdown();
     }
 
@@ -947,8 +1013,8 @@ mod tests {
     /// codex's notify names no conversation. A nested claude's, proven so,
     /// and on a codex panel a foreign one, unproven and naming another
     /// conversation, are dropped: no turn end, no message. On a claude panel
-    /// an unproven one leaves the panel untracked
-    /// (`an_untracked_panel_counts_no_later_signal`).
+    /// an unproven one as its first leaves the panel untracked
+    /// (`a_never_proven_panel_is_untracked_by_its_first_signal`).
     #[tokio::test]
     async fn each_panel_counts_only_its_own_turn_signal() {
         use crate::agent::manifest::record_prompt_delivered;

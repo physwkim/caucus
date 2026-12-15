@@ -182,10 +182,10 @@ pub struct Multiplexer {
     claude_dir: Option<PathBuf>,
     /// The `prompt_id` a Hook-mode panel's submits last carried.
     hooked_turns: HashMap<PanelId, String>,
-    /// Claude panels whose own claude posted a hook signal caucus cannot
-    /// attribute: no hook signal counts for them any more
-    /// ([`Multiplexer::owner_of`]).
-    untracked: HashSet<PanelId>,
+    /// What each claude panel's first deciding hook signal made of its
+    /// attribution ([`Multiplexer::owner_of`]); absent is
+    /// [`unbound::Attribution::Unknown`].
+    attribution: HashMap<PanelId, unbound::Attribution>,
     /// The turn a paste whose Enter is owed opened: closed if the user takes
     /// the line ([`Multiplexer::withdraw_pasted_turn`]).
     pasted_turn: HashMap<PanelId, input::PastedTurn>,
@@ -438,7 +438,7 @@ impl Multiplexer {
                 auto_answered: HashMap::new(),
                 claude_dir: crate::hook::home_claude_dir(),
                 hooked_turns: HashMap::new(),
-                untracked: HashSet::new(),
+                attribution: HashMap::new(),
                 pasted_turn: HashMap::new(),
                 sends: sends::SendBook::default(),
                 lost_turn_probe: HashMap::new(),

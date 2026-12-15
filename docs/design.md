@@ -1135,18 +1135,22 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   패널과 `unrestored` 중 한 곳에만 있고, 패널을 내리지 못하면 모두 그대로 두고 다음
   tick에 다시 시도한다. claude 패널은 `Panel`로 판정된 신호(턴·제출·lifecycle)만 세고
   나머지는 모두 drop한다.
-- **귀속할 수 없는 신호는 한 번 알린다.** hook에 `CLAUDE_PID`를 주지 않는 claude
-  (2.1.246 이전)나 태생 env를 읽지 못하는 OS에서는 claude 패널 자신의 신호도
-  `Unproven`이라 drop된다. 그런 신호가 claude 패널을 처음 이름하면 caucus는 패널의
-  수명 동안 꼭 한 번 — 그 패널의 타임라인에 lane event(`HooksUnattributed`)로, main에
-  notice로 — 알린다(`Multiplexer::owner_of`): "claude in panel <id> sends hook signals
-  caucus cannot attribute: Claude Code 2.1.246 or later is needed. Its turns are not
-  tracked; a round with it ends at its fallback." 그 패널은 그때부터 추적되지 않는다
-  (`SignalOwner::Untracked`): 그런 claude는 자식에게도 `CLAUDE_PID`를 주지 않아 그것이
-  띄운 claude가 `no_claude`로 읽히므로, `Panel`로 판정되는 신호든 env 없는 신호든 그
-  패널의 신호는 모두 알리지 않고 drop한다 — 대화 id를 옮기거나 턴을 끝내지 못한다.
-  패널 자신의 claude는 뜨면서 `SessionStart`를 보내고, 다른 claude는 턴 안에서만 띄울
-  수 있으므로 그 표시가 먼저 온다.
+- **패널의 귀속은 첫 신호가 한 번 정한다.** claude 패널마다 귀속 상태
+  (`Attribution`: `Unknown` → `Proven` | `Untracked`)가 있고, 중첩 claude의 것이 아닌
+  첫 신호가 정한 뒤로 바뀌지 않는다(`Multiplexer::owner_of`). 패널 자신의 claude는
+  뜨면서 `SessionStart`를 보내고 다른 claude는 턴 안에서만 띄울 수 있으므로 그 신호가
+  먼저 와서 정한다.
+  - `Panel`이면 `Proven`: 그 뒤의 `Unproven` 신호는 패널의 claude가 띄운 claude(태생
+    env를 읽을 수 없는 sandbox 안 등)의 것이라 그 신호만 알리지 않고 drop한다.
+  - `Unproven`이면 `Untracked`: hook에 `CLAUDE_PID`를 주지 않는 claude(2.1.246 이전)나
+    태생 env를 읽지 못하는 환경이다. 그런 패널에서는 패널 자신의 신호와 그것이 띄운
+    claude의 신호를 가를 수 없다 — 옛 claude는 자식에게도 `CLAUDE_PID`를 주지 않아 그것이
+    띄운 claude가 `no_claude`로 읽힌다 — 그래서 `Panel`로 판정되는 신호든 env 없는
+    신호든 그 패널의 신호는 모두 drop하고(`SignalOwner::Untracked`), 대화 id를 옮기거나
+    턴을 끝내지 못한다. caucus는 이를 패널의 수명 동안 꼭 한 번 — 그 패널의 타임라인에
+    lane event(`HooksUnattributed`)로, main에 notice로 — 알린다: "claude in panel <id>
+    sends hook signals caucus cannot attribute: Claude Code 2.1.246 or later is needed.
+    Its turns are not tracked; a round with it ends at its fallback."
 - **Screen 모드는 claude가 아닌 CLI(codex)뿐이다.** 턴은 화면이 정하고, Stop은
   메시지만 알린다: 대화를 적지 않은 codex notify만 센다. 그 밖의 신호(lifecycle
   포함)는 버리고, watch는 화면 캡처로 결과를 읽는다.
