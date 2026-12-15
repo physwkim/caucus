@@ -445,9 +445,9 @@ fn require_tty() -> Result<()> {
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 /// Build the [`Multiplexer`] (with its socket servers), prove this machine's
-/// claude when `starts_claude` says the launch starts one, then take the
-/// terminal over: the proof waits on the plain screen, where Ctrl-C still
-/// stops caucus. Shared by the fresh-launch and resume paths.
+/// claude, then take the terminal over. A launch that starts a claude waits
+/// for the proof on the plain screen, where Ctrl-C still stops caucus; any
+/// other proves it off the loop. Shared by the fresh-launch and resume paths.
 fn setup(
     config: Config,
     session: Session,
@@ -469,6 +469,8 @@ fn setup(
     if starts_claude(&mux) {
         eprintln!("checking claude …");
         mux.prove_claude();
+    } else {
+        mux.prove_claude_in_background();
     }
     let guard = TerminalGuard::enter(mouse)?;
     let mut terminal =

@@ -802,6 +802,12 @@ impl Multiplexer {
         self.claude = crate::agent::claude_proof::ClaudeProof::prove();
     }
 
+    /// Prove this machine's claude off the loop, for a launch that starts
+    /// none here: a claude asked for before it ends is told to retry.
+    pub(crate) fn prove_claude_in_background(&mut self) {
+        self.claude = crate::agent::claude_proof::ClaudeProof::prove_in_background();
+    }
+
     /// On a resume, before anything is restored: whether every claude
     /// `record` brings back on this machine can start. A sub-host's are
     /// checked when its host connects ([`Multiplexer::poll_host_restores`]).
