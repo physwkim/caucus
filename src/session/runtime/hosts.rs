@@ -941,6 +941,74 @@ mod tests {
         daemon.stop().await;
     }
 
+    /// A restart on a sub-host that fails right away, before its host is
+    /// asked, after the old panel is down, keeps the lane in the session
+    /// record for the next resume, as one its host refuses does, and its
+    /// tasks close as "could not be restarted".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sub_host_restart_that_fails_right_away_keeps_its_lane() {
+        use crate::a2a::model::{Message, Part, Role, TaskState};
+        use crate::a2a::store::Principal;
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".caucus")).unwrap();
+        std::fs::write(
+            tmp.path().join(".caucus").join("roles.toml"),
+            "[roles.reviewer]\n\
+             description = \"missing template\"\n\
+             allowed_tools = [\"Read\"]\n\
+             permission_mode = \"default\"\n\
+             system_prompt_template = \"roles/intentionally-missing.md\"\n",
+        )
+        .unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let paths = test_paths(&host_tmp);
+        let mut daemon = TestDaemon::start(&paths).await;
+        let mut mux = mux(&tmp);
+        mux.connect_host(socket_host("box", paths.control_sock.clone()));
+        until("box to connect", || mux.remote_target("box").is_ok()).await;
+        let old = push_remote_panel(&mut mux, "box");
+        let message = Message {
+            message_id: "m-1".into(),
+            context_id: None,
+            task_id: None,
+            role: Role::User,
+            parts: vec![Part::text("do it")],
+            metadata: None,
+            extensions: Vec::new(),
+            reference_task_ids: Vec::new(),
+        };
+        let delta = mux
+            .tasks
+            .create(
+                old,
+                "reviewer-1",
+                Principal::User,
+                message,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let task = delta.task_id.to_string();
+        mux.apply_task_delta(delta);
+        let lane = mux.panel_record(old).unwrap();
+
+        let err = format!("{:#}", mux.restart_panel(old).unwrap_err());
+        assert!(err.contains("intentionally-missing"), "{err}");
+        assert!(mux.panels.is_empty());
+        assert!(mux.hosts.spawning.is_empty());
+        let kept = SessionRecord::read(&mux.session.root_dir).unwrap();
+        assert_eq!(kept.panels.len(), 1);
+        assert_eq!(kept.panels[0].agent_id, lane.agent_id);
+        assert_eq!(kept.panels[0].host.as_deref(), Some("box"));
+        let closed = mux.tasks.get(&task).unwrap();
+        assert_eq!(closed.state, TaskState::Failed);
+        let told = serde_json::to_string(&closed.task.status).unwrap();
+        assert!(told.contains("could not be restarted"), "{told}");
+
+        mux.shutdown();
+        mux.close_hosts().await;
+        daemon.stop().await;
+    }
+
     /// A claude older than the first to set `CLAUDE_PID` for its hooks is
     /// started like any other, in Hook mode: nothing runs it to judge it.
     #[tokio::test(flavor = "multi_thread")]

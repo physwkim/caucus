@@ -34,8 +34,6 @@ struct SpawnPanelOpts<'a> {
     /// caucus MCP server registration — set only for the main worker panel, so
     /// it can drive the sub-agents. `None` for every sub-agent panel.
     caucus_mcp: Option<CaucusMcp>,
-    /// The `hosts.toml` sub-host the panel runs on; `None` runs it here.
-    host: Option<OnHost>,
 }
 
 /// The worktree a [`Multiplexer::detach_panel`] left behind, for the caller to
@@ -112,17 +110,19 @@ impl Multiplexer {
         model: Option<String>,
         worktree_path: Option<PathBuf>,
     ) -> Result<PanelId> {
-        let id = self.spawn_panel_inner(SpawnPanelOpts {
-            role,
-            agent_cli,
-            model,
-            worktree_path,
-            worktree_branch: None,
-            resume_session_id: None,
-            inline_prompt: None,
-            caucus_mcp: None,
-            host: None,
-        })?;
+        let id = self.spawn_panel_inner(
+            SpawnPanelOpts {
+                role,
+                agent_cli,
+                model,
+                worktree_path,
+                worktree_branch: None,
+                resume_session_id: None,
+                inline_prompt: None,
+                caucus_mcp: None,
+            },
+            None,
+        )?;
         self.persist_record();
         Ok(id)
     }
@@ -163,17 +163,19 @@ impl Multiplexer {
             caucus_bin: caucus_bin.to_path_buf(),
             control_sock: self.control_sock_path.clone(),
         };
-        let id = self.spawn_panel_inner(SpawnPanelOpts {
-            role,
-            agent_cli,
-            model: None,
-            worktree_path: None,
-            worktree_branch: None,
-            resume_session_id,
-            inline_prompt: None,
-            caucus_mcp: Some(caucus_mcp),
-            host: None,
-        })?;
+        let id = self.spawn_panel_inner(
+            SpawnPanelOpts {
+                role,
+                agent_cli,
+                model: None,
+                worktree_path: None,
+                worktree_branch: None,
+                resume_session_id,
+                inline_prompt: None,
+                caucus_mcp: Some(caucus_mcp),
+            },
+            None,
+        )?;
         // The main worker panel is caucus's round-delivery target.
         self.main_panel_id = Some(id);
         Ok(id)
@@ -202,22 +204,51 @@ impl Multiplexer {
         inline_prompt: Option<String>,
         host: Option<OnHost>,
     ) -> Result<PanelId> {
-        self.spawn_panel_inner(SpawnPanelOpts {
-            role,
-            agent_cli,
-            model,
-            worktree_path,
-            worktree_branch,
-            resume_session_id,
-            inline_prompt,
-            caucus_mcp: None,
+        self.spawn_panel_inner(
+            SpawnPanelOpts {
+                role,
+                agent_cli,
+                model,
+                worktree_path,
+                worktree_branch,
+                resume_session_id,
+                inline_prompt,
+                caucus_mcp: None,
+            },
             host,
-        })
+        )
     }
 
-    /// Shared spawn path. `caucus_mcp` is set only for the main worker panel;
-    /// `worktree_branch` / `resume_session_id` only on the resume path.
-    fn spawn_panel_inner(&mut self, opts: SpawnPanelOpts<'_>) -> Result<PanelId> {
+    /// Shared spawn path, on `host` when given. A sub-host spawn's kind is
+    /// settled here whatever comes of it: a started panel's waits on its
+    /// host's answer ([`Self::settle_host_spawn`]), and one that failed
+    /// before reaching its host keeps the lane it carried on, as one undone
+    /// after does ([`Self::keep_lane`]).
+    fn spawn_panel_inner(
+        &mut self,
+        opts: SpawnPanelOpts<'_>,
+        host: Option<OnHost>,
+    ) -> Result<PanelId> {
+        let started = self.start_panel(opts, host.as_ref().map(|on| on.name.as_str()));
+        match (started, host) {
+            (Ok(panel), Some(on)) => {
+                self.hosts.spawning.insert(panel, HostSpawn::new(on.kind));
+                Ok(panel)
+            }
+            (Err(err), Some(on)) => {
+                if self.keep_lane(on.kind) {
+                    self.persist_record();
+                }
+                Err(err)
+            }
+            (started, None) => started,
+        }
+    }
+
+    /// [`Self::spawn_panel_inner`]'s panel. `caucus_mcp` is set only for the
+    /// main worker panel; `worktree_branch` / `resume_session_id` only on the
+    /// resume path.
+    fn start_panel(&mut self, opts: SpawnPanelOpts<'_>, host: Option<&str>) -> Result<PanelId> {
         let SpawnPanelOpts {
             role,
             agent_cli,
@@ -227,16 +258,12 @@ impl Multiplexer {
             resume_session_id,
             inline_prompt,
             caucus_mcp,
-            host,
         } = opts;
 
         // A sub-host panel runs in the host's checkout (or a worktree made
         // there) and reaches the signal socket, session dir and caucus binary
         // of that host's daemon.
-        let remote = host
-            .as_ref()
-            .map(|on| self.remote_target(&on.name))
-            .transpose()?;
+        let remote = host.map(|name| self.remote_target(name)).transpose()?;
 
         // `role` is a free-form label (`docs/design.md` §6): a known preset
         // reuses its spec (tool allowlist + permission mode), any other name is
@@ -370,11 +397,6 @@ impl Multiplexer {
             .clone()
             .map(|path| LaneEvent::now(LaneEventKind::WorktreeCreated { path }));
         self.install_panel(panel, mf, worktree_branch);
-        if let Some(on) = host {
-            self.hosts
-                .spawning
-                .insert(panel_id, HostSpawn::new(on.kind));
-        }
         if let Some(mf) = self.manifests.get_mut(&panel_id)
             && let Err(err) = manifest::write(mf, &self.session.root_dir, created)
         {
@@ -599,8 +621,9 @@ impl Multiplexer {
         {
             anyhow::bail!("cannot start claude for role '{role}': {why}");
         }
-        // The lane as recorded now: a host that refuses the replacement
-        // leaves it for the next resume.
+        // The lane as recorded now: a replacement that does not start on
+        // its host, refused there or failing before, leaves it for the next
+        // resume.
         let on_host = match host {
             Some(name) => {
                 let lane = self

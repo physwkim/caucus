@@ -192,9 +192,7 @@ impl Multiplexer {
             Undo::Unanswered(why) => (false, why),
         };
         let (tool, fate) = spawn.kind.told(&host, &why);
-        let lane = spawn.kind.into_lane();
-        let keeps_branch = lane.is_some() || !refused;
-        self.hosts.unrestored.extend(lane);
+        let keeps_branch = self.keep_lane(spawn.kind) || !refused;
         warn!(%panel, %host, %why, "sub-host spawn undone");
         self.persist_record();
         if keeps_branch {
@@ -218,6 +216,17 @@ impl Multiplexer {
             )));
         }
         true
+    }
+
+    /// Keep for the next resume, in [`Hosts::unrestored`](super::hosts::Hosts),
+    /// the lane a sub-host spawn of `kind` carried on that did not start:
+    /// its host refused or never answered it, or it failed before reaching
+    /// its host. Whether there was one; the caller persists.
+    pub(super) fn keep_lane(&mut self, kind: SpawnKind) -> bool {
+        let lane = kind.into_lane();
+        let kept = lane.is_some();
+        self.hosts.unrestored.extend(lane);
+        kept
     }
 
     /// Answer every call still waiting on a sub-host's spawn, on shutdown.
