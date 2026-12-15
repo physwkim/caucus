@@ -900,6 +900,56 @@ mod tests {
         daemon.stop().await;
     }
 
+    /// A host links while its daemon still proves its claude: a claude is
+    /// refused there at once meanwhile, and starts once the verdict is told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_links_before_its_claude_is_proven() {
+        use crate::agent::claude_proof::ClaudeProof;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PROVEN: AtomicBool = AtomicBool::new(false);
+        fn slow() -> ClaudeProof {
+            while !PROVEN.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ClaudeProof::passed()
+        }
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let there = host_tmp.path().join("checkout");
+        init_repo(tmp.path());
+        init_repo(&there);
+        let paths = test_paths(&host_tmp);
+        let mut daemon = TestDaemon::launch(&paths, slow).await;
+        let mut mux = mux(&tmp);
+        mux.connect_host(HostConfig {
+            dir: there.clone(),
+            ..socket_host("box", paths.control_sock.clone())
+        });
+        until("box to connect", || mux.remote_target("box").is_ok()).await;
+        let checking = Err(crate::host::daemon::STILL_CHECKING.to_owned());
+        assert_eq!(
+            mux.remote_target("box").unwrap().info.claude_proof,
+            checking
+        );
+
+        let (tx, mut rx) = oneshot::channel();
+        mux.begin_spawn_role_worktree("reviewer".into(), Some("box".into()), None, None, None, tx);
+        let refused = error_of(rx.try_recv().expect("refused at once"));
+        assert!(refused.contains("still checking claude"), "{refused}");
+        assert_eq!(lanes_in(&there), (String::new(), false));
+
+        PROVEN.store(true, Ordering::SeqCst);
+        until("the verdict to be told", || {
+            mux.remote_target("box").unwrap().info.claude_proof.is_ok()
+        })
+        .await;
+        mux.admit_worktree_spawn("reviewer", Some("box"), None, None, false)
+            .unwrap();
+        mux.shutdown();
+        mux.close_hosts().await;
+        daemon.stop().await;
+    }
+
     /// A panel spawned on a sub-host names that host from its manifest's
     /// first write: the lane events it publishes and the manifest on disk.
     /// Spawning needs a real agent CLI; the test is skipped when none is on

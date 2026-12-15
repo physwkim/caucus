@@ -33,7 +33,41 @@ impl TestDaemon {
         Self::proving(paths, ClaudeProof::passed).await
     }
 
+    /// A daemon that has proven its claude by `prove`, so a link's welcome
+    /// carries the verdict.
     pub(crate) async fn proving(paths: &HostPaths, prove: fn() -> ClaudeProof) -> Self {
+        let daemon = Self::launch(paths, prove).await;
+        let stream = UnixStream::connect(&paths.control_sock).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let hello = ClientFrame::Hello {
+            proto: PROTO_VERSION,
+            session: SessionId::new(),
+            host: "proof-probe".into(),
+        };
+        write.write_all(encode(&hello).as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        let known = async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                match serde_json::from_str(&line).unwrap() {
+                    DaemonFrame::Welcome(info)
+                        if info.claude_proof != Err(daemon::STILL_CHECKING.into()) =>
+                    {
+                        return;
+                    }
+                    DaemonFrame::ClaudeProof { .. } => return,
+                    _ => {}
+                }
+            }
+            panic!("the daemon closed before its claude was proven");
+        };
+        tokio::time::timeout(WAIT, known)
+            .await
+            .expect("the daemon's claude proof never came");
+        daemon
+    }
+
+    /// A daemon still proving its claude by `prove`.
+    pub(crate) async fn launch(paths: &HostPaths, prove: fn() -> ClaudeProof) -> Self {
         let lock = daemon::lock(paths).unwrap().expect("no other daemon");
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(daemon::run(paths.clone(), lock, prove, async {

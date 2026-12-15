@@ -1119,10 +1119,13 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   이상이고("update claude to ≥2.1.246"), 패널의 claude처럼 `CLAUDE_PID` 없이 태어난 자식 하나를 hook과 같은 함수
   (`claude_of`)로 읽어 `no_claude`가 나온다("this OS's birth-env read failed for
   claude"). 같은 OS·같은 사용자이니 claude의 읽기도 증명되고, 띄운 claude를 다시
-  읽지 않는다. 증명은 어떤 이벤트 루프보다 먼저, 그 자리에서 기다려 하고, 실패하면
-  한 번 더 해 두 번 모두 실패할 때만 두 이유를 함께 남긴다(`ClaudeProof::prove`):
-  main은 `tui::setup`(`Multiplexer::prove_claude`), daemon은 링크를 받기 전
-  (`daemon::run`, main의 handshake 대기 안). claude spawn은 그 결과를 읽기만 하고
+  읽지 않는다. 증명은 기다려 하고, 실패하면 한 번 더 해 두 번 모두 실패할 때만 두
+  이유를 함께 남긴다(`ClaudeProof::prove`): main은 이벤트 루프보다 먼저
+  `tui::setup`(`Multiplexer::prove_claude`)에서, daemon은 링크를 곧바로 받으며 자기
+  스레드에서(`daemon::run`) — 결과가 나기 전의 welcome은 "this host is still
+  checking claude"를 싣고, 결과는 나는 대로 `DaemonFrame::ClaudeProof`로 링크마다
+  전해진다. 그동안 그 호스트의 claude는 곧바로 거부되고, 복원은 HOOKS_WAIT까지
+  사본을 기다린다. claude spawn은 그 결과를 읽기만 하고
   기다리지 않는다: 통과면 예전처럼 띄우는 그 호출에서 패널을 올리고, 실패면 그
   이유로 거부하며 루프 밖 재검사 하나를 띄운다 — 재검사는 통과일 때만 결과를
   바꾼다. restart는 옛 패널을 내리기 전에 같은 결과를 읽고, resume은 아무것도

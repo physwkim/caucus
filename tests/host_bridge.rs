@@ -72,12 +72,12 @@ impl Bridge {
             .expect("a frame from the bridge")
     }
 
-    /// The next frame other than the daemon's periodic load reports, which
-    /// interleave with everything else.
+    /// The next frame other than the daemon's load and claude proof reports,
+    /// which interleave with everything else.
     fn recv(&self) -> DaemonFrame {
         loop {
             match self.next() {
-                DaemonFrame::Load(_) => {}
+                DaemonFrame::Load(_) | DaemonFrame::ClaudeProof { .. } => {}
                 frame => return frame,
             }
         }
@@ -507,13 +507,13 @@ impl Connection {
         self.stream.write_all(line.as_bytes()).unwrap();
     }
 
-    /// The next frame other than a load report.
+    /// The next frame other than a load or claude proof report.
     fn recv(&mut self) -> DaemonFrame {
         loop {
             let mut line = String::new();
             self.reader.read_line(&mut line).unwrap();
             match serde_json::from_str(&line).unwrap() {
-                DaemonFrame::Load(_) => {}
+                DaemonFrame::Load(_) | DaemonFrame::ClaudeProof { .. } => {}
                 frame => return frame,
             }
         }
