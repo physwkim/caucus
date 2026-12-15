@@ -1112,24 +1112,25 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
     읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 무엇을 하느냐는 패널의
     모드가 정한다(`Multiplexer::turn_claim`, §7.11).
-- **claude 패널은 Hook 모드로만 있다.** caucus는 claude를 띄울 때 셋을 모두
-  요구하고, 하나라도 아니면 그 이유로 spawn을 거부한다(`agent::claude_proof`):
-  caucus의 hook이 설치되어 있고(`hook::check_installed`), `claude --version`이
-  `CLAUDE_PID`를 넣는 가장 오래된 판(2.1.246) 이상이며("update claude to ≥2.1.246"),
-  띄운 claude 자신을 exec 뒤에 hook과 같은 함수(`claude_of`)로 읽어 `no_claude`가
-  나와야 한다(2초까지 다시 읽는다; "this OS's birth-env read failed for claude").
-  판 검사는 시작할 때(main은 `tui::setup`, daemon은 시작할 때) 작업 스레드에서
-  돌고, 통과만 기억한다 — 실패는 그 검사를 기다린 spawn에 알리고, 다음 claude
-  spawn이 다시 묻는다. 이벤트 루프 위의 claude spawn(`spawn_role`, `restart_panel`)은
-  `spawn_async`로 판 검사를 기다렸다가 띄우고, 읽기도 루프 밖에서 기다린 뒤에야 패널을
-  올리고 답한다(`Multiplexer::begin_spawn_role`·`begin_restart_panel`); restart는
-  판 검사가 통과한 뒤에야 옛 패널을 내린다. 루프가 아직 없는 시작과 resume은 그
-  자리에서 기다리고, resume은 아무것도 복원하기 전에 hook과 함께 판을 한 번
-  확인한다(`check_resume_claude`). 서브호스트의 claude는 daemon이 같은 검사를 자기
-  루프 밖에서 하고, 거부하면 그 패널이 이유를 출력에 남기고 끝난다 — 그 호스트의
-  다른 실행 실패와 같다(spawn이 claude라고 적는다: link 프로토콜 11). welcome의
-  `claude_proof`는 daemon의 판 검사 결과를 알릴 뿐("not yet known"일 수 있다)
-  결정하지 않는다. 그래서 claude 패널 자신의 claude는 언제나 `Panel`이고, claude
+- **claude 패널은 Hook 모드로만 있다.** caucus는 claude를 띄울 때 caucus의 hook이
+  설치되어 있고(`hook::check_installed`) 그 머신의 claude가 증명되어 있기를
+  요구하고, 아니면 그 이유로 spawn을 곧바로 거부한다(`agent::claude_proof`).
+  증명은 둘이다: `claude --version`이 `CLAUDE_PID`를 넣는 가장 오래된 판(2.1.246)
+  이상이고("update claude to ≥2.1.246"), 패널의 claude처럼 `CLAUDE_PID` 없이 태어난 자식 하나를 hook과 같은 함수
+  (`claude_of`)로 읽어 `no_claude`가 나온다("this OS's birth-env read failed for
+  claude"). 같은 OS·같은 사용자이니 claude의 읽기도 증명되고, 띄운 claude를 다시
+  읽지 않는다. 증명은 어떤 이벤트 루프보다 먼저, 그 자리에서 기다려 한 번 한다:
+  main은 `tui::setup`(`Multiplexer::prove_claude`), daemon은 링크를 받기 전
+  (`daemon::run`, main의 handshake 대기 안). claude spawn은 그 결과를 읽기만 하고
+  기다리지 않는다: 통과면 예전처럼 띄우는 그 호출에서 패널을 올리고, 실패면 그
+  이유로 거부하며 루프 밖 재검사 하나를 띄운다 — 재검사는 통과일 때만 결과를
+  바꾼다. restart는 옛 패널을 내리기 전에 같은 결과를 읽고, resume은 아무것도
+  복원하기 전에 hook과 함께 읽어(`check_resume_claude`) 실패면 resume 전체를
+  거부한다. 서브호스트의 claude는 daemon이 자기 결과로 같은 규칙을 따르고(spawn이
+  claude라고 적는다: link 프로토콜 11), 거부한 패널은 이유를 출력에 남기고 끝난다 —
+  그 호스트의 다른 실행 실패와 같다. welcome의 `claude_proof`는 그 결과이고, resume은
+  hook과 함께 이를 보고 그 호스트의 claude 패널을 기다리게 한다
+  (`poll_host_restores`). 그래서 claude 패널 자신의 claude는 언제나 `Panel`이고, claude
   패널은 `Panel`로 증명된 신호(턴·제출·lifecycle)만 세고 나머지는 모두 drop한다 —
   `Unproven`을 판정하는 단계가 없다.
 - **Screen 모드는 claude가 아닌 CLI(codex)뿐이다.** 턴은 화면이 정하고, Stop은
@@ -1225,7 +1226,7 @@ claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고
 스크립트가 실행 가능하고 `settings.json`이 hook 이벤트마다 현재 명령을 돌리는지;
 서브호스트는 welcome의 `claude_hooks`로 알린다), 없으면 spawn을 거부한다
 (`caucus init --install-hook`). `caucus resume`은 아무것도 복원하기 전에 이 확인을 한 번
-하고(`check_resume_claude`, claude 판 검사와 함께), 실패하면 그 안내와 함께 resume을 거부한다 — 패널을 하나씩
+하고(`check_resume_claude`, claude 증명과 함께), 실패하면 그 안내와 함께 resume을 거부한다 — 패널을 하나씩
 실패시키거나 hook 때문에 Task를 닫지 않는다. 서브호스트의 claude 패널은 그 호스트가 hook이
 설치된 채 연결될 때까지 호스트를 기다리듯 Task를 지닌 채 기다리되, hook은 연결할 때의
 welcome으로만 알려지므로 `HOOKS_WAIT`(60초)가 지나면 그 Task를 닫으며 그 호스트에 hook을

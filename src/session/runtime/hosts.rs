@@ -1264,17 +1264,7 @@ mod tests {
         let nothing = (String::new(), false);
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role(
-            "broken".into(),
-            crate::mcp::protocol::Placement {
-                host: Some("box".into()),
-                worktree: true,
-            },
-            None,
-            None,
-            None,
-            tx,
-        );
+        mux.begin_spawn_role_worktree("broken".into(), Some("box".into()), None, None, None, tx);
         until("the spawn to finish", || {
             mux.poll_pending_spawns();
             mux.pending_spawns.is_empty()
@@ -1288,17 +1278,7 @@ mod tests {
         .await;
 
         let (tx, rx) = oneshot::channel();
-        mux.begin_spawn_role(
-            "reviewer".into(),
-            crate::mcp::protocol::Placement {
-                host: Some("box".into()),
-                worktree: true,
-            },
-            None,
-            None,
-            None,
-            tx,
-        );
+        mux.begin_spawn_role_worktree("reviewer".into(), Some("box".into()), None, None, None, tx);
         mux.shutdown();
         let err = error_of(rx.await.unwrap());
         assert!(err.contains("shutting down"), "{err}");
@@ -1475,11 +1455,25 @@ mod tests {
     }
 
     /// On resume, a sub-host claude panel whose host connects without
-    /// caucus's hooks is not started: it waits as for its host, its tasks
-    /// kept, and past `HOOKS_WAIT` its tasks are closed while it stays in
-    /// the session record for a resume once they are installed.
+    /// caucus's hooks, or with a claude its daemon has not proven, is not
+    /// started: it waits as for its host, its tasks kept, and past
+    /// `HOOKS_WAIT` its tasks are closed with the reason while it stays in
+    /// the session record for a resume once a claude may start there.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_sub_host_claude_waits_a_bound_for_its_hosts_hooks_on_resume() {
+    async fn a_sub_host_claude_waits_a_bound_for_its_host_to_start_it_on_resume() {
+        use crate::agent::claude_proof::ClaudeProof;
+        fn unread() -> ClaudeProof {
+            ClaudeProof::scripted(|| Err("this OS's birth-env read failed for claude".into()))
+        }
+        waits_for_its_host(false, ClaudeProof::passed, "caucus init --install-hook").await;
+        waits_for_its_host(true, unread, "birth-env read failed").await;
+    }
+
+    async fn waits_for_its_host(
+        hooks: bool,
+        prove: fn() -> crate::agent::claude_proof::ClaudeProof,
+        says: &str,
+    ) {
         use super::super::host_restore::HooksWait;
         use crate::a2a::model::{Message, Part, Role, TaskState};
         use crate::a2a::store::Principal;
@@ -1488,11 +1482,11 @@ mod tests {
         let there = host_tmp.path().join("checkout");
         init_repo(tmp.path());
         init_repo(&there);
-        let paths = crate::host::HostPaths {
-            claude_dir: Some(host_tmp.path().join("bare-claude-config")),
-            ..test_paths(&host_tmp)
-        };
-        let mut daemon = TestDaemon::start(&paths).await;
+        let mut paths = test_paths(&host_tmp);
+        if !hooks {
+            paths.claude_dir = Some(host_tmp.path().join("bare-claude-config"));
+        }
+        let mut daemon = TestDaemon::proving(&paths, prove).await;
         let mut gone = mux(&tmp);
         gone.connect_host(HostConfig {
             dir: there,
@@ -1550,6 +1544,7 @@ mod tests {
         assert_eq!(closed.state, TaskState::Failed);
         let told = serde_json::to_string(&closed.task.status).unwrap();
         assert!(told.contains("then resume again"), "{told}");
+        assert!(told.contains(says), "{told}");
         back.persist_record();
         let recorded = SessionRecord::read(&back.session.root_dir).unwrap();
         assert_eq!(recorded.panels.len(), 1);

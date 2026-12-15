@@ -462,7 +462,7 @@ fn setup(
     let area = body_area(whole_screen(&terminal)?);
     let (mut mux, signal_server, control_server) =
         Multiplexer::new(session, config, area, prefix, mode).context("build multiplexer")?;
-    mux.probe_claude_version();
+    mux.prove_claude();
     Ok((terminal, mux, signal_server, control_server))
 }
 
@@ -1114,18 +1114,22 @@ mod tests {
     use crate::session::record::PanelRecord;
 
     /// A resume that would start a claude where caucus's hooks are missing,
-    /// or where the claude cannot prove its hook signals, is refused with
-    /// the reason before anything is restored: no panel is started and the
-    /// session record is left as it was.
+    /// or where the claude cannot prove its hook signals by its version or
+    /// by how its birth environment reads, is refused with the reason before
+    /// anything is restored: no panel is started and the session record is
+    /// left as it was.
     #[tokio::test]
     async fn a_resume_where_a_claude_cannot_start_restores_nothing() {
-        use crate::session::runtime::test_support::{mux, old_claude, without_claude_hooks};
+        use crate::session::runtime::test_support::{
+            mux, old_claude, unreadable_claude, without_claude_hooks,
+        };
         for (setup, says) in [
             (
                 without_claude_hooks as fn(&mut Multiplexer, &tempfile::TempDir),
                 "caucus init --install-hook",
             ),
             (old_claude, "update claude to ≥2.1.246"),
+            (unreadable_claude, "birth-env read failed"),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut mux = mux(&tmp);

@@ -1,6 +1,6 @@
 use super::*;
 use crate::mcp::control_server::{ControlJob, ControlServer};
-use crate::mcp::protocol::{ControlRequest, ControlResponse};
+use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement};
 use crate::mcp::{McpToolSurface, PanelSummary};
 use crate::session::id::PanelId;
 
@@ -140,13 +140,12 @@ impl Multiplexer {
     /// panels, on the same thread that pumps PTYs (Invariant I-5).
     ///
     /// Most requests are answered immediately via
-    /// [`Multiplexer::execute_control`]. Some are deferred. `spawn_role` and
-    /// `restart_panel`: a `git worktree add` (on a sub-host, the push and the
-    /// daemon's checkout), the claude version probe and the read of a claude
-    /// launched here are slow enough to freeze the single-threaded loop, so
-    /// they run off it (`Multiplexer::begin_spawn_role`,
-    /// `Multiplexer::begin_restart_panel`) and the reply is sent later from
-    /// `Multiplexer::poll_pending_spawns`. `wait` on a busy panel is
+    /// [`Multiplexer::execute_control`]. Three are deferred.
+    /// `spawn_role(worktree=true)`: its `git worktree add` (on a sub-host, the
+    /// push and the daemon's checkout) is slow enough to freeze the
+    /// single-threaded loop, so it is deferred off the loop
+    /// (`Multiplexer::begin_spawn_role_worktree`) and its reply is sent later
+    /// from `Multiplexer::poll_pending_spawns`. `wait` on a busy panel is
     /// parked (`Multiplexer::begin_wait`) and answered from
     /// `Multiplexer::poll_waits`. `send_keys` and `send_key` are answered when
     /// the panel's lane writes or refuses their input
@@ -165,17 +164,21 @@ impl Multiplexer {
                 break;
             };
             match request {
-                // A worktree's making, a claude's version probe and the read
-                // of a claude it launched run off the event loop; the reply is
+                // Defer the worktree create off the event loop; the reply is
                 // moved into the pending entry and answered on completion.
                 ControlRequest::SpawnRole {
                     role,
-                    placement,
+                    placement:
+                        Placement {
+                            host,
+                            worktree: true,
+                        },
                     model,
                     agent_cli,
                     prompt,
-                } => self.begin_spawn_role(role, placement, model, agent_cli, prompt, reply),
-                ControlRequest::RestartPanel { panel } => self.begin_restart_panel(panel, reply),
+                } => {
+                    self.begin_spawn_role_worktree(role, host, model, agent_cli, prompt, reply);
+                }
                 ControlRequest::Wait {
                     panel,
                     timeout_secs,

@@ -445,10 +445,6 @@ impl LocalPty {
         self.input_end
     }
 
-    pub(crate) fn pid(&self) -> Option<u32> {
-        self.child.process_id()
-    }
-
     /// The input offset past the last Enter this machine wrote whose `edge`
     /// came before a hook fired at `fired_ns` on its clock
     /// ([`EnterLog::before`]).

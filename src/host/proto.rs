@@ -221,9 +221,9 @@ pub struct HostInfo {
     /// Whether caucus's claude hooks are installed for the daemon's user, or
     /// why not: a claude panel is started here only when they are.
     pub claude_hooks: Result<(), String>,
-    /// The daemon's verdict on its `claude` version so far
-    /// (`agent::claude_proof`): proven, why not, or not yet known. Each
-    /// claude spawn is decided there, by a verdict that may differ.
+    /// Whether a claude started here proves its hook signals, or why not
+    /// (`agent::claude_proof`): the daemon refuses a claude while it does
+    /// not.
     pub claude_proof: Result<(), String>,
 }
 

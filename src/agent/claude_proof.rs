@@ -1,10 +1,10 @@
 //! Whether a claude caucus starts proves its hook signals (`docs/design.md`
-//! §7.10). A claude panel runs only where it does: the `claude` on `PATH`
-//! sets `CLAUDE_PID` for its hooks, and the launched claude reads, as its
-//! hooks will read it, as started by no claude. Neither check blocks an
-//! event loop: the version is probed on a worker thread, and so is the read.
+//! §7.10): the `claude` on `PATH` sets `CLAUDE_PID` for its hooks, and a
+//! child born here as a panel's claude is reads, as its hooks read a claude,
+//! as started by no claude. Proven once before any event loop runs; a claude
+//! spawn only reads the verdict.
 
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::signal::StartedBy;
@@ -15,163 +15,86 @@ const CLAUDE_PID_SINCE: [u32; 3] = [2, 1, 246];
 
 const VERSION_PROBE_LIMIT: Duration = Duration::from_secs(10);
 
-/// How long a launched claude's birth environment may stay unreadable.
+/// How long a child's birth environment may stay unreadable.
 const READ_LIMIT: Duration = Duration::from_secs(2);
 
-type Probe = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
-
-/// What a machine knows about the claudes it starts.
+/// The verdict on the claudes this machine starts. A failed one starts a
+/// re-probe off the loop when read, and only a passing re-probe replaces it.
 pub(crate) struct ClaudeProof {
-    pub(crate) version: ClaudeVersion,
-    read: fn(u32) -> Result<(), String>,
+    verdict: Result<(), String>,
+    reprobe: Option<mpsc::Receiver<Result<(), String>>>,
+    prove: fn() -> Result<(), String>,
 }
 
 impl ClaudeProof {
-    /// Probes the `claude` on `PATH` when first asked.
-    pub(crate) fn new() -> Self {
+    /// Prove it here, waiting up to [`VERSION_PROBE_LIMIT`] and
+    /// [`READ_LIMIT`]: only before an event loop runs.
+    pub(crate) fn prove() -> Self {
+        Self::proven_by(prove_claude)
+    }
+
+    /// Not yet proven: the first read refuses and starts a probe.
+    pub(crate) fn unproven() -> Self {
         Self {
-            version: ClaudeVersion::new(Arc::new(probe_claude_version)),
-            read: read_launched,
+            verdict: Err("caucus has not yet proven its claude".into()),
+            reprobe: None,
+            prove: prove_claude,
         }
     }
 
-    /// Read the claude `pid` just launched, on a worker thread.
-    pub(crate) fn read_off_loop(&self, pid: u32) -> mpsc::Receiver<Result<(), String>> {
-        let (tx, rx) = mpsc::channel();
-        let read = self.read;
-        std::thread::spawn(move || {
-            let _ = tx.send(read(pid));
-        });
-        rx
-    }
-
-    /// Read the claude `pid` just launched, here: only where no event loop
-    /// runs yet.
-    pub(crate) fn read_here(&self, pid: u32) -> Result<(), String> {
-        (self.read)(pid)
-    }
-
-    /// A version already proven, and the real read.
-    #[cfg(test)]
-    pub(crate) fn proven() -> Self {
+    fn proven_by(prove: fn() -> Result<(), String>) -> Self {
         Self {
-            version: ClaudeVersion {
-                state: State::Proven,
-                probe: Arc::new(|| Ok(())),
-            },
-            read: read_launched,
+            verdict: prove(),
+            reprobe: None,
+            prove,
         }
     }
 
-    /// A version that `probe` decides, and a read that `read` decides.
-    #[cfg(test)]
-    pub(crate) fn scripted(
-        probe: impl Fn() -> Result<(), String> + Send + Sync + 'static,
-        read: fn(u32) -> Result<(), String>,
-    ) -> Self {
-        Self {
-            version: ClaudeVersion::new(Arc::new(probe)),
-            read,
-        }
-    }
-}
-
-/// The verdict on the `claude` on `PATH`. Only a pass is kept: a failure is
-/// told to every spawn that waited on that probe, and the next claude spawn
-/// probes again.
-pub(crate) struct ClaudeVersion {
-    state: State,
-    probe: Probe,
-}
-
-enum State {
-    Unasked,
-    Probing(mpsc::Receiver<Result<(), String>>),
-    Failed(String),
-    Proven,
-}
-
-impl ClaudeVersion {
-    fn new(probe: Probe) -> Self {
-        Self {
-            state: State::Unasked,
-            probe,
-        }
-    }
-
-    /// Start a probe unless one runs or one passed.
-    pub(crate) fn ask(&mut self) {
-        if matches!(self.state, State::Unasked | State::Failed(_)) {
-            let (tx, rx) = mpsc::channel();
-            let probe = Arc::clone(&self.probe);
-            std::thread::spawn(move || {
-                let _ = tx.send(probe());
-            });
-            self.state = State::Probing(rx);
-        }
-    }
-
-    /// The verdict, asking for one first if none was; `None` while the
-    /// probe runs.
-    pub(crate) fn verdict(&mut self) -> Option<Result<(), String>> {
-        if let State::Unasked = self.state {
-            self.ask();
-        }
-        self.settle();
-        match &self.state {
-            State::Proven => Some(Ok(())),
-            State::Failed(why) => Some(Err(why.clone())),
-            State::Unasked | State::Probing(_) => None,
-        }
-    }
-
-    /// The verdict, waited for: only where no event loop runs yet. A failed
-    /// one is probed again.
-    pub(crate) fn wait(&mut self) -> Result<(), String> {
-        self.ask();
-        if let State::Probing(rx) = &self.state {
-            self.state = answered(rx.recv().map_err(|_| ()));
-        }
-        self.verdict().unwrap_or_else(|| Err(NOT_YET_KNOWN.into()))
-    }
-
-    pub(crate) fn proven(&self) -> bool {
-        matches!(self.state, State::Proven)
-    }
-
-    /// What a welcome says of it; asks nothing.
-    pub(crate) fn known(&mut self) -> Result<(), String> {
-        self.settle();
-        match &self.state {
-            State::Proven => Ok(()),
-            State::Failed(why) => Err(why.clone()),
-            State::Unasked | State::Probing(_) => Err(NOT_YET_KNOWN.into()),
-        }
-    }
-
-    fn settle(&mut self) {
-        if let State::Probing(rx) = &self.state {
-            match rx.try_recv() {
+    /// The verdict, never waited for.
+    pub(crate) fn check(&mut self) -> Result<(), String> {
+        if let Some(reprobe) = &self.reprobe {
+            match reprobe.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
-                Ok(answer) => self.state = answered(Ok(answer)),
-                Err(mpsc::TryRecvError::Disconnected) => self.state = answered(Err(())),
+                Ok(Ok(())) => {
+                    self.verdict = Ok(());
+                    self.reprobe = None;
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => self.reprobe = None,
             }
         }
+        if self.verdict.is_err() && self.reprobe.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let prove = self.prove;
+            std::thread::spawn(move || {
+                let _ = tx.send(prove());
+            });
+            self.reprobe = Some(rx);
+        }
+        self.verdict.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passed() -> Self {
+        Self::proven_by(|| Ok(()))
+    }
+
+    /// Proven by `prove`, here and at every re-probe.
+    #[cfg(test)]
+    pub(crate) fn scripted(prove: fn() -> Result<(), String>) -> Self {
+        Self::proven_by(prove)
     }
 }
 
-const NOT_YET_KNOWN: &str = "not yet known";
-
-fn answered(answer: Result<Result<(), String>, ()>) -> State {
-    match answer {
-        Ok(Ok(())) => State::Proven,
-        Ok(Err(why)) => State::Failed(why),
-        Err(()) => State::Failed("the claude version probe ended without an answer".into()),
-    }
+fn prove_claude() -> Result<(), String> {
+    proof(claude_version, read_a_child)
 }
 
-fn probe_claude_version() -> Result<(), String> {
-    claude_sets_pid(&claude_version()?)
+fn proof(
+    version: impl FnOnce() -> Result<String, String>,
+    read: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    claude_sets_pid(&version()?)?;
+    read()
 }
 
 /// Whether `claude --version`'s answer names a Claude Code that sets
@@ -231,15 +154,31 @@ fn claude_version() -> Result<String, String> {
     Ok(answer)
 }
 
-/// Whether the claude `pid`, launched, reads as its hooks will read it
-/// ([`claude_of`]): started by no claude.
-fn read_launched(pid: u32) -> Result<(), String> {
+/// Whether a child born as a panel's claude is, without `CLAUDE_PID`, reads
+/// as its hooks read a claude ([`claude_of`]): started by no claude.
+fn read_a_child() -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("sleep")
+        .arg("10")
+        .env_remove("CLAUDE_PID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("cannot start a child to read: {err}"))?;
+    let read = read_born(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    read
+}
+
+fn read_born(pid: u32) -> Result<(), String> {
     let deadline = Instant::now() + READ_LIMIT;
     loop {
         let why = match claude_of(pid).started_by {
             Some(StartedBy::NoClaude) => return Ok(()),
             Some(StartedBy::Claude(parent)) => {
-                format!("it was born with CLAUDE_PID={parent}, as a claude's child")
+                format!("a child born without CLAUDE_PID read as born with CLAUDE_PID={parent}")
             }
             None => "this OS's birth-env read failed for claude".to_owned(),
         };
@@ -279,9 +218,10 @@ mod tests {
     }
 
     /// The read is the hook's: a process born with no environment, or with a
-    /// claude's `CLAUDE_PID`, is refused; one born without it passes.
+    /// claude's `CLAUDE_PID`, is refused; one born without it passes, and so
+    /// does the child the proof starts.
     #[test]
-    fn a_launched_claude_is_read_as_its_hooks_read_it() {
+    fn a_child_is_read_as_its_hooks_read_a_claude() {
         let born = |env: &[(&str, &str)], clear: bool| {
             let mut cmd = std::process::Command::new("/bin/sleep");
             cmd.arg("30").env_remove("CLAUDE_PID");
@@ -296,7 +236,7 @@ mod tests {
             born(&[("CLAUDE_PID", "4242")], false),
             born(&[], true),
         ];
-        let read = children.each_ref().map(|child| read_launched(child.id()));
+        let read = children.each_ref().map(|child| read_born(child.id()));
         for child in &mut children {
             child.kill().unwrap();
             child.wait().unwrap();
@@ -307,32 +247,41 @@ mod tests {
             read[2],
             Err("this OS's birth-env read failed for claude".into())
         );
+        assert_eq!(read_a_child(), Ok(()));
+        assert_eq!(
+            proof(|| Ok("2.1.246".into()), || Err("unread".into())),
+            Err("unread".into())
+        );
     }
 
-    /// A failed probe is not kept: the next ask probes again, and a pass is
-    /// kept for good.
+    /// A failed proof is read at once, never waited for: reading it starts a
+    /// re-probe off the caller, a failed re-probe leaves it as it was, and a
+    /// passing one replaces it for good.
     #[test]
-    fn only_a_passed_version_probe_is_kept() {
+    fn only_a_passing_reprobe_replaces_a_failed_proof() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let mut version =
-            ClaudeVersion::new(Arc::new(|| match CALLS.fetch_add(1, Ordering::SeqCst) {
-                0 => Err("claude --version did not answer".into()),
-                _ => Ok(()),
-            }));
-        assert_eq!(version.known(), Err("not yet known".into()));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 0, "a welcome asks nothing");
-        assert_eq!(
-            version.wait(),
-            Err("claude --version did not answer".into())
-        );
-        assert_eq!(
-            version.verdict(),
-            Some(Err("claude --version did not answer".into()))
-        );
-        version.ask();
-        assert_eq!(version.wait(), Ok(()));
-        version.ask();
-        assert_eq!(version.wait(), Ok(()));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        let mut proof = ClaudeProof::scripted(|| match CALLS.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("first".into()),
+            1 => {
+                std::thread::sleep(Duration::from_millis(300));
+                Err("second".into())
+            }
+            _ => Ok(()),
+        });
+        assert_eq!(proof.check(), Err("first".into()));
+        let read = Instant::now();
+        assert_eq!(proof.check(), Err("first".into()));
+        assert!(read.elapsed() < Duration::from_millis(200), "waited");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match proof.check() {
+                Ok(()) => break,
+                Err(why) => assert_eq!(why, "first"),
+            }
+            assert!(Instant::now() < deadline, "never re-proven");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(proof.check(), Ok(()));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
     }
 }

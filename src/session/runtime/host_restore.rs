@@ -33,24 +33,25 @@ pub(super) struct HostRestore {
     /// What the session record keeps for it meanwhile.
     pub(super) record: PanelRecord,
     stage: Stage,
-    /// Its wait for its host's caucus hooks.
+    /// Its wait until a claude may start on its host.
     pub(super) hooks: HooksWait,
 }
 
-/// How long a sub-host claude panel waits for its host's caucus hooks before
-/// its tasks are closed: the host reports them only as its link connects.
+/// How long a sub-host claude panel waits for its host's caucus hooks and
+/// proven claude before its tasks are closed: the host reports them only as
+/// its link connects.
 const HOOKS_WAIT: Duration = Duration::from_secs(60);
 
-/// A sub-host claude panel's wait for its host's caucus hooks; each step is
-/// told once.
+/// A sub-host claude panel's wait until a claude may start on its host; each
+/// step is told once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HooksWait {
-    /// They were never found missing.
+    /// It was never found refused.
     None,
-    /// They were found missing; it waits until then.
+    /// It was found refused; it waits until then.
     Until(Instant),
     /// Waited [`HOOKS_WAIT`]: its tasks are closed, and it stays in the
-    /// session record for a resume once they are installed.
+    /// session record for a resume once a claude may start there.
     Over,
 }
 
@@ -162,15 +163,16 @@ impl Multiplexer {
             };
         }
         // Before the panel is touched: a claude starts only where its hooks
-        // are, and meanwhile it waits as for its host.
+        // are and its daemon proved it, and meanwhile it waits as for its
+        // host.
         let record = &restore.record;
         let plan = self.relaunch_plan(&record.role, record.agent_cli, None, None);
         if plan.claude
-            && let Err(why) = &info.claude_hooks
+            && let Err(why) = info.claude_hooks.clone().and(info.claude_proof.clone())
         {
             match restore.hooks {
                 HooksWait::None => {
-                    warn!(host = %restore.host, role = %record.role, %why, "sub-host claude panel waits for caucus's hooks on its host");
+                    warn!(host = %restore.host, role = %record.role, %why, "sub-host claude panel waits until its claude may start on its host");
                     restore.hooks = HooksWait::Until(Instant::now() + HOOKS_WAIT);
                 }
                 HooksWait::Until(until) if Instant::now() >= until => {

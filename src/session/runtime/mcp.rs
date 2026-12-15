@@ -166,11 +166,11 @@ impl McpToolSurface for Multiplexer {
         agent_cli: Option<AgentCli>,
         prompt: Option<&str>,
     ) -> Result<PanelId, McpError> {
-        // Worktree creation (`git worktree add`) and a claude's version probe
-        // and read are the slow parts. The real socket path defers them off
-        // the event loop (see [`Multiplexer::begin_spawn_role`] /
-        // `poll_pending_spawns`); this synchronous trait method — kept for
-        // direct callers and tests — runs them inline.
+        // Worktree creation is the slow part (`git worktree add`). The real
+        // socket path defers it off the event loop (see
+        // [`Multiplexer::begin_spawn_role_worktree`] / `poll_pending_spawns`);
+        // this synchronous trait method — kept for direct callers and tests —
+        // creates it inline, then shares the same finish path.
         if placement.worktree {
             self.admit_role(role, agent_cli, model, prompt.is_some())
                 .map_err(|e| McpError::Tool(format!("spawn_role: {e}")))?;

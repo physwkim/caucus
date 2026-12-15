@@ -1,5 +1,6 @@
 //! A daemon and a link in one process, over real sockets and real PTYs.
 
+use crate::agent::claude_proof::ClaudeProof;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,10 +28,15 @@ pub(crate) struct TestDaemon {
 }
 
 impl TestDaemon {
+    /// A daemon whose claude is proven.
     pub(crate) async fn start(paths: &HostPaths) -> Self {
+        Self::proving(paths, ClaudeProof::passed).await
+    }
+
+    pub(crate) async fn proving(paths: &HostPaths, prove: fn() -> ClaudeProof) -> Self {
         let lock = daemon::lock(paths).unwrap().expect("no other daemon");
         let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(daemon::run(paths.clone(), lock, async {
+        let task = tokio::spawn(daemon::run(paths.clone(), lock, prove, async {
             let _ = stopped.await;
         }));
         let deadline = Instant::now() + WAIT;
