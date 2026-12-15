@@ -949,10 +949,9 @@ impl Multiplexer {
 impl Multiplexer {
     /// Whether `panel` is in Hook mode, for life: it runs claude, which
     /// caucus started only once its hooks were installed
-    /// ([`crate::hook::check_installed`]) and it proved its hook signals
-    /// (`agent::claude_proof`), so its hooks report its submits, turns and
-    /// local commands, and caucus marks the texts it submits to it, which its
-    /// submit hook and transcript give back. Every other panel is in Screen
+    /// ([`crate::hook::check_installed`]), so its hooks report its submits,
+    /// turns and local commands, and caucus marks the texts it submits to
+    /// it, which its submit hook and transcript give back. Every other panel is in Screen
     /// mode: its turns are its `\r`s' and its screen's, and no hook changes
     /// them or its commands.
     pub(super) fn hook_mode(&self, panel: PanelId) -> bool {

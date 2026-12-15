@@ -825,55 +825,84 @@ mod tests {
         }
     }
 
-    /// A sub-host's daemon checks a claude as its spawn comes: one where
-    /// caucus's hooks are not installed, or whose claude it cannot prove, is
-    /// refused with the reason, which the panel's spawn answer carries.
+    /// A sub-host's daemon refuses a claude where caucus's hooks are not
+    /// installed, and the panel's spawn answer carries the reason.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_sub_host_refuses_a_claude_it_cannot_prove_as_the_spawn_comes() {
-        fn old(_: &std::path::Path) -> Result<(), String> {
-            Err("claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246".into())
-        }
-        for (hooks, prove, says) in [
-            (
-                false,
-                (|_| Ok(())) as fn(&std::path::Path) -> Result<(), String>,
-                "caucus init --install-hook",
-            ),
-            (true, old, "update claude to ≥2.1.246"),
-        ] {
-            let tmp = TempDir::new().unwrap();
-            let host_tmp = TempDir::new().unwrap();
-            let there = host_tmp.path().join("checkout");
-            init_repo(tmp.path());
-            init_repo(&there);
-            let mut paths = test_paths(&host_tmp);
-            if !hooks {
-                paths.claude_dir = Some(host_tmp.path().join("bare-claude-config"));
-            }
-            let mut daemon = TestDaemon::proving(&paths, prove).await;
-            let mut mux = mux(&tmp);
-            mux.connect_host(HostConfig {
-                dir: there,
-                ..socket_host("box", paths.control_sock.clone())
-            });
-            until("box to connect", || mux.remote_target("box").is_ok()).await;
+    async fn a_sub_host_refuses_a_claude_without_caucus_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let there = host_tmp.path().join("checkout");
+        init_repo(tmp.path());
+        init_repo(&there);
+        let paths = crate::host::HostPaths {
+            claude_dir: Some(host_tmp.path().join("bare-claude-config")),
+            ..test_paths(&host_tmp)
+        };
+        let mut daemon = TestDaemon::start(&paths).await;
+        let mut mux = mux(&tmp);
+        mux.connect_host(HostConfig {
+            dir: there,
+            ..socket_host("box", paths.control_sock.clone())
+        });
+        until("box to connect", || mux.remote_target("box").is_ok()).await;
 
-            assert!(matches!(
-                spawn_on(&mut mux, "box"),
-                ControlResponse::Spawned { .. }
-            ));
-            let mut answer = None;
-            until("the host to answer the spawn", || {
-                answer = mux.panels()[0].pty.spawn_answer();
-                answer.is_some()
-            })
-            .await;
-            let why = answer.unwrap().unwrap_err();
-            assert!(why.contains(says), "{why}");
-            mux.shutdown();
-            mux.close_hosts().await;
-            daemon.stop().await;
-        }
+        assert!(matches!(
+            spawn_on(&mut mux, "box"),
+            ControlResponse::Spawned { .. }
+        ));
+        let mut answer = None;
+        until("the host to answer the spawn", || {
+            answer = mux.panels()[0].pty.spawn_answer();
+            answer.is_some()
+        })
+        .await;
+        let why = answer.unwrap().unwrap_err();
+        assert!(why.contains("caucus init --install-hook"), "{why}");
+        mux.shutdown();
+        mux.close_hosts().await;
+        daemon.stop().await;
+    }
+
+    /// A claude older than the first to set `CLAUDE_PID` for its hooks is
+    /// started like any other, in Hook mode: nothing runs it to judge it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_claude_starts_in_hook_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let there = host_tmp.path().join("checkout");
+        init_repo(tmp.path());
+        init_repo(&there);
+        let paths = test_paths(&host_tmp);
+        let claude = paths.state_dir.join("bin").join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo '2.1.200 (Claude Code)' && exit\n\
+             echo old-claude-up\nexec cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut daemon = TestDaemon::start(&paths).await;
+        let mut mux = mux(&tmp);
+        mux.connect_host(HostConfig {
+            dir: there,
+            ..socket_host("box", paths.control_sock.clone())
+        });
+        until("box to connect", || mux.remote_target("box").is_ok()).await;
+
+        let ControlResponse::Spawned { panel } = spawn_on(&mut mux, "box") else {
+            panic!("the old claude was refused");
+        };
+        assert!(mux.hook_mode(panel));
+        until("it to start", || {
+            mux.pump_all();
+            mux.panels()[0].pty.spawn_answer() == Some(Ok(()))
+                && shows(&mux, panel, "old-claude-up")
+        })
+        .await;
+        mux.shutdown();
+        mux.close_hosts().await;
+        daemon.stop().await;
     }
 
     /// A panel spawned on a sub-host names that host from its manifest's
@@ -1480,26 +1509,19 @@ mod tests {
     }
 
     /// On resume, a sub-host claude lane its host refuses to start again,
-    /// for caucus's hooks missing there or a claude its daemon cannot prove,
-    /// leaves no panel: its tasks are closed with the reason, its checkout
-    /// goes with its branch kept, and its record stays as it was for the next
-    /// resume. So it goes whether the refusal is first seen by the restores'
-    /// poll or by the panel's exit.
+    /// for caucus's hooks missing there, leaves no panel: its tasks are
+    /// closed with the reason, its checkout goes with its branch kept, and
+    /// its record stays as it was for the next resume. So it goes whether
+    /// the refusal is first seen by the restores' poll or by the panel's
+    /// exit.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restore_its_host_refuses_is_kept_for_the_next_resume() {
-        fn unread(_: &std::path::Path) -> Result<(), String> {
-            Err("this OS's birth-env read failed for claude".into())
-        }
-        refused_on_resume(false, |_| Ok(()), "caucus init --install-hook", false).await;
-        refused_on_resume(true, unread, "birth-env read failed", true).await;
+        refused_on_resume(false).await;
+        refused_on_resume(true).await;
     }
 
-    async fn refused_on_resume(
-        hooks: bool,
-        prove: fn(&std::path::Path) -> Result<(), String>,
-        says: &str,
-        seen_by_exit: bool,
-    ) {
+    async fn refused_on_resume(seen_by_exit: bool) {
+        let says = "caucus init --install-hook";
         use crate::a2a::model::{Message, Part, Role, TaskState};
         use crate::a2a::store::Principal;
         let tmp = TempDir::new().unwrap();
@@ -1507,11 +1529,11 @@ mod tests {
         let there = host_tmp.path().join("checkout");
         init_repo(tmp.path());
         init_repo(&there);
-        let mut paths = test_paths(&host_tmp);
-        if !hooks {
-            paths.claude_dir = Some(host_tmp.path().join("bare-claude-config"));
-        }
-        let mut daemon = TestDaemon::proving(&paths, prove).await;
+        let paths = crate::host::HostPaths {
+            claude_dir: Some(host_tmp.path().join("bare-claude-config")),
+            ..test_paths(&host_tmp)
+        };
+        let mut daemon = TestDaemon::start(&paths).await;
         let mut gone = mux(&tmp);
         gone.connect_host(HostConfig {
             dir: there.clone(),

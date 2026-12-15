@@ -758,13 +758,12 @@ impl Multiplexer {
     }
 
     /// Whether a claude may start on this machine: once caucus's hooks are
-    /// installed and its claude is proven ([`crate::agent::claude_proof`]).
-    pub(super) fn claude_may_start_here(&mut self) -> Result<(), String> {
+    /// installed.
+    pub(super) fn claude_may_start_here(&self) -> Result<(), String> {
         self.claude_dir
             .as_deref()
             .ok_or_else(|| "$HOME is not set".to_owned())
             .and_then(crate::hook::check_installed)
-            .and_then(|()| self.claude.check())
     }
 
     /// What a `spawn_role(worktree=true)` on `host` is refused for before
@@ -792,23 +791,11 @@ impl Multiplexer {
         Ok(())
     }
 
-    /// Prove this machine's claude ([`crate::agent::claude_proof`]), waiting
-    /// for the answer: at startup, before the event loop runs.
-    pub(crate) fn prove_claude(&mut self) {
-        self.claude = crate::agent::claude_proof::ClaudeProof::prove();
-    }
-
-    /// Prove this machine's claude off the loop, for a launch that starts
-    /// none here: a claude asked for before it ends is told to retry.
-    pub(crate) fn prove_claude_in_background(&mut self) {
-        self.claude = crate::agent::claude_proof::ClaudeProof::prove_in_background();
-    }
-
     /// On a resume, before anything is restored: whether every claude
-    /// `record` brings back on this machine can start. A sub-host's are
-    /// checked when its host connects ([`Multiplexer::poll_host_restores`]).
+    /// `record` brings back on this machine can start. A sub-host's daemon
+    /// checks its own as the spawn reaches it.
     pub(crate) fn check_resume_claude(
-        &mut self,
+        &self,
         record: &crate::session::record::SessionRecord,
     ) -> Result<(), String> {
         if self.resume_starts_claude(record) {
@@ -828,22 +815,6 @@ impl Multiplexer {
             .iter()
             .filter(|p| p.host.is_none())
             .any(|p| self.relaunch_plan(&p.role, p.agent_cli, None, None).claude)
-    }
-
-    /// Whether a fresh launch, its main worker on `main_cli` and a panel per
-    /// `roles`, starts a claude on this machine.
-    pub(crate) fn fresh_starts_claude(&self, main_cli: Option<AgentCli>, roles: &[String]) -> bool {
-        let main = (self.config.roles.main_role(), main_cli);
-        std::iter::once(main)
-            .chain(roles.iter().map(|role| (role.as_str(), None)))
-            .any(|(role, agent_cli)| {
-                let cli = match self.admit_role(role, agent_cli, None, false) {
-                    Ok(Admission::Registered(spec)) => spec.agent_cli,
-                    Ok(Admission::AdHoc) => self.generic_role_spec(role).agent_cli,
-                    Err(_) => return false,
-                };
-                agent_cli.unwrap_or(cli) == AgentCli::Claude
-            })
     }
 
     /// [`crate::role::registry::RoleRegistry::admit`] for a spawn of `role`.
@@ -1420,45 +1391,6 @@ mod tests {
             "the role is preserved across the restart"
         );
 
-        mux.shutdown();
-    }
-
-    /// A claude whose proof failed is refused at once with the reason, before
-    /// anything is started or counted: the proof is read, never waited for,
-    /// and a restart leaves the old panel running.
-    #[tokio::test]
-    async fn a_claude_whose_proof_failed_is_refused_at_once() {
-        use crate::agent::manifest::AgentManifest;
-        use crate::role::spec::AgentCli;
-        let tmp = TempDir::new().unwrap();
-        let mut mux = mux(&tmp);
-        let old = crate::bench_support::cat_panel("reviewer");
-        let id = old.id;
-        mux.panels.push(old);
-        mux.rebuild_layout_tree();
-        let mf = AgentManifest::new(
-            mux.session.id,
-            id,
-            "reviewer",
-            "reviewer-1",
-            AgentCli::Claude,
-            None,
-        );
-        mux.manifests.insert(id, mf);
-        mux.role_counts.insert("reviewer".into(), 1);
-        crate::session::runtime::test_support::unreadable_claude(&mut mux, &tmp);
-
-        let asked = std::time::Instant::now();
-        let spawned = mux.spawn_panel("reviewer", None, None, None).unwrap_err();
-        let restarted = mux.restart_panel(id).unwrap_err();
-        assert!(asked.elapsed() < std::time::Duration::from_secs(1));
-        for err in [spawned, restarted] {
-            let err = format!("{err:#}");
-            assert!(err.contains("birth-env read failed"), "{err}");
-        }
-        assert_eq!(mux.panels().len(), 1);
-        assert!(mux.panels().iter().any(|p| p.id == id), "torn down");
-        assert_eq!(mux.role_counts.get("reviewer"), Some(&1));
         mux.shutdown();
     }
 

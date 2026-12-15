@@ -179,11 +179,6 @@ pub struct Multiplexer {
     /// from (`~/.claude`): a claude is started only when caucus's hooks are
     /// installed there ([`crate::hook::check_installed`]).
     claude_dir: Option<PathBuf>,
-    /// Whether a claude started here proves its hook signals; proven before
-    /// the event loop runs when the launch starts a claude
-    /// ([`Multiplexer::prove_claude`]), else off it from the start
-    /// ([`Multiplexer::prove_claude_in_background`]).
-    claude: crate::agent::claude_proof::ClaudeProof,
     /// The `prompt_id` a Hook-mode panel's submits last carried.
     hooked_turns: HashMap<PanelId, String>,
     /// The turn a paste whose Enter is owed opened: closed if the user takes
@@ -437,7 +432,6 @@ impl Multiplexer {
                 pending_notices: VecDeque::new(),
                 auto_answered: HashMap::new(),
                 claude_dir: crate::hook::home_claude_dir(),
-                claude: crate::agent::claude_proof::ClaudeProof::unproven(),
                 hooked_turns: HashMap::new(),
                 pasted_turn: HashMap::new(),
                 sends: sends::SendBook::default(),

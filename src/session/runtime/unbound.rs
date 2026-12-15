@@ -42,10 +42,9 @@ pub(super) enum SignalOwner {
     Panel,
     /// A claude the panel's agent started: dropped.
     Nested,
-    /// The hook could not tell, or the panel's agent is not known. A claude
-    /// panel's own claude always proves itself (`agent::claude_proof`), so
-    /// there it is dropped; on a codex panel it is codex's notify when it
-    /// names no conversation ([`Multiplexer::turn_claim`]).
+    /// The hook could not tell, or the panel's agent is not known. On a
+    /// claude panel it is dropped; on a codex panel it is codex's notify when
+    /// it names no conversation ([`Multiplexer::turn_claim`]).
     Unproven,
 }
 
@@ -71,10 +70,10 @@ impl Multiplexer {
         }
     }
 
-    /// What `signal` is to its panel (`docs/design.md` §7.10). A claude
-    /// panel's own claude proves itself by construction, so only a signal
-    /// proven its own counts there. A codex panel's turns are its screen's,
-    /// and its notify, which names no conversation, reports its message.
+    /// What `signal` is to its panel (`docs/design.md` §7.10). On a claude
+    /// panel only a signal proven its own claude's counts. A codex panel's
+    /// turns are its screen's, and its notify, which names no conversation,
+    /// reports its message.
     pub(super) fn turn_claim(&self, signal: &TurnSignal) -> TurnClaim {
         let codex = || {
             self.manifests
@@ -642,9 +641,8 @@ mod tests {
     }
 
     /// A hook that cannot tell whose it is (no claude named, or its birth
-    /// unread) is not a Hook-mode panel's own claude's, which always proves
-    /// itself: its Stop settles nothing, and no `SessionStart` of it moves
-    /// the conversation.
+    /// unread) is never counted a Hook-mode panel's own claude's: its Stop
+    /// settles nothing, and no `SessionStart` of it moves the conversation.
     #[tokio::test]
     async fn a_hook_that_cannot_tell_is_dropped_on_a_hook_panel() {
         for claude in [
@@ -782,8 +780,8 @@ mod tests {
     }
 
     /// Each panel counts only its own turn signal, wherever it runs. A
-    /// claude panel's own claude proves itself; codex's notify names no
-    /// conversation. A nested claude's, proven so, a foreign one, unproven
+    /// claude panel's own claude is shown its own by its `CLAUDE_PID`;
+    /// codex's notify names no conversation. A nested claude's, proven so, a foreign one, unproven
     /// and naming another conversation, and on a claude panel any unproven
     /// one are dropped: no turn end, no message.
     #[tokio::test]

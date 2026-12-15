@@ -349,9 +349,7 @@ pub fn run(
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     runtime.block_on(async move {
         let (_guard, terminal, mut mux, signal, control) =
-            setup(config, session, prefix, LaunchMode::Fresh, |mux| {
-                mux.fresh_starts_claude(main_cli, &roles)
-            })?;
+            setup(config, session, prefix, LaunchMode::Fresh)?;
         mux.connect_hosts(Vec::new());
         spawn_fresh_roster(&mut mux, &roles, main_cli)?;
         event_loop(terminal, mux, signal, control).await
@@ -399,9 +397,7 @@ pub fn run_resumed(
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     runtime.block_on(async move {
         let (_guard, terminal, mut mux, signal, control) =
-            setup(config, session, prefix, LaunchMode::Resume, |mux| {
-                mux.resume_starts_claude(&record)
-            })?;
+            setup(config, session, prefix, LaunchMode::Resume)?;
         restore_roster(&mut mux, &record)?;
         event_loop(terminal, mux, signal, control).await
     })
@@ -444,16 +440,13 @@ fn require_tty() -> Result<()> {
 /// The resolved type of the ratatui terminal the event loop drives.
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-/// Build the [`Multiplexer`] (with its socket servers), prove this machine's
-/// claude, then take the terminal over. A launch that starts a claude waits
-/// for the proof on the plain screen, where Ctrl-C still stops caucus; any
-/// other proves it off the loop. Shared by the fresh-launch and resume paths.
+/// Build the [`Multiplexer`] (with its socket servers), then take the
+/// terminal over. Shared by the fresh-launch and resume paths.
 fn setup(
     config: Config,
     session: Session,
     prefix: char,
     mode: LaunchMode,
-    starts_claude: impl FnOnce(&Multiplexer) -> bool,
 ) -> Result<(
     TerminalGuard,
     Term,
@@ -464,14 +457,8 @@ fn setup(
     let mouse = config.settings.mouse;
     // Panels tile the *body* — the whole screen minus the one-row status bar.
     let area = body_area(whole_screen()?);
-    let (mut mux, signal_server, control_server) =
+    let (mux, signal_server, control_server) =
         Multiplexer::new(session, config, area, prefix, mode).context("build multiplexer")?;
-    if starts_claude(&mux) {
-        eprintln!("checking claude …");
-        mux.prove_claude();
-    } else {
-        mux.prove_claude_in_background();
-    }
     let guard = TerminalGuard::enter(mouse)?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(io::stdout())).context("init ratatui terminal")?;
@@ -516,8 +503,8 @@ fn spawn_fresh_roster(
 /// last.
 fn restore_roster(mux: &mut Multiplexer, record: &SessionRecord) -> Result<()> {
     const NOT_RESTORED: &str = "could not be restored on resume";
-    // Checked once, before anything is restored, so a missing hook or an
-    // unproven claude refuses the whole resume.
+    // Checked once, before anything is restored, so a missing hook refuses
+    // the whole resume.
     if let Err(why) = mux.check_resume_claude(record) {
         bail!("cannot resume session {}: {why}", record.id);
     }
@@ -1126,44 +1113,26 @@ mod tests {
     use super::*;
     use crate::session::record::PanelRecord;
 
-    /// A resume that would start a claude where caucus's hooks are missing,
-    /// or where the claude cannot prove its hook signals by its version or
-    /// by how its birth environment reads, is refused with the reason before
-    /// anything is restored: no panel is started and the session record is
-    /// left as it was.
+    /// A resume that would start a claude where caucus's hooks are missing
+    /// is refused with the reason before anything is restored: no panel is
+    /// started and the session record is left as it was.
     #[tokio::test]
     async fn a_resume_where_a_claude_cannot_start_restores_nothing() {
-        use crate::session::runtime::test_support::{
-            mux, old_claude, unreadable_claude, without_claude_hooks,
-        };
-        for (setup, says) in [
-            (
-                without_claude_hooks as fn(&mut Multiplexer, &tempfile::TempDir),
-                "caucus init --install-hook",
-            ),
-            (old_claude, "update claude to ≥2.1.246"),
-            (unreadable_claude, "birth-env read failed"),
-        ] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let mut mux = mux(&tmp);
-            setup(&mut mux, &tmp);
-            resume_is_refused(&mut mux, &tmp, says);
-        }
+        use crate::session::runtime::test_support::{mux, without_claude_hooks};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        without_claude_hooks(&mut mux, &tmp);
+        resume_is_refused(&mut mux, &tmp, "caucus init --install-hook");
     }
 
-    /// Only a launch that starts a claude on this machine proves one: a
-    /// codex-only roster, or a resume whose claudes run on a sub-host, waits
-    /// on no `claude --version`.
+    /// Only a resume that starts a claude on this machine checks caucus's
+    /// hooks here: one whose claudes run on a sub-host leaves that to its
+    /// daemon.
     #[tokio::test]
-    async fn only_a_launch_that_starts_a_claude_here_proves_it() {
+    async fn only_a_resume_that_starts_a_claude_here_checks_its_hooks() {
         use crate::role::spec::AgentCli::{Claude, Codex};
         let tmp = tempfile::TempDir::new().unwrap();
         let mut mux = crate::session::runtime::test_support::mux(&tmp);
-        let roles = |names: &[&str]| names.iter().map(|r| r.to_string()).collect::<Vec<_>>();
-        assert!(!mux.fresh_starts_claude(Some(Codex), &[]));
-        assert!(!mux.fresh_starts_claude(Some(Codex), &roles(&["serious-reviewer"])));
-        assert!(mux.fresh_starts_claude(Some(Codex), &roles(&["reviewer"])));
-        assert!(mux.fresh_starts_claude(None, &[]));
 
         let panel = |role: &str, agent_cli, order_index, host: Option<&str>| PanelRecord {
             role: role.into(),

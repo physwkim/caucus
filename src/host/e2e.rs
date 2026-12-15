@@ -1,7 +1,6 @@
 //! A daemon and a link in one process, over real sockets and real PTYs.
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,14 +28,9 @@ pub(crate) struct TestDaemon {
 
 impl TestDaemon {
     pub(crate) async fn start(paths: &HostPaths) -> Self {
-        Self::proving(paths, |_| Ok(())).await
-    }
-
-    /// A daemon that proves a claude spawn's binary by `prove`.
-    pub(crate) async fn proving(paths: &HostPaths, prove: fn(&Path) -> Result<(), String>) -> Self {
         let lock = daemon::lock(paths).unwrap().expect("no other daemon");
         let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(daemon::run(paths.clone(), lock, prove, async {
+        let task = tokio::spawn(daemon::run(paths.clone(), lock, async {
             let _ = stopped.await;
         }));
         let deadline = Instant::now() + WAIT;
@@ -689,53 +683,6 @@ async fn a_restarted_host_reports_the_old_panels_gone() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-
-    link.close(WAIT).await;
-    host.stop().await;
-}
-
-/// A claude spawn its daemon has not answered when that daemon stops goes
-/// again to the next one, fresh, which proves the spawn's claude as it comes
-/// and starts it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_claude_spawn_replayed_to_a_fresh_daemon_is_proven_and_started() {
-    use std::os::unix::fs::PermissionsExt;
-    static ASKED: AtomicBool = AtomicBool::new(false);
-    fn unanswered(_: &Path) -> Result<(), String> {
-        ASKED.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_secs(60));
-        Err("never answered".into())
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = test_paths(&tmp);
-    let claude = tmp.path().join("replayed-claude");
-    std::fs::write(&claude, "#!/bin/sh\necho up\nexec cat\n").unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut host = TestDaemon::proving(&paths, unanswered).await;
-    let (link, _signals) = link(&paths, SessionId::new());
-    link.wait_connected(WAIT).await.unwrap();
-    let mut pty = link
-        .spawn(
-            PanelId::new(),
-            &PtyCommand::new(&claude),
-            80,
-            24,
-            Some(crate::role::spec::AgentCli::Claude),
-        )
-        .unwrap();
-    let deadline = Instant::now() + WAIT;
-    while !ASKED.load(Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "the spawn was never proven");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(pty.spawn_answer(), None);
-
-    host.stop().await;
-    wait_status(&link, |s| matches!(s, LinkStatus::Connecting { .. })).await;
-    let mut host = TestDaemon::start(&paths).await;
-    let mut out = String::new();
-    read_until(&mut pty, &mut out, "up").await;
-    assert_eq!(pty.spawn_answer(), Some(Ok(())));
 
     link.close(WAIT).await;
     host.stop().await;

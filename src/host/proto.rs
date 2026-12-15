@@ -85,9 +85,8 @@ pub struct SpawnSpec {
     /// (`agent::codex_trust`); main cannot write that file.
     #[serde(default)]
     pub trust_codex_cwd: bool,
-    /// It starts a claude, which runs only where caucus's hooks are installed
-    /// and once the daemon proves it, as the spawn comes
-    /// (`agent::claude_proof`); one that cannot is refused with the reason.
+    /// It starts a claude, which runs only where caucus's hooks are
+    /// installed; one where they are not is refused with the reason.
     #[serde(default)]
     pub claude: bool,
 }

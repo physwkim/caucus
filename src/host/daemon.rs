@@ -18,7 +18,6 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::io::Write as _;
@@ -38,7 +37,6 @@ use super::proto::{
     PROTO_VERSION, SpawnSpec, encode,
 };
 use super::{HostPaths, home_relative, private_dir};
-use crate::agent::claude_proof::ClaudeBinary;
 use crate::line_io::{CappedLine, read_capped_line};
 use crate::pty::LocalPty;
 use crate::session::id::{PanelId, SessionId};
@@ -128,12 +126,7 @@ pub fn serve(paths: HostPaths) -> Result<()> {
         return Ok(());
     };
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
-    runtime.block_on(run(
-        paths,
-        lock,
-        crate::agent::claude_proof::prove_binary,
-        terminated(),
-    ))
+    runtime.block_on(run(paths, lock, terminated()))
 }
 
 async fn terminated() {
@@ -153,11 +146,10 @@ async fn terminated() {
 
 /// Serve until `shutdown` resolves, or until a main in another protocol finds
 /// no panel here and another build in this daemon's file; then kill every
-/// panel. `prove` proves the claude a claude spawn would run, as one comes.
+/// panel.
 pub(crate) async fn run(
     paths: HostPaths,
     lock: DaemonLock,
-    prove: fn(&Path) -> Result<(), String>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     // Read now: off Linux the image is read by path, which an upgrade may
@@ -183,12 +175,7 @@ pub(crate) async fn run(
     let (events_tx, mut events) = mpsc::channel(1024);
     let accept = tokio::spawn(accept_loop(listener, events_tx));
     let (chores_done, mut chore_replies) = mpsc::unbounded_channel();
-    let (proofs_done, mut proofs) = mpsc::unbounded_channel();
-    let mut daemon = Daemon::new(
-        paths.clone(),
-        chores_done,
-        HostClaude::new(prove, proofs_done),
-    );
+    let mut daemon = Daemon::new(paths.clone(), chores_done);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut load_tick = tokio::time::interval(LOAD_EVERY);
@@ -215,7 +202,6 @@ pub(crate) async fn run(
                 tokio::spawn(refuse(other.write, msg));
             },
             Some((link, frame)) = chore_replies.recv() => daemon.reply(&link, &frame),
-            Some((binary, verdict)) = proofs.recv() => daemon.proven(binary, verdict),
             Some((signal, reply)) = signals.signals().recv() => {
                 // Main answers a sub-host signal too late to hold a hook, so
                 // the hook is released at once (an empty reply means allow).
@@ -777,88 +763,12 @@ struct Daemon {
     last_probe: Instant,
     /// `None` once shutdown has drained it.
     chores: Option<Chores>,
-    claude: HostClaude,
-}
-
-/// The claude a claude spawn here would run, proven as such a spawn comes
-/// (`agent::claude_proof`): only a pass is kept, for that binary as it was.
-struct HostClaude {
-    prove: fn(&Path) -> Result<(), String>,
-    proven: Option<ClaudeBinary>,
-    /// The spawns each running proof holds, by the binary it proves.
-    proving: HashMap<ClaudeBinary, Vec<Held>>,
-    /// Where a proof's verdict goes, for [`Daemon::proven`].
-    done: mpsc::UnboundedSender<(ClaudeBinary, Result<(), String>)>,
-}
-
-/// A claude spawn waiting on its proof, with the frames for its panel that
-/// came meanwhile.
-struct Held {
-    link: Link,
-    panel: PanelId,
-    spec: SpawnSpec,
-    frames: Vec<ClientFrame>,
-}
-
-impl HostClaude {
-    fn new(
-        prove: fn(&Path) -> Result<(), String>,
-        done: mpsc::UnboundedSender<(ClaudeBinary, Result<(), String>)>,
-    ) -> Self {
-        Self {
-            prove,
-            proven: None,
-            proving: HashMap::new(),
-            done,
-        }
-    }
-
-    fn held(&self, panel: PanelId) -> Option<&Held> {
-        self.proving.values().flatten().find(|h| h.panel == panel)
-    }
-
-    fn held_mut(&mut self, panel: PanelId) -> Option<&mut Held> {
-        self.proving
-            .values_mut()
-            .flatten()
-            .find(|h| h.panel == panel)
-    }
-
-    fn holds_for(&self, link: &Link) -> bool {
-        self.proving.values().flatten().any(|h| h.link == *link)
-    }
-
-    /// Hold `held` until `binary` is proven, proving it on a thread of its
-    /// own unless a proof of it runs.
-    fn hold(&mut self, binary: ClaudeBinary, held: Held) {
-        match self.proving.entry(binary) {
-            Entry::Occupied(mut waiting) => waiting.get_mut().push(held),
-            Entry::Vacant(waiting) => {
-                let (prove, done, binary) = (self.prove, self.done.clone(), waiting.key().clone());
-                waiting.insert(vec![held]);
-                std::thread::spawn(move || {
-                    let verdict = prove(&binary.path);
-                    let _ = done.send((binary, verdict));
-                });
-            }
-        }
-    }
-
-    fn unhold(&mut self, panel: PanelId) {
-        for waiting in self.proving.values_mut() {
-            waiting.retain(|h| h.panel != panel);
-        }
-    }
 }
 
 impl Daemon {
     /// A worktree request's answer goes to `chores_done`, for the run loop to
     /// send to the link's connection.
-    fn new(
-        paths: HostPaths,
-        chores_done: mpsc::UnboundedSender<(Link, DaemonFrame)>,
-        claude: HostClaude,
-    ) -> Self {
+    fn new(paths: HostPaths, chores_done: mpsc::UnboundedSender<(Link, DaemonFrame)>) -> Self {
         let caucus_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus"));
         Self {
             hostname: hostname(),
@@ -870,7 +780,6 @@ impl Daemon {
             links: HashMap::new(),
             last_probe: Instant::now(),
             chores: Some(Chores::start(chores_done)),
-            claude,
         }
     }
 
@@ -936,7 +845,6 @@ impl Daemon {
                 self.links.retain(|link, state| {
                     matches!(state.attached, Attachment::Connected(_))
                         || self.panels.values().any(|p| p.link == *link)
-                        || self.claude.holds_for(link)
                 });
             }
             ConnEvent::OtherProtocol(other) if self.panels.is_empty() => return Some(other),
@@ -1040,68 +948,22 @@ impl Daemon {
         }
     }
 
-    /// Start `panel` from `spec`, unless `claude` refuses it, and tell its
+    /// Start `panel` from `spec`, unless `allowed` refuses it, and tell its
     /// link which.
-    fn start(&mut self, link: Link, panel: PanelId, spec: &SpawnSpec, claude: Result<(), String>) {
-        let started = spawn_panel(link.clone(), spec, self.panel_path.as_deref(), claude);
+    fn start(&mut self, link: Link, panel: PanelId, spec: &SpawnSpec, allowed: Result<(), String>) {
+        let started = spawn_panel(link.clone(), spec, self.panel_path.as_deref(), allowed);
         let refused = started.refused.clone();
         self.panels.insert(panel, started);
         self.reply(&link, &DaemonFrame::Spawned { panel, refused });
     }
 
-    /// A claude spawn is refused where caucus's hooks are not installed, or
-    /// its claude cannot be found; it starts at once for the binary last
-    /// proven, and otherwise waits while its binary is proven.
-    fn spawn_claude(&mut self, link: Link, panel: PanelId, spec: SpawnSpec) {
-        let search = spec
-            .env
-            .get("PATH")
-            .map(OsString::from)
-            .or_else(|| self.panel_path.as_ref().map(OsString::from))
-            .or_else(|| std::env::var_os("PATH"));
-        let binary = self
-            .paths
+    /// Whether a claude may start here: once caucus's hooks are installed.
+    fn claude_hooks(&self) -> Result<(), String> {
+        self.paths
             .claude_dir
             .as_deref()
             .ok_or_else(|| "$HOME is not set".to_owned())
             .and_then(crate::hook::check_installed)
-            .and_then(|()| ClaudeBinary::find(&spec.program, search.as_deref()));
-        match binary {
-            Err(why) => self.start(link, panel, &spec, Err(why)),
-            Ok(binary) if self.claude.proven.as_ref() == Some(&binary) => {
-                self.start(link, panel, &spec, Ok(()));
-            }
-            Ok(binary) => self.claude.hold(
-                binary,
-                Held {
-                    link,
-                    panel,
-                    spec,
-                    frames: Vec::new(),
-                },
-            ),
-        }
-    }
-
-    /// `binary`'s proof came: each spawn it held starts, or is refused with
-    /// its reason, then takes the frames that came for it meanwhile.
-    fn proven(&mut self, binary: ClaudeBinary, verdict: Result<(), String>) {
-        let held = self.claude.proving.remove(&binary).unwrap_or_default();
-        if verdict.is_ok() {
-            self.claude.proven = Some(binary);
-        }
-        for Held {
-            link,
-            panel,
-            spec,
-            frames,
-        } in held
-        {
-            self.start(link.clone(), panel, &spec, verdict.clone());
-            for frame in frames {
-                self.on_frame(link.clone(), frame);
-            }
-        }
     }
 
     fn reply(&mut self, link: &Link, frame: &DaemonFrame) {
@@ -1182,11 +1044,7 @@ impl Daemon {
             | ClientFrame::RemoveWorktree { .. }
             | ClientFrame::SignalsSeen { panel: None, .. } => unreachable!("answered above"),
         };
-        let owner = self
-            .panels
-            .get(&panel_id)
-            .map(|p| &p.link)
-            .or_else(|| self.claude.held(panel_id).map(|h| &h.link));
+        let owner = self.panels.get(&panel_id).map(|p| &p.link);
         if owner.is_some_and(|owner| *owner != link) {
             self.reply(
                 &link,
@@ -1194,24 +1052,6 @@ impl Daemon {
                     msg: format!("panel {panel_id} belongs to another session or host"),
                 },
             );
-            return;
-        }
-        if let Some(held) = self.claude.held_mut(panel_id) {
-            match frame {
-                // A replay of the spawn it holds.
-                ClientFrame::Spawn { .. } => {}
-                ClientFrame::Kill { panel } => {
-                    self.claude.unhold(panel);
-                    self.reply(
-                        &link,
-                        &DaemonFrame::Exited {
-                            panel,
-                            reason: Some("killed".into()),
-                        },
-                    );
-                }
-                frame => held.frames.push(frame),
-            }
             return;
         }
         match frame {
@@ -1225,8 +1065,14 @@ impl Daemon {
                     let refused = p.refused.clone();
                     self.reply(&link, &DaemonFrame::Spawned { panel, refused });
                 }
-                None if spec.claude => self.spawn_claude(link, panel, spec),
-                None => self.start(link, panel, &spec, Ok(())),
+                None => {
+                    let allowed = if spec.claude {
+                        self.claude_hooks()
+                    } else {
+                        Ok(())
+                    };
+                    self.start(link, panel, &spec, allowed);
+                }
             },
             ClientFrame::Input {
                 panel,
@@ -1507,14 +1353,14 @@ fn panel_path(state_dir: &Path, caucus_bin: &Path) -> Option<String> {
     Some(format!("{bin}:{path}"))
 }
 
-/// Start `spec`'s panel, unless it is a claude that `claude` refuses.
+/// Start `spec`'s panel, unless `allowed` refuses it.
 fn spawn_panel(
     link: Link,
     spec: &SpawnSpec,
     path: Option<&str>,
-    claude: Result<(), String>,
+    allowed: Result<(), String>,
 ) -> DPanel {
-    if let Err(why) = claude {
+    if let Err(why) = allowed {
         return refused(link, spec, &why);
     }
     let mut command = spec.to_command();
@@ -1603,7 +1449,6 @@ mod tests {
                 claude_dir: None,
             },
             chores_done,
-            HostClaude::new(|_| Ok(()), mpsc::unbounded_channel().0),
         );
         let (tx, rx) = mpsc::channel(CONNECTION_QUEUE);
         let (kick, _kicked) = oneshot::channel();
@@ -1620,154 +1465,6 @@ mod tests {
             },
         );
         (daemon, rx, tmp)
-    }
-
-    type Proofs = mpsc::UnboundedReceiver<(ClaudeBinary, Result<(), String>)>;
-
-    /// [`daemon_with_client`] with caucus's hooks installed, proving a claude
-    /// spawn's binary by `prove`, and a claude for it to start.
-    fn claude_daemon(
-        link: Link,
-        prove: fn(&Path) -> Result<(), String>,
-    ) -> (
-        Daemon,
-        mpsc::Receiver<String>,
-        Proofs,
-        PathBuf,
-        tempfile::TempDir,
-    ) {
-        use std::os::unix::fs::PermissionsExt;
-        let (mut daemon, rx, tmp) = daemon_with_client(link);
-        let claude_dir = tmp.path().join("claude-config");
-        crate::init::install_claude_hook(&claude_dir).unwrap();
-        daemon.paths.claude_dir = Some(claude_dir);
-        let (done, proofs) = mpsc::unbounded_channel();
-        daemon.claude = HostClaude::new(prove, done);
-        let claude = tmp.path().join("claude");
-        std::fs::write(&claude, "#!/bin/sh\nexec cat\n").unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (daemon, rx, proofs, claude, tmp)
-    }
-
-    fn spawn_claude(daemon: &mut Daemon, link: Link, claude: &Path) -> PanelId {
-        let panel = PanelId::new();
-        let spec = SpawnSpec {
-            program: claude.to_str().unwrap().into(),
-            args: Vec::new(),
-            cwd: None,
-            env: Default::default(),
-            cols: 80,
-            rows: 24,
-            trust_codex_cwd: false,
-            claude: true,
-        };
-        daemon.on_frame(link, ClientFrame::Spawn { panel, spec });
-        panel
-    }
-
-    /// Hand `daemon` the next proof's verdict.
-    fn settle(daemon: &mut Daemon, proofs: &mut Proofs) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok((binary, verdict)) = proofs.try_recv() {
-                return daemon.proven(binary, verdict);
-            }
-            assert!(Instant::now() < deadline, "no proof came");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    /// A claude spawn waits while its binary is proven, with the frames for
-    /// its panel, and one proof answers every spawn that came meanwhile: a
-    /// failed proof refuses them with the reason and is not kept, so the
-    /// next spawn proves again; a pass is kept, so the one after starts at
-    /// once.
-    #[test]
-    fn a_claude_spawn_is_proven_as_it_comes_and_only_a_pass_is_kept() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let session = SessionId::new();
-        let here = link(session, "sub-1");
-        let (mut daemon, mut rx, mut proofs, claude, _state) = claude_daemon(here.clone(), |_| {
-            match CALLS.fetch_add(1, Ordering::SeqCst) {
-                0 => Err("claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246".into()),
-                _ => Ok(()),
-            }
-        });
-
-        let refused = spawn_claude(&mut daemon, here.clone(), &claude);
-        assert!(!daemon.panels.contains_key(&refused), "started unproven");
-        assert!(frames(&mut rx).is_empty(), "answered unproven");
-        settle(&mut daemon, &mut proofs);
-        let p = &daemon.panels[&refused];
-        assert!(p.pty.is_none());
-        let why = "claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246";
-        assert_eq!(p.life, Life::Exited(Some(why.into())));
-        let shown = String::from_utf8_lossy(p.log.as_slices().0).into_owned();
-        assert!(shown.contains("cannot start"), "{shown}");
-        assert!(frames(&mut rx).contains(&DaemonFrame::Spawned {
-            panel: refused,
-            refused: Some(why.into()),
-        }));
-
-        let started = spawn_claude(&mut daemon, here.clone(), &claude);
-        let killed = spawn_claude(&mut daemon, here.clone(), &claude);
-        daemon.on_frame(
-            here.clone(),
-            ClientFrame::Input {
-                panel: started,
-                offset: 0,
-                data: Bytes(b"hi\n".to_vec()),
-            },
-        );
-        daemon.on_frame(here.clone(), ClientFrame::Kill { panel: killed });
-        settle(&mut daemon, &mut proofs);
-        assert!(matches!(daemon.panels[&started].life, Life::Running));
-        assert_eq!(daemon.panels[&started].input_next, 3);
-        assert!(!daemon.panels.contains_key(&killed));
-        let told = frames(&mut rx);
-        assert!(told.contains(&DaemonFrame::Spawned {
-            panel: started,
-            refused: None,
-        }));
-        assert!(told.contains(&DaemonFrame::Exited {
-            panel: killed,
-            reason: Some("killed".into()),
-        }));
-
-        let at_once = spawn_claude(&mut daemon, here.clone(), &claude);
-        assert!(matches!(daemon.panels[&at_once].life, Life::Running));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
-        daemon.kill(started);
-        daemon.kill(at_once);
-    }
-
-    /// A pass holds for the claude binary as it was proven: once it is
-    /// replaced, the next claude spawn proves it again.
-    #[test]
-    fn an_upgraded_claude_is_proven_again() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let here = link(SessionId::new(), "sub-1");
-        let (mut daemon, _rx, mut proofs, claude, _state) = claude_daemon(here.clone(), |_| {
-            CALLS.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        });
-        let first = spawn_claude(&mut daemon, here.clone(), &claude);
-        settle(&mut daemon, &mut proofs);
-        let again = spawn_claude(&mut daemon, here.clone(), &claude);
-        assert!(daemon.panels.contains_key(&again), "proven twice");
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
-
-        std::fs::write(&claude, "#!/bin/sh\n# 2.1.400\nexec cat\n").unwrap();
-        let upgraded = spawn_claude(&mut daemon, here.clone(), &claude);
-        assert!(!daemon.panels.contains_key(&upgraded), "started unproven");
-        settle(&mut daemon, &mut proofs);
-        assert!(matches!(daemon.panels[&upgraded].life, Life::Running));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
-        for panel in [first, again, upgraded] {
-            daemon.kill(panel);
-        }
     }
 
     /// A panel's turn signal goes out only after the output in front of it,
