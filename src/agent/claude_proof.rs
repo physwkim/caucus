@@ -250,7 +250,8 @@ fn version_of(program: &Path, limit: Duration) -> Result<String, String> {
     let out = crate::child_output::output_within(
         std::process::Command::new(program).arg("--version"),
         limit,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("claude --version failed: {}", out.status));
     }
@@ -370,40 +371,12 @@ mod tests {
         fake
     }
 
-    /// A version probe ends within its limit even when `claude` exits
-    /// leaving a process that keeps its output open; one whose output
-    /// closes is read whole.
-    #[test]
-    fn a_version_probe_ends_on_time_though_a_child_keeps_its_output() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let held = fake_claude(&tmp, "echo '2.1.300 (Claude Code)'\nsleep 3 &");
-        let started = Instant::now();
-        let probed = version_of(&held, Duration::from_millis(300));
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
-        assert!(
-            probed
-                .as_ref()
-                .is_err_and(|why| why.contains("kept its output open past 300ms")),
-            "{probed:?}"
-        );
-        let tmp = tempfile::TempDir::new().unwrap();
-        let closed = fake_claude(&tmp, "echo '2.1.300 (Claude Code)'");
-        assert_eq!(
-            version_of(&closed, Duration::from_secs(5)),
-            Ok("2.1.300 (Claude Code)\n".into())
-        );
-    }
-
-    /// A probe given up leaves nothing its `claude` started running, whether
-    /// the wrapper exited leaving a child that holds its output or still
-    /// runs.
+    /// A `claude` that answers and exits, leaving a child that holds its
+    /// output, is read for that answer; one that never exits is given up.
+    /// Either way nothing it started is left running.
     #[test]
     fn a_probe_whose_wrapper_leaves_a_child_leaves_nothing_running() {
-        for wrapper_ends in ["", "exec sleep 31"] {
+        for (wrapper_ends, answers, limit) in [("", true, 3000), ("exec sleep 31", false, 300)] {
             let tmp = tempfile::TempDir::new().unwrap();
             let pid_file = tmp.path().join("child");
             let fake = fake_claude(
@@ -413,7 +386,18 @@ mod tests {
                     pid_file.display()
                 ),
             );
-            assert!(version_of(&fake, Duration::from_millis(300)).is_err());
+            let started = Instant::now();
+            let answer = version_of(&fake, Duration::from_millis(limit));
+            if answers {
+                assert_eq!(answer.as_deref(), Ok("2.1.300 (Claude Code)\n"));
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "{:?}",
+                    started.elapsed()
+                );
+            } else {
+                assert!(answer.is_err(), "{answer:?}");
+            }
             let child: libc::pid_t = std::fs::read_to_string(&pid_file)
                 .unwrap()
                 .trim()

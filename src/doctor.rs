@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::child_output::{Drain, output_within};
+use crate::child_output::{CLOSE_GRACE, Pipes, output_within};
 use crate::config::Config;
 use crate::config::hosts::{HostConfig, HostReach};
 use crate::host::HostPaths;
@@ -744,7 +744,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"{}");
     }
-    let mut stderr = Drain::new(child.stderr.take());
+    let pipes = Pipes::read(&mut child);
 
     // Once the hook process has exited, any successful post's connect is
     // already queued on the listener — a short grace is enough to drain it,
@@ -767,7 +767,6 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
                 if exited_at.is_some_and(|t| now >= t + EXIT_GRACE) {
                     break false;
                 }
-                stderr.read_ready();
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(e) => {
@@ -787,8 +786,8 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     child
         .wait()
         .map_err(|e| format!("hook did not deliver and could not be reaped: {e}"))?;
-    stderr.read_ready();
-    let stderr = stderr.into_bytes();
+    pipes.wait_closed(std::time::Instant::now() + CLOSE_GRACE);
+    let (_, stderr) = pipes.into_bytes();
     let stderr = String::from_utf8_lossy(&stderr);
     let stderr = stderr.trim();
     if stderr.is_empty() {
@@ -891,6 +890,34 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// A hook that posts and writes more to stderr than a pipe holds,
+    /// before its post or after it, is read while it writes, so it passes
+    /// without waiting out the deadline.
+    #[test]
+    fn a_posting_hook_writing_past_a_pipe_passes_on_time() {
+        for (first, then) in [("s.sendall(b'{}')", "w()"), ("w()", "s.sendall(b'{}')")] {
+            let hook = format!(
+                "python3 -c \"import os, socket, sys\n\
+                 def w(): sys.stderr.write('e' * 200000); sys.stderr.flush()\n\
+                 s = socket.socket(socket.AF_UNIX)\n\
+                 s.connect(os.environ['CAUCUS_SOCK'])\n\
+                 {first}\n{then}\n\""
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = Instant::now();
+            std::thread::spawn(move || tx.send(signal_selftest(&hook)));
+            let check = rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{first}, then {then}: the self-test hung"));
+            assert_eq!(check.severity, Severity::Ok, "detail: {}", check.detail);
+            assert!(
+                started.elapsed() < SELFTEST_DEADLINE,
+                "{first}, then {then}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     /// A hook that writes more to stderr than a pipe holds still exits, so
