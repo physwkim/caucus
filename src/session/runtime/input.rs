@@ -158,6 +158,8 @@ pub(super) struct Opened {
     pub(super) working: bool,
     /// The panel's watch it armed.
     pub(super) watch: Option<super::rounds::WatchId>,
+    /// The panel's turn mark before it.
+    pub(super) mark: crate::agent::manifest::TurnMark,
 }
 
 /// What a paste whose Enter is owed opened ([`Multiplexer::pasted_turn`]).
@@ -168,6 +170,9 @@ pub(super) struct PastedTurn {
     pub(super) turn: Option<usize>,
     /// The panel's watch it armed.
     pub(super) watch: Option<super::rounds::WatchId>,
+    /// The panel's turn mark before the paste: a watch started before it
+    /// waits on an earlier turn.
+    pub(super) mark: crate::agent::manifest::TurnMark,
 }
 
 /// What a submitted line is, for [`Multiplexer::open_turn`].
@@ -1055,6 +1060,7 @@ impl Multiplexer {
     /// is not held by a stale timestamp left from the line just sent.
     pub(super) fn open_turn(&mut self, panel_id: PanelId, kind: Submission) -> Opened {
         self.compose_since.remove(&panel_id);
+        let mark = self.panel_turn_mark(panel_id);
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == panel_id) else {
             return Opened::default();
         };
@@ -1092,6 +1098,7 @@ impl Multiplexer {
             watch: (kind == Submission::Work)
                 .then(|| self.arm_worker_watch(panel_id))
                 .flatten(),
+            mark,
         }
     }
 
@@ -1123,7 +1130,7 @@ impl Multiplexer {
         {
             warn!(panel = %panel_id, error = %err, "withdrawn turn manifest write failed");
         }
-        self.watch_past_withdrawn_turn(panel_id);
+        self.watch_past_withdrawn_turn(panel_id, pasted.mark);
     }
 
     /// Single owner of lane-event appends for a live panel (Invariant I-2).

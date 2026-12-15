@@ -46,7 +46,7 @@ impl AgentStatus {
 /// mark was recorded after the moment the mark names, which is how a reader
 /// tells the current turn's message or note from an earlier turn's. Valid only
 /// against the manifest it was taken from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TurnMark(usize);
 
 /// Authoritative on-disk record for one agent (`docs/design.md` §8.1).

@@ -703,9 +703,9 @@ impl Multiplexer {
                             p.map_or(0, |p| p.capture().total_turns())
                         });
                         if turn.is_some() || opened.watch.is_some() {
-                            let watch = opened.watch;
-                            self.pasted_turn
-                                .insert(panel, super::input::PastedTurn { turn, watch });
+                            let (watch, mark) = (opened.watch, opened.mark);
+                            let pasted = super::input::PastedTurn { turn, watch, mark };
+                            self.pasted_turn.insert(panel, pasted);
                         }
                     }
                 }

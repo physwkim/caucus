@@ -703,14 +703,15 @@ impl Multiplexer {
         }
     }
 
-    /// The panel's turn was withdrawn, its prompt never submitted: a watch
-    /// still on it that has not settled reads nothing of that turn.
-    pub(super) fn watch_past_withdrawn_turn(&mut self, panel: PanelId) {
+    /// The panel's turn, opened by a paste at `pasted`, was withdrawn, its
+    /// prompt never submitted: a watch started since that has not settled
+    /// reads nothing of it. One started before waits on an earlier turn.
+    pub(super) fn watch_past_withdrawn_turn(&mut self, panel: PanelId, pasted: TurnMark) {
         let mark = self.panel_turn_mark(panel);
-        if let Some(w) = self
+        for w in self
             .watches
             .iter_mut()
-            .find(|w| w.panel == panel && w.settled.is_none())
+            .filter(|w| w.panel == panel && w.settled.is_none() && w.turn_start >= pasted)
         {
             w.turn_start = mark;
         }
@@ -1408,7 +1409,7 @@ impl Multiplexer {
 
     /// The current end of `panel`'s manifest timeline (the start, for a panel
     /// with no manifest).
-    fn panel_turn_mark(&self, panel: PanelId) -> TurnMark {
+    pub(super) fn panel_turn_mark(&self, panel: PanelId) -> TurnMark {
         self.manifests
             .get(&panel)
             .map(|m| m.mark())
@@ -2526,6 +2527,39 @@ mod tests {
         id
     }
 
+    /// A paste the user withdraws leaves alone a watch armed before it: the
+    /// turn that watch waits on ended before the paste, and is its result.
+    #[tokio::test]
+    async fn a_withdrawn_paste_keeps_an_earlier_watchs_finished_turn() {
+        use crate::session::runtime::input::{PastedTurn, Submission};
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = push_cat_panel(&mut mux, "main", PanelState::Working);
+        mux.main_panel_id = Some(main);
+        let worker = push_claude_panel(&mut mux, "worker", PanelState::Idle);
+        finish_turn(&mut mux, worker, "T1 done");
+        assert!(mux.worker_watched(worker));
+
+        let opened = mux.open_turn(worker, Submission::Work);
+        assert!(
+            opened.watch.is_none(),
+            "the earlier watch still owns the panel"
+        );
+        let turns = mux.panels[1].capture().total_turns();
+        let pasted = PastedTurn {
+            turn: Some(turns),
+            watch: opened.watch,
+            mark: opened.mark,
+        };
+        mux.pasted_turn.insert(worker, pasted);
+        mux.withdraw_pasted_turn(worker);
+        mux.poll_worker_watches();
+
+        let w = &mux.watches[watch_of(&mux, worker)];
+        assert_eq!(w.captured, ["T1 done"]);
+        mux.shutdown();
+    }
+
     /// A watch main configured on a worker whose prompt the user then took
     /// reads nothing of the turn that prompt opened and that was withdrawn.
     #[tokio::test]
@@ -2542,6 +2576,7 @@ mod tests {
         let pasted = PastedTurn {
             turn: Some(turns),
             watch: opened.watch,
+            mark: opened.mark,
         };
         mux.pasted_turn.insert(worker, pasted);
         let mode = Some(ReadPanelMode::SinceLastTurn);
