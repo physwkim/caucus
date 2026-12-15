@@ -1305,6 +1305,7 @@ mod tests {
         let (mut mux, _signal, _control) =
             super::Multiplexer::new(session, config, area(), 'a', super::LaunchMode::Fresh)
                 .unwrap();
+        mux.claude = crate::agent::claude_proof::ClaudeProof::proven();
         let err = mux.spawn_panel("bl-main", None, None, None).unwrap_err();
         let expected = tmp.path().join("gate").join("blgate.json");
         assert!(
