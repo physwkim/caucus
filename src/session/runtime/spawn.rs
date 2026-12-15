@@ -361,10 +361,10 @@ impl Multiplexer {
         // intention recorded earlier and hoped for.
         let mut mf = outcome.manifest;
         mf.worktree_path = worktree_path;
-        // Read once, here: a claude whose birth env this machine cannot read
-        // has hooks that prove nothing.
-        if mf.agent_cli == AgentCli::Claude && !panel.pty.birth_env_readable() {
-            warn!(panel = %panel_id, "cannot read the claude's birth environment; it runs in Screen mode");
+        if mf.agent_cli == AgentCli::Claude
+            && let Err(why) = claude_proof(&panel.pty, remote.as_ref().map(|t| &t.info))
+        {
+            warn!(panel = %panel_id, %why, "its claude cannot prove its signals; it runs in Screen mode");
             mf.screen_mode = true;
         }
         let created = mf
@@ -914,6 +914,25 @@ impl Multiplexer {
     pub(crate) fn create_role_worktree(&self, role: &str) -> Result<WorktreeHandle, McpError> {
         let req = self.role_worktree_request(role);
         create_worktree(&req).map_err(|err| McpError::Tool(format!("worktree create: {err}")))
+    }
+}
+
+/// Whether the claude just started in `pty` proves its hook signals, decided
+/// once at its spawn (`docs/design.md` §7.10): on a sub-host as its daemon
+/// said in `host`'s welcome, here by its birth environment and its version.
+pub(super) fn claude_proof(
+    pty: &crate::pty::Pty,
+    host: Option<&crate::host::proto::HostInfo>,
+) -> Result<(), String> {
+    match (pty, host) {
+        (_, Some(info)) => info
+            .claude_proof
+            .clone()
+            .map_err(|why| format!("on host {}: {why}", info.hostname)),
+        (crate::pty::Pty::Local(local), None) if !local.birth_env_readable() => {
+            Err("cannot read its claude's birth environment".into())
+        }
+        _ => crate::signal::post::claude_proof(),
     }
 }
 

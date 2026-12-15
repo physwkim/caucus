@@ -1857,7 +1857,7 @@ mod tests {
     /// A prompt holding the caucus `sends` was submitted on `id` into the
     /// turn `prompt_id`.
     fn submitted(mux: &mut Multiplexer, id: PanelId, prompt_id: &str, sends: &[SendId]) {
-        let mut signal = crate::signal::LifecycleSignal::now(
+        let signal = crate::signal::LifecycleSignal::now(
             mux.session.id,
             id,
             crate::signal::LifecycleKind::PromptSubmit {
@@ -1865,11 +1865,8 @@ mod tests {
                 sends: sends.to_vec(),
             },
             serde_json::Value::Null,
-        );
-        signal.claude = Some(crate::signal::HookClaude {
-            pid: 1,
-            started_by: Some(crate::signal::StartedBy::NoClaude),
-        });
+        )
+        .proven();
         mux.handle_bound_lifecycle(signal);
     }
 
@@ -1882,7 +1879,8 @@ mod tests {
             crate::signal::TurnKind::Stop,
             None,
             serde_json::Value::Null,
-        );
+        )
+        .proven();
         signal.sends_taken = taken.to_vec();
         mux.ingest_signal(crate::signal::SignalEvent::Turn(signal), None, None);
     }
@@ -2765,7 +2763,8 @@ mod tests {
             crate::signal::TurnKind::Stop,
             None,
             serde_json::Value::Null,
-        );
+        )
+        .proven();
         mux.handle_signal(signal);
     }
 
@@ -2996,6 +2995,51 @@ mod tests {
         mux.shutdown();
     }
 
+    /// A Hook-mode panel's command ends only by its own claude's hook: a
+    /// `PostCompact` that does not prove it, a nested claude's or one that
+    /// cannot tell, leaves it running.
+    #[tokio::test]
+    async fn a_command_ends_only_by_its_own_claudes_hook() {
+        use crate::signal::{HookClaude, SignalEvent, StartedBy};
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let id = hooked_worker(&mut mux);
+        let mut compact = send(&mut mux, id, "/compact", true);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(compact.try_recv(), Ok(ControlResponse::Ok));
+        mux.enters_written(id);
+
+        let session = mux.session.id;
+        let compacted = |claude| {
+            let mut signal = crate::signal::LifecycleSignal::now(
+                session,
+                id,
+                crate::signal::LifecycleKind::PostCompact {
+                    trigger: crate::signal::CompactTrigger::Manual,
+                },
+                serde_json::Value::Null,
+            );
+            signal.claude = claude;
+            SignalEvent::Lifecycle(signal)
+        };
+        let nested = HookClaude {
+            pid: 200,
+            started_by: Some(StartedBy::Claude(1)),
+        };
+        let untold = HookClaude {
+            pid: 300,
+            started_by: None,
+        };
+        for claude in [Some(nested), Some(untold), None] {
+            mux.ingest_signal(compacted(claude), None, None);
+            assert!(mux.command_of(id).is_some(), "{claude:?}");
+        }
+        mux.ingest_signal(compacted(Some(HookClaude::own())), None, None);
+        assert!(mux.command_of(id).is_none());
+        mux.shutdown();
+    }
+
     /// A Stop that fired before a `/compact`'s `\r`, the previous turn's
     /// arriving late, leaves the command running: slash commands are still
     /// refused. Its own `PostCompact`, fired after the `\r`, ends it. Both
@@ -3020,7 +3064,8 @@ mod tests {
             crate::signal::TurnKind::Stop,
             None,
             serde_json::Value::Null,
-        );
+        )
+        .proven();
         stop.fired_ns = Some(late);
         mux.ingest_signal(SignalEvent::Turn(stop), None, None);
         assert!(mux.command_of(id).is_some(), "ended by a late Stop");
@@ -3037,7 +3082,8 @@ mod tests {
                 trigger: crate::signal::CompactTrigger::Manual,
             },
             serde_json::Value::Null,
-        );
+        )
+        .proven();
         mux.ingest_signal(SignalEvent::Lifecycle(compacted), None, None);
         assert!(mux.command_of(id).is_none());
         mux.shutdown();

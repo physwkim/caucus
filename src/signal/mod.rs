@@ -637,6 +637,35 @@ pub enum StartedBy {
 }
 
 #[cfg(test)]
+impl HookClaude {
+    /// A panel's own claude, as its hook proves it.
+    pub(crate) fn own() -> Self {
+        Self {
+            pid: 1,
+            started_by: Some(StartedBy::NoClaude),
+        }
+    }
+}
+
+#[cfg(test)]
+impl TurnSignal {
+    /// This signal, posted by the panel's own claude.
+    pub(crate) fn proven(mut self) -> Self {
+        self.claude = Some(HookClaude::own());
+        self
+    }
+}
+
+#[cfg(test)]
+impl LifecycleSignal {
+    /// This signal, posted by the panel's own claude.
+    pub(crate) fn proven(mut self) -> Self {
+        self.claude = Some(HookClaude::own());
+        self
+    }
+}
+
+#[cfg(test)]
 mod tests {
     /// A deliver fits while its line and newline are within the client's cap,
     /// JSON escaping counted.

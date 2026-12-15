@@ -414,19 +414,28 @@ impl Multiplexer {
         signal: TurnSignal,
         reply: Option<tokio::sync::oneshot::Sender<crate::signal::StopDirective>>,
     ) {
+        match self.turn_claim(&signal) {
+            super::unbound::TurnClaim::Panel { moves } => {
+                self.handle_panel_signal(signal, reply, moves);
+            }
+            super::unbound::TurnClaim::Foreign => debug!(
+                panel = %signal.panel_id,
+                claude = ?signal.claude,
+                "turn signal not shown to be the panel's; dropped"
+            ),
+        }
+    }
+
+    /// [`Self::handle_signal_with_reply`] of a signal shown to be the
+    /// panel's. `moves`: its conversation becomes the panel's.
+    pub(super) fn handle_panel_signal(
+        &mut self,
+        signal: TurnSignal,
+        reply: Option<tokio::sync::oneshot::Sender<crate::signal::StopDirective>>,
+        moves: bool,
+    ) {
         use crate::signal::StopDirective;
 
-        let moves = match self.turn_claim(&signal) {
-            super::unbound::TurnClaim::Foreign => {
-                debug!(
-                    panel = %signal.panel_id,
-                    claude = ?signal.claude,
-                    "turn signal of another claude; dropped"
-                );
-                return;
-            }
-            super::unbound::TurnClaim::Panel { moves } => moves,
-        };
         let hooked = self.hook_mode(signal.panel_id);
         if hooked {
             self.hook_came(signal.panel_id, &[], signal.entered);
@@ -1438,7 +1447,7 @@ mod tests {
 
     fn lifecycle(mux: &mut Multiplexer, id: PanelId, kind: LifecycleKind) {
         let session = mux.session.id;
-        let signal = LifecycleSignal::now(session, id, kind, serde_json::Value::Null);
+        let signal = LifecycleSignal::now(session, id, kind, serde_json::Value::Null).proven();
         mux.ingest_signal(crate::signal::SignalEvent::Lifecycle(signal), None, None);
     }
 
@@ -1468,6 +1477,7 @@ mod tests {
                 Some("done".into()),
                 payload,
             )
+            .proven()
         };
 
         // In flight: the turn stays open.
@@ -1517,13 +1527,16 @@ mod tests {
         let (id, _) = working_panel_with_manifest(&mut mux);
         let session = mux.session.id;
 
-        mux.handle_signal(TurnSignal::now(
-            session,
-            id,
-            crate::signal::TurnKind::Stop,
-            Some("done".into()),
-            serde_json::json!({ "session_id": "conv-1" }),
-        ));
+        mux.handle_signal(
+            TurnSignal::now(
+                session,
+                id,
+                crate::signal::TurnKind::Stop,
+                Some("done".into()),
+                serde_json::json!({ "session_id": "conv-1" }),
+            )
+            .proven(),
+        );
 
         assert_eq!(panel_state(&mux, id), PanelState::Idle);
         mux.shutdown();
@@ -2481,13 +2494,16 @@ mod tests {
             let agent_id = mf.agent_id;
             mux.manifests.insert(id, mf);
 
-            mux.handle_signal(TurnSignal::now(
-                mux.session.id,
-                id,
-                TurnKind::Stop,
-                Some(message),
-                serde_json::Value::Null,
-            ));
+            mux.handle_signal(
+                TurnSignal::now(
+                    mux.session.id,
+                    id,
+                    TurnKind::Stop,
+                    Some(message),
+                    serde_json::Value::Null,
+                )
+                .proven(),
+            );
 
             let on_disk = crate::agent::manifest::read(&mux.session.root_dir, agent_id).unwrap();
             let recorded = on_disk.lane_events().iter().find_map(|e| match &e.kind {
@@ -2543,13 +2559,16 @@ mod tests {
         mux.manifests.insert(id, mf);
 
         let turn = |mux: &mut Multiplexer, message: String| {
-            mux.handle_signal(TurnSignal::now(
-                mux.session.id,
-                id,
-                TurnKind::Stop,
-                Some(message),
-                serde_json::Value::Null,
-            ));
+            mux.handle_signal(
+                TurnSignal::now(
+                    mux.session.id,
+                    id,
+                    TurnKind::Stop,
+                    Some(message),
+                    serde_json::Value::Null,
+                )
+                .proven(),
+            );
         };
 
         // Turn one: the agent announces the commit it made.

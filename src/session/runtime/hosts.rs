@@ -262,7 +262,7 @@ impl Multiplexer {
     pub(super) fn remote_target(&self, name: &str) -> Result<RemoteTarget> {
         let repo = self.host_repo(name)?;
         let info = match repo.link.status() {
-            LinkStatus::Connected(info) => info,
+            LinkStatus::Connected(info) => *info,
             LinkStatus::Connecting { last_error } => anyhow::bail!(
                 "host {name} is not connected{}",
                 last_error
@@ -714,13 +714,16 @@ mod tests {
     }
 
     fn stop_saying(mux: &Multiplexer, panel: PanelId, message: &str) -> SignalEvent {
-        SignalEvent::Turn(TurnSignal::now(
-            mux.session.id,
-            panel,
-            TurnKind::Stop,
-            Some(message.into()),
-            serde_json::json!({ "session_id": "conv-1" }),
-        ))
+        SignalEvent::Turn(
+            TurnSignal::now(
+                mux.session.id,
+                panel,
+                TurnKind::Stop,
+                Some(message.into()),
+                serde_json::json!({ "session_id": "conv-1" }),
+            )
+            .proven(),
+        )
     }
 
     fn git(dir: &Path, args: &[&str]) -> Result<String, String> {

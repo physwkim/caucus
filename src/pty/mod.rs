@@ -663,15 +663,6 @@ impl Pty {
         }
     }
 
-    /// [`LocalPty::birth_env_readable`] of a panel on this machine. A
-    /// sub-host's child is not read from here, and answers `true`.
-    pub(crate) fn birth_env_readable(&self) -> bool {
-        match self {
-            Pty::Local(local) => local.birth_env_readable(),
-            Pty::Remote(_) => true,
-        }
-    }
-
     /// [`LocalPty::entered_before`] of a panel on this machine. A sub-host's
     /// is told by its host with the signal, never worked out here.
     pub(crate) fn entered_before(&self, fired_ns: u64, edge: EnterEdge) -> Option<u64> {

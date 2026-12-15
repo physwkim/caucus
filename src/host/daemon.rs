@@ -876,6 +876,7 @@ impl Daemon {
                     .as_deref()
                     .ok_or_else(|| "$HOME is not set".to_owned())
                     .and_then(crate::hook::check_installed),
+                claude_proof: crate::signal::post::claude_proof(),
                 caucus_bin: self.caucus_bin.clone(),
                 signal_sock: self.paths.signal_sock.clone(),
                 session_dir,

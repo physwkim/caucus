@@ -112,7 +112,7 @@ pub enum LinkStatus {
     Connecting {
         last_error: Option<String>,
     },
-    Connected(HostInfo),
+    Connected(Box<HostInfo>),
     /// [`HostLink::close`] ran; the link will not reconnect.
     Closed,
 }
@@ -305,7 +305,7 @@ impl HostLink {
         let ready = status.wait_for(|s| !matches!(s, LinkStatus::Connecting { .. }));
         match tokio::time::timeout(timeout, ready).await {
             Ok(Ok(status)) => match &*status {
-                LinkStatus::Connected(info) => Ok(info.clone()),
+                LinkStatus::Connected(info) => Ok(HostInfo::clone(info)),
                 _ => Err(self.closed()),
             },
             Ok(Err(_)) => Err(self.closed()),
@@ -1058,7 +1058,9 @@ async fn connection<'d>(
             }
         }
     }
-    inner.status.send_replace(LinkStatus::Connected(info));
+    inner
+        .status
+        .send_replace(LinkStatus::Connected(Box::new(info)));
 
     let mut first = inner.reattach_frames();
     first.extend(retry.take());
@@ -1308,6 +1310,7 @@ mod tests {
             session_dir: "/nonexistent".into(),
             panels: Vec::new(),
             claude_hooks: Ok(()),
+            claude_proof: Ok(()),
         };
         let checkout = |dir: &str| Checkout {
             dir: dir.into(),

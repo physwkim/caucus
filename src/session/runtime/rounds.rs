@@ -5158,7 +5158,8 @@ mod tests {
             crate::signal::TurnKind::Stop,
             None,
             payload,
-        );
+        )
+        .proven();
         stop.sends_taken = mux.sends.entered(panel);
         stop
     }

@@ -755,6 +755,7 @@ fn fake_welcome() -> String {
         session_dir: "/nonexistent".into(),
         panels: Vec::new(),
         claude_hooks: Ok(()),
+        claude_proof: Ok(()),
     }))
 }
 

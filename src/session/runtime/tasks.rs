@@ -1925,7 +1925,8 @@ mod tests {
                 TurnKind::Stop,
                 None,
                 serde_json::Value::Null,
-            );
+            )
+            .proven();
             signal.sends_taken = mux.sends.entered(panel);
             mux.handle_signal(signal);
         }
@@ -2985,7 +2986,8 @@ mod tests {
                 TurnKind::Stop,
                 None,
                 serde_json::Value::Null,
-            );
+            )
+            .proven();
             mux.handle_signal_with_reply(signal, Some(tx));
             assert!(rx.try_recv().is_err(), "the hook allows the stop");
             for _ in 0..4 {
