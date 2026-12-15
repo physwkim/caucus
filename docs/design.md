@@ -1152,11 +1152,12 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   (`Attribution`: `Unknown` → `Proven` | `Untracked`)가 있고, 중첩 claude의 것이 아닌
   첫 신호가 정한 뒤로 바뀌지 않는다(`Multiplexer::owner_of`). 패널 자신의 claude는
   뜨면서 `SessionStart`를 보내고 다른 claude는 턴 안에서만 띄울 수 있으므로 그 신호가
-  먼저 와서 정한다. 정해지면 곧바로 세션 기록에 남고(`PanelRecord::attribution`),
-  resume이나 re-adopt로 그 lane을 잇는 패널은 그 기록에서 시작한다(`take_up_lane`) —
-  re-adopt된 패널은 턴 도중이라 자기 `SessionStart`가 다시 오지 않으므로, 기록이 없으면
-  중첩 claude의 신호가 먼저 와서 정할 수 있다. 기록이 없는 lane만 `Unknown`에서
-  시작한다.
+  먼저 와서 정한다. 귀속은 claude 프로세스의 것이다. 정해지면 곧바로 세션 기록에
+  남고(`PanelRecord::attribution`), 아직 돌고 있는 그 claude를 re-adopt한 Hook 모드
+  claude 패널만 그 기록에서 시작한다(`adopt_panel`) — 턴 도중이라 자기
+  `SessionStart`가 다시 오지 않으므로, 기록이 없으면 중첩 claude의 신호가 먼저 와서
+  정할 수 있다. relaunch(`caucus resume`, restart)는 새 claude — 업데이트된 판일 수
+  있다 — 를 띄우므로 `Unknown`에서 시작해 그 claude의 첫 신호가 정한다.
   - `Panel`이면 `Proven`: 그 뒤의 `Unproven` 신호는 패널의 claude가 띄운 claude(태생
     env를 읽을 수 없는 sandbox 안 등)의 것이라 그 신호만 알리지 않고 drop한다.
   - `Unproven`이면 `Untracked`: hook에 `CLAUDE_PID`를 주지 않는 claude(2.1.246 이전)나

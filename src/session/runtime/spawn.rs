@@ -385,12 +385,15 @@ impl Multiplexer {
 
     /// Take over `manifest`'s panel, which `link`'s host still runs for this
     /// session from before this caucus started (`caucus resume`). The agent
-    /// keeps its manifest, its panel id and its worktree.
+    /// keeps its manifest, its panel id and its worktree, and, being the same
+    /// claude still running, the `attribution` its lane was recorded with: a
+    /// panel any other way starts a claude whose own first signal decides it.
     pub(super) fn adopt_panel(
         &mut self,
         link: &crate::host::HostLink,
         manifest: AgentManifest,
         worktree_branch: Option<String>,
+        attribution: crate::session::record::Attribution,
     ) -> Result<PanelId> {
         let mut ids: Vec<PanelId> = self.panels.iter().map(|p| p.id).collect();
         ids.push(manifest.panel_id);
@@ -400,6 +403,9 @@ impl Multiplexer {
         let panel = lifecycle::adopt(&manifest, rect, &self.config.settings, link)?;
         let panel_id = panel.id;
         self.install_panel(panel, manifest, worktree_branch);
+        if attribution != crate::session::record::Attribution::Unknown && self.hook_mode(panel_id) {
+            self.attribution.insert(panel_id, attribution);
+        }
         Ok(panel_id)
     }
 

@@ -28,6 +28,15 @@ pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
 /// Make `mux`'s main worker one whose claude was left untracked.
 pub(crate) fn untracked_main(mux: &mut Multiplexer) {
     let main = PanelId::new();
+    let manifest = crate::agent::manifest::AgentManifest::new(
+        mux.session.id,
+        main,
+        "main",
+        "main-1",
+        crate::role::spec::AgentCli::Claude,
+        None,
+    );
+    mux.manifests.insert(main, manifest);
     mux.main_panel_id = Some(main);
     mux.attribution
         .insert(main, crate::session::record::Attribution::Untracked);

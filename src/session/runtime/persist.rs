@@ -53,21 +53,6 @@ impl Multiplexer {
         }
     }
 
-    /// `panel` carries on the lane `record` names, resumed or re-adopted: the
-    /// tasks that lane held follow it, and its attribution starts where the
-    /// lane's was decided. Only a lane never decided starts at `Unknown`.
-    pub(crate) fn take_up_lane(
-        &mut self,
-        record: &crate::session::record::PanelRecord,
-        panel: PanelId,
-        resumed: bool,
-    ) {
-        self.rebind_tasks(record.panel_id, panel, resumed);
-        if record.attribution != crate::session::record::Attribution::Unknown {
-            self.attribution.insert(panel, record.attribution);
-        }
-    }
-
     /// The record `panel` has in the session record, if it is live.
     pub(super) fn panel_record(
         &self,

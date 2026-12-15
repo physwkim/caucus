@@ -1476,6 +1476,85 @@ mod tests {
         daemon.stop().await;
     }
 
+    /// A recorded attribution belongs to the claude that earned it: a claude
+    /// panel re-adopted, its claude still running, starts from it; a lane
+    /// relaunched starts a new claude, undecided; and a codex panel never
+    /// takes one up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_re_adopted_claude_keeps_its_attribution() {
+        use crate::session::record::Attribution;
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let paths = test_paths(&host_tmp);
+        let mut daemon = TestDaemon::start(&paths).await;
+        let host = socket_host("box", paths.control_sock.clone());
+        let mut gone = mux(&tmp);
+        gone.connect_host(host.clone());
+        until("box to connect", || gone.remote_target("box").is_ok()).await;
+        let claude = push_remote_panel(&mut gone, "box");
+        assert_eq!(
+            gone.owner_of(claude, None),
+            super::super::unbound::SignalOwner::Untracked
+        );
+        let codex = push_remote_panel(&mut gone, "box");
+        let mf = gone.manifests.get_mut(&codex).unwrap();
+        mf.agent_cli = AgentCli::Codex;
+        manifest::write(mf, &gone.session.root_dir, None).unwrap();
+        gone.attribution.insert(codex, Attribution::Untracked);
+        for panel in [claude, codex] {
+            let p = gone.panels.iter_mut().find(|p| p.id == panel).unwrap();
+            p.write_input(b"up\n").unwrap();
+            until("it to run", || {
+                gone.pump_all();
+                shows(&gone, panel, "up")
+            })
+            .await;
+        }
+        gone.persist_record();
+        gone.close_hosts().await;
+
+        let (mut back, record) = resume(gone, &tmp);
+        let lane = |panel| {
+            record
+                .panels
+                .iter()
+                .find(|p| p.panel_id == Some(panel))
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(lane(codex).attribution, Attribution::Untracked);
+        let gone_claude = PanelRecord {
+            agent_id: Some(AgentId::new()),
+            panel_id: Some(PanelId::new()),
+            order_index: 2,
+            ..lane(claude)
+        };
+        back.link_hosts(vec![host], vec![lane(claude), lane(codex), gone_claude]);
+        until("every lane to be back", || {
+            back.poll_host_restores();
+            back.hosts.restores.is_empty()
+        })
+        .await;
+        assert_eq!(back.panels.len(), 3);
+        assert_eq!(back.attribution.get(&claude), Some(&Attribution::Untracked));
+        let relaunched = back
+            .panels
+            .iter()
+            .map(|p| p.id)
+            .find(|id| ![claude, codex].contains(id))
+            .unwrap();
+        for panel in [codex, relaunched] {
+            assert_eq!(back.attribution.get(&panel), None, "{panel}");
+        }
+        back.attribution.insert(codex, Attribution::Untracked);
+        back.main_panel_id = Some(codex);
+        assert!(!back.main_untracked(), "a codex main is never untracked");
+
+        back.shutdown();
+        back.close_hosts().await;
+        daemon.stop().await;
+    }
+
     /// On resume, the panels the host still has for the session that the
     /// record does not hold, running or exited, are killed there; the
     /// recorded one is adopted.

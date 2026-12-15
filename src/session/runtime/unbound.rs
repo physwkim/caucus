@@ -154,9 +154,10 @@ impl Multiplexer {
         }
     }
 
-    /// Whether `panel` was left [`Attribution::Untracked`].
+    /// Whether `panel` is a claude in Hook mode left
+    /// [`Attribution::Untracked`].
     fn untracked(&self, panel: PanelId) -> bool {
-        self.attribution.get(&panel) == Some(&Attribution::Untracked)
+        self.hook_mode(panel) && self.attribution.get(&panel) == Some(&Attribution::Untracked)
     }
 
     /// Whether the main worker's claude was left [`Attribution::Untracked`]:
@@ -727,23 +728,17 @@ mod tests {
         mux.shutdown();
     }
 
-    /// A lane's decided attribution is in the session record as soon as it
-    /// is decided, and a panel taking up that lane on resume or re-adoption
-    /// starts from it: a proven lane survives a sandboxed nested claude's
-    /// signal arriving first, an untracked one still drops its own claude's
-    /// Stop, untold again, and an undecided one is decided afresh.
+    /// A claude panel's attribution is in the session record as soon as its
+    /// first signal decides it, for a re-adoption to start from; one not yet
+    /// decided is recorded as nothing.
     #[tokio::test]
-    async fn a_lane_taken_up_again_keeps_its_attribution() {
+    async fn a_decided_attribution_is_recorded_at_once() {
         use crate::session::record::{Attribution, SessionRecord};
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
         let main = panel_with_known_id(&mut mux, "conv-main");
         mux.main_panel_id = Some(main);
         let (own, _) = claudes();
-        let sandboxed = Some(HookClaude {
-            pid: 300,
-            started_by: None,
-        });
         let proven = panel_with_known_id(&mut mux, "conv-1");
         let untracked = panel_with_known_id(&mut mux, "conv-2");
         let undecided = panel_with_known_id(&mut mux, "conv-3");
@@ -757,45 +752,20 @@ mod tests {
             None,
             None,
         );
-        mux.take_main_notice_texts();
 
         let recorded = SessionRecord::read(&mux.session.root_dir).unwrap();
-        let record_of = |panel| {
-            recorded
+        for (panel, attribution) in [
+            (proven, Attribution::Proven),
+            (untracked, Attribution::Untracked),
+            (undecided, Attribution::Unknown),
+        ] {
+            let record = recorded
                 .panels
                 .iter()
                 .find(|p| p.panel_id == Some(panel))
-                .unwrap()
-                .clone()
-        };
-        let lanes = [
-            (record_of(proven), Attribution::Proven),
-            (record_of(untracked), Attribution::Untracked),
-            (record_of(undecided), Attribution::Unknown),
-        ];
-        for (record, attribution) in &lanes {
-            assert_eq!(record.attribution, *attribution, "{record:?}");
+                .unwrap();
+            assert_eq!(record.attribution, attribution, "{record:?}");
         }
-
-        let stop = |mux: &Multiplexer, panel, claude, sid: &str| {
-            env_stop(mux, panel, claude, serde_json::json!({ "session_id": sid }))
-        };
-        let back = panel_with_known_id(&mut mux, "conv-1");
-        mux.take_up_lane(&lanes[0].0, back, true);
-        mux.ingest_signal(stop(&mux, back, sandboxed, "conv-n"), None, None);
-        mux.ingest_signal(stop(&mux, back, own, "conv-1"), None, None);
-        assert_eq!(state_of(&mux, back), PanelState::Idle);
-
-        let back = panel_with_known_id(&mut mux, "conv-2");
-        mux.take_up_lane(&lanes[1].0, back, true);
-        mux.ingest_signal(stop(&mux, back, own, "conv-2"), None, None);
-        assert_eq!(state_of(&mux, back), PanelState::Working);
-
-        let back = panel_with_known_id(&mut mux, "conv-3");
-        mux.take_up_lane(&lanes[2].0, back, true);
-        mux.ingest_signal(stop(&mux, back, own, "conv-3"), None, None);
-        assert_eq!(state_of(&mux, back), PanelState::Idle);
-        assert!(mux.take_main_notice_texts().is_empty());
         mux.shutdown();
     }
 
