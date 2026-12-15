@@ -1147,7 +1147,10 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 
 - caucus는 claude를 띄울 때 그 자식의 태생 env를 한 번 읽어 보고, 읽지 못하면(그런
   OS) 그 패널을 평생 Screen 모드로 둔다(manifest `screen_mode`). 서브호스트 패널은 main이
-  그 자식을 읽을 수 없어 이 검사를 하지 않는다.
+  그 자식을 읽을 수 없어 이 검사를 하지 않는다. 같은 이유로 main은 서브호스트 패널의
+  transcript도 읽지 못해, 그 패널의 `Unproven` Stop은 `/clear` 뒤에도 대화를 옮기지
+  못한다(`conversation_moves`) — 그 대화는 패널이 증명된 신호를 받을 때까지 이전 id로
+  재개된다.
 - `CLAUDE_PID`를 넣지 않는 구버전 Claude Code, 이 변경 전 `caucus`가 PATH에 있는
   호스트에서는 모든 신호가 `Unproven`이다 — 중첩 claude의 Stop도 패널의 것으로 세고,
   제출은 모두 버린다. 그래서 그 Hook 모드 패널에 사용자가 친 프롬프트는 턴을 열지
