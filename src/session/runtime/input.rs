@@ -348,8 +348,8 @@ impl Multiplexer {
             }
         }
         for id in exited {
-            // A restore its host refused leaves no exited panel behind.
-            if self.settle_relaunch(id) {
+            // A spawn its host refused leaves no exited panel behind.
+            if self.settle_host_spawn(id, true) {
                 continue;
             }
             if let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) {

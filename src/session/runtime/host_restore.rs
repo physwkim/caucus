@@ -80,14 +80,9 @@ impl Multiplexer {
             .collect()
     }
 
-    /// Advance every waiting sub-host panel whose host is connected, and
-    /// settle those whose host answered their spawn. Called once per
-    /// event-loop tick.
+    /// Advance every waiting sub-host panel whose host is connected. Called
+    /// once per event-loop tick.
     pub fn poll_host_restores(&mut self) {
-        let answering: Vec<PanelId> = self.hosts.relaunched.keys().copied().collect();
-        for panel in answering {
-            self.settle_relaunch(panel);
-        }
         if self.hosts.restores.is_empty() {
             return;
         }
@@ -215,13 +210,15 @@ impl Multiplexer {
             branch.clone(),
             relaunch.resume,
             None,
-            Some(host.clone()),
+            Some(super::host_spawn::OnHost {
+                name: host.clone(),
+                kind: super::host_spawn::SpawnKind::Restore(Box::new(record.clone())),
+            }),
         );
         match spawned {
             Ok(panel) => {
                 info!(%panel, %host, role = %record.role, "restarted a sub-host panel");
                 self.rebind_tasks(record.panel_id, panel, resumed);
-                self.hosts.relaunched.insert(panel, record);
             }
             Err(err) => {
                 warn!(%host, role = %record.role, error = %format!("{err:#}"), "sub-host panel not restored");
@@ -245,62 +242,6 @@ impl Multiplexer {
             }
         }
         None
-    }
-
-    /// Take the host's answer to the spawn of `panel`, a restore started
-    /// again, once it came: refused, the panel goes, its tasks are closed
-    /// with the reason, and its record stays for the next resume. Whether it
-    /// was refused.
-    pub(super) fn settle_relaunch(&mut self, panel: PanelId) -> bool {
-        if !self.hosts.relaunched.contains_key(&panel) {
-            return false;
-        }
-        let answer = self
-            .panels
-            .iter()
-            .find(|p| p.id == panel)
-            .map(|p| p.pty.spawn_answer());
-        let why = match answer {
-            Some(None) => return false,
-            Some(Some(Err(why))) => why,
-            None | Some(Some(Ok(()))) => {
-                self.hosts.relaunched.remove(&panel);
-                return false;
-            }
-        };
-        let Some(record) = self.hosts.relaunched.get(&panel) else {
-            return false;
-        };
-        let fate = format!(
-            "could not be restored on resume: on host {}: {why}, then resume again",
-            record.host.as_deref().unwrap_or_default()
-        );
-        warn!(role = %record.role, %fate, "sub-host panel refused by its host");
-        self.unrestore(panel, &fate)
-    }
-
-    /// Move the lane of `panel`, a restore its host refused, from the live
-    /// panels to [`Hosts::unrestored`](super::hosts::Hosts), persisting once;
-    /// then retire its worktree and close its tasks with `fate`. A panel that
-    /// cannot be taken down keeps its lane and its record in
-    /// `hosts.relaunched`, for the next try. Whether it moved.
-    pub(super) fn unrestore(&mut self, panel: PanelId, fate: &str) -> bool {
-        let Some(record) = self.hosts.relaunched.remove(&panel) else {
-            return false;
-        };
-        let detached = match self.take_panel(panel) {
-            Ok(detached) => detached,
-            Err(err) => {
-                warn!(%panel, error = %format!("{err:#}"), "refused sub-host panel not taken down");
-                self.hosts.relaunched.insert(panel, record);
-                return false;
-            }
-        };
-        self.hosts.unrestored.push(record);
-        self.persist_record();
-        self.retire_worktree(&detached);
-        self.close_tasks_of(panel, fate);
-        true
     }
 
     /// Drop `restore`, removing any worktree checked out for it (its branch

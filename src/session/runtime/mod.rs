@@ -32,6 +32,7 @@ use crate::worktree::cleanup::CleanupQueue;
 
 mod control;
 mod host_restore;
+pub(crate) mod host_spawn;
 mod hosts;
 mod input;
 mod lane;

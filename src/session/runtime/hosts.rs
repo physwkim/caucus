@@ -42,8 +42,9 @@ const HOST_CLOSE_WAIT: Duration = Duration::from_secs(3);
 /// How long shutdown waits for sub-host worktree removals and lane fetches.
 const HOST_TASKS_WAIT: Duration = Duration::from_secs(30);
 
-/// Longest a push, fetch or worktree request against a sub-host may take.
-const HOST_GIT_WAIT: Duration = Duration::from_secs(120);
+/// Longest a push, fetch or worktree request against a sub-host may take,
+/// and a control call waits for a sub-host's answer to a spawn.
+pub(super) const HOST_GIT_WAIT: Duration = Duration::from_secs(120);
 
 /// The links to every connected sub-host, the channel their signals arrive
 /// on, and the work in flight against their checkouts.
@@ -62,9 +63,9 @@ pub(super) struct Hosts {
     /// Recorded panels this run gave up waiting for, kept in the session
     /// record for the next resume.
     pub(super) unrestored: Vec<crate::session::record::PanelRecord>,
-    /// The records of restores started again, by panel, until their host
-    /// answers the spawn ([`Multiplexer::settle_relaunch`]).
-    pub(super) relaunched: HashMap<PanelId, crate::session::record::PanelRecord>,
+    /// Every sub-host panel whose host has not answered its spawn
+    /// ([`Multiplexer::settle_host_spawn`]).
+    pub(super) spawning: HashMap<PanelId, super::host_spawn::HostSpawn>,
 }
 
 struct Linked {
@@ -123,7 +124,7 @@ impl Hosts {
             lane_fetches: HashMap::new(),
             restores: Vec::new(),
             unrestored: Vec::new(),
-            relaunched: HashMap::new(),
+            spawning: HashMap::new(),
         }
     }
 
@@ -825,10 +826,33 @@ mod tests {
         }
     }
 
+    /// The answer to a control call, once the spawn it made has settled.
+    async fn answered(
+        mux: &mut Multiplexer,
+        mut reply: tokio::sync::oneshot::Receiver<ControlResponse>,
+    ) -> ControlResponse {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            mux.poll_pending_spawns();
+            mux.poll_host_spawns();
+            if let Ok(response) = reply.try_recv() {
+                return response;
+            }
+            assert!(Instant::now() < deadline, "the call was never answered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// A sub-host's daemon refuses a claude where caucus's hooks are not
-    /// installed, and the panel's spawn answer carries the reason.
+    /// installed. A `spawn_role`, with a worktree or without, and a
+    /// `restart_panel` on the control socket are answered with that verdict:
+    /// the call gets the refusal, the panel goes, a worktree made for it goes
+    /// with its branch, and the tasks a restarted panel held close as "could
+    /// not be restarted".
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_sub_host_refuses_a_claude_without_caucus_hooks() {
+    async fn a_spawn_its_sub_host_refuses_is_undone_and_its_caller_told() {
+        use crate::a2a::model::{Message, Part, Role, TaskState};
+        use crate::a2a::store::Principal;
         let tmp = TempDir::new().unwrap();
         let host_tmp = TempDir::new().unwrap();
         let there = host_tmp.path().join("checkout");
@@ -841,23 +865,71 @@ mod tests {
         let mut daemon = TestDaemon::start(&paths).await;
         let mut mux = mux(&tmp);
         mux.connect_host(HostConfig {
-            dir: there,
+            dir: there.clone(),
             ..socket_host("box", paths.control_sock.clone())
         });
         until("box to connect", || mux.remote_target("box").is_ok()).await;
+        let refused = |response: ControlResponse, tool: &str| {
+            let err = error_of(response);
+            assert!(
+                err.starts_with(&format!("{tool}: host box did not start panel")),
+                "{err}"
+            );
+            assert!(err.contains("caucus init --install-hook"), "{err}");
+        };
+        let branches = || git(&there, &["branch", "--format=%(refname:short)"]).unwrap();
+        let before = branches();
 
-        assert!(matches!(
-            spawn_on(&mut mux, "box"),
-            ControlResponse::Spawned { .. }
-        ));
-        let mut answer = None;
-        until("the host to answer the spawn", || {
-            answer = mux.panels()[0].pty.spawn_answer();
-            answer.is_some()
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawned = spawn_on(&mut mux, "box");
+        mux.answer_when_started(spawned, tx);
+        refused(answered(&mut mux, rx).await, "spawn_role");
+        assert!(mux.panels.is_empty());
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        mux.begin_spawn_role_worktree("reviewer".into(), Some("box".into()), None, None, None, tx);
+        refused(answered(&mut mux, rx).await, "spawn_role");
+        assert!(mux.panels.is_empty());
+        until("its worktree and branch to go", || {
+            git(&there, &["worktree", "list", "--porcelain"])
+                .is_ok_and(|list| list.matches("worktree ").count() == 1)
+                && branches() == before
         })
         .await;
-        let why = answer.unwrap().unwrap_err();
-        assert!(why.contains("caucus init --install-hook"), "{why}");
+
+        let old = push_remote_panel(&mut mux, "box");
+        let message = Message {
+            message_id: "m-1".into(),
+            context_id: None,
+            task_id: None,
+            role: Role::User,
+            parts: vec![Part::text("do it")],
+            metadata: None,
+            extensions: Vec::new(),
+            reference_task_ids: Vec::new(),
+        };
+        let delta = mux
+            .tasks
+            .create(
+                old,
+                "reviewer-1",
+                Principal::User,
+                message,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let task = delta.task_id.to_string();
+        mux.apply_task_delta(delta);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let restarted = mux.execute_control(ControlRequest::RestartPanel { panel: old });
+        mux.answer_when_started(restarted, tx);
+        refused(answered(&mut mux, rx).await, "restart_panel");
+        assert!(mux.panels.is_empty());
+        let closed = mux.tasks.get(&task).unwrap();
+        assert_eq!(closed.state, TaskState::Failed);
+        let told = serde_json::to_string(&closed.task.status).unwrap();
+        assert!(told.contains("could not be restarted"), "{told}");
+
         mux.shutdown();
         mux.close_hosts().await;
         daemon.stop().await;
@@ -1588,7 +1660,7 @@ mod tests {
             if seen_by_exit {
                 back.pump_all();
             } else {
-                back.poll_host_restores();
+                back.poll_host_spawns();
             }
             !back.hosts.unrestored.is_empty()
         })
@@ -1617,64 +1689,6 @@ mod tests {
         back.shutdown();
         back.close_hosts().await;
         daemon.stop().await;
-    }
-
-    /// A refused restore's lane moves from the live panels to the records
-    /// kept for the next resume in one step, persisted once, so the session
-    /// record names it exactly once. A panel that cannot be taken down (here,
-    /// one no longer live) leaves its record where it was, for the next try.
-    #[tokio::test]
-    async fn a_refused_restore_lane_is_in_one_place() {
-        let tmp = TempDir::new().unwrap();
-        let mut mux = mux(&tmp);
-        let inner = crate::session::runtime::test_support::area().inner();
-        let id = PanelId::new();
-        let pty = Pty::spawn(&PtyCommand::new("/bin/cat"), inner.width, inner.height).unwrap();
-        let manifest = AgentManifest::new(
-            mux.session.id,
-            id,
-            "reviewer",
-            "reviewer-1",
-            AgentCli::Claude,
-            None,
-        );
-        mux.panels.push(Panel {
-            id,
-            role: "reviewer".to_string(),
-            agent_id: manifest.agent_id,
-            state: PanelState::Idle,
-            worktree_path: None,
-            pty,
-            grid: Grid::new(80, 24),
-            capture: OutputCapture::new(),
-        });
-        mux.manifests.insert(id, manifest);
-        mux.persist_record();
-        let record = mux.build_record().panels[0].clone();
-        let named = |mux: &Multiplexer| {
-            SessionRecord::read(&mux.session.root_dir)
-                .unwrap()
-                .panels
-                .iter()
-                .filter(|p| p.agent_id == record.agent_id)
-                .count()
-        };
-
-        let ghost = PanelId::new();
-        mux.hosts.relaunched.insert(ghost, record.clone());
-        assert!(!mux.unrestore(ghost, "refused"));
-        assert_eq!(mux.hosts.relaunched.get(&ghost), Some(&record));
-        assert!(mux.hosts.unrestored.is_empty());
-        assert_eq!(mux.panels.len(), 1);
-        assert_eq!(named(&mux), 1);
-
-        mux.hosts.relaunched.insert(id, record.clone());
-        assert!(mux.unrestore(id, "refused"));
-        assert!(mux.panels.is_empty());
-        assert!(!mux.hosts.relaunched.contains_key(&id));
-        assert_eq!(mux.hosts.unrestored, vec![record.clone()]);
-        assert_eq!(named(&mux), 1);
-        mux.shutdown();
     }
 
     /// A sub-host panel whose host is not back by shutdown stays in the

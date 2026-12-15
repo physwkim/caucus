@@ -1,3 +1,4 @@
+use super::host_spawn::{HostSpawn, OnHost, SpawnKind};
 use super::*;
 use crate::agent::lane_event::{LaneEvent, LaneEventKind};
 use crate::agent::manifest::{self};
@@ -34,7 +35,7 @@ struct SpawnPanelOpts<'a> {
     /// it can drive the sub-agents. `None` for every sub-agent panel.
     caucus_mcp: Option<CaucusMcp>,
     /// The `hosts.toml` sub-host the panel runs on; `None` runs it here.
-    host: Option<String>,
+    host: Option<OnHost>,
 }
 
 /// The worktree a [`Multiplexer::detach_panel`] left behind, for the caller to
@@ -45,9 +46,9 @@ struct SpawnPanelOpts<'a> {
 #[derive(Clone)]
 pub(super) struct DetachedPanel {
     /// The sub-host the panel ran on, which its worktree is on.
-    host: Option<String>,
-    worktree_path: Option<PathBuf>,
-    worktree_branch: Option<String>,
+    pub(super) host: Option<String>,
+    pub(super) worktree_path: Option<PathBuf>,
+    pub(super) worktree_branch: Option<String>,
     /// The agent that occupied the panel. Carried out of the detach because the
     /// detach itself drops the manifest from the live map, and whoever disposes
     /// of the worktree still has to credit its removal to this agent's timeline
@@ -187,9 +188,10 @@ impl Multiplexer {
     /// replaces the spec's prompt template (`docs/design.md` §6); `None` keeps
     /// the template-resolved prompt. The resume path passes `None` (a restored
     /// agent keeps its preset role's prompt). `host` names the sub-host to run
-    /// the panel on (`None`: this machine).
+    /// the panel on (`None`: this machine) and what the spawn is, kept until
+    /// the host answers it ([`Multiplexer::settle_host_spawn`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_panel_resume(
+    pub(crate) fn spawn_panel_resume(
         &mut self,
         role: &str,
         agent_cli: Option<AgentCli>,
@@ -198,7 +200,7 @@ impl Multiplexer {
         worktree_branch: Option<String>,
         resume_session_id: Option<String>,
         inline_prompt: Option<String>,
-        host: Option<String>,
+        host: Option<OnHost>,
     ) -> Result<PanelId> {
         self.spawn_panel_inner(SpawnPanelOpts {
             role,
@@ -232,8 +234,8 @@ impl Multiplexer {
         // there) and reaches the signal socket, session dir and caucus binary
         // of that host's daemon.
         let remote = host
-            .as_deref()
-            .map(|name| self.remote_target(name))
+            .as_ref()
+            .map(|on| self.remote_target(&on.name))
             .transpose()?;
 
         // `role` is a free-form label (`docs/design.md` §6): a known preset
@@ -368,6 +370,11 @@ impl Multiplexer {
             .clone()
             .map(|path| LaneEvent::now(LaneEventKind::WorktreeCreated { path }));
         self.install_panel(panel, mf, worktree_branch);
+        if let Some(on) = host {
+            self.hosts
+                .spawning
+                .insert(panel_id, HostSpawn::new(on.kind));
+        }
         if let Some(mf) = self.manifests.get_mut(&panel_id)
             && let Err(err) = manifest::write(mf, &self.session.root_dir, created)
         {
@@ -605,7 +612,10 @@ impl Multiplexer {
             // A restarted panel keeps its preset role's prompt; the inline
             // prompt is a live-`spawn_role` concern only.
             None,
-            host,
+            host.map(|name| OnHost {
+                name,
+                kind: SpawnKind::Restart,
+            }),
         ) {
             Ok(id) => id,
             Err(err) => {

@@ -1120,14 +1120,21 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   resume 전체를 거부한다. 서브호스트의 claude는 그 호스트의 daemon이 spawn이 올 때
   같은 확인을 하고(spawn이 claude라고 적는다: link 프로토콜 11), welcome은 claude에
   대해 아무것도 싣지 않는다(프로토콜 13). 거부한 패널은 이유를 출력에 남기고 끝나며
-  — 그 호스트의 다른 실행 실패와 같다 — `spawned` 답이 그 이유를 싣는다. resume이
-  다시 띄운 패널을 호스트가 거부하면 그 패널을 내리고 Task를 그 이유와 함께 닫으며,
-  다시 체크아웃한 worktree는 지우되 branch는 남기고, 기록은 다음 resume을 위해 그대로
-  둔다(`settle_relaunch`, `hosts.unrestored`). 패널을 내리는 것과 그 기록을
-  `unrestored`로 옮기는 것은 한 번의 이동이고 세션 기록은 그 뒤 한 번 쓴다
-  (`Multiplexer::unrestore`): 기록은 살아 있는 패널과 `unrestored` 중 한 곳에만 있고,
-  패널을 내리지 못하면 기록은 패널에 남아 다음 tick에 다시 시도한다. claude 패널은
-  `Panel`로 판정된 신호(턴·제출·lifecycle)만 세고 나머지는 모두 drop한다.
+  — 그 호스트의 다른 실행 실패와 같다 — `spawned` 답이 그 이유를 싣는다. 서브호스트
+  spawn은 모두 만들어질 때 무엇이었는지(`spawn_role`·restart·resume의 복원,
+  `host_spawn::SpawnKind`)와 함께 등록되고, 호스트의 답은 `settle_host_spawn` 하나가
+  다룬다. 제어 소켓의 `spawn_role`·`restart_panel`은 그 답을 기다려(링크 요청의 기한
+  `HOST_GIT_WAIT`까지) 답한다: 거부되거나 기한까지 답이 없으면 그 spawn을 여기서 실패한
+  spawn처럼 되돌린다 — 패널을 내리고, `spawn_role`이 만든 worktree는 거부면 branch째
+  지우며(agent가 돈 적이 없다), restart의 Task는 "could not be restarted"로 닫고 그
+  worktree는 branch를 남기고 지운 뒤, 그 이유를 도구 오류로 돌려준다. resume이 다시
+  띄운 패널을 호스트가 거부하면 그 패널을 내리고 Task를 그 이유와 함께 닫으며, 다시
+  체크아웃한 worktree는 지우되 branch는 남기고, 기록은 다음 resume을 위해 그대로
+  둔다(`hosts.unrestored`). 패널을 내리는 것과 그 기록을 `unrestored`로 옮기는 것은 한
+  번의 이동이고 세션 기록은 그 뒤 한 번 쓴다(`undo_host_spawn`): 기록은 살아 있는
+  패널과 `unrestored` 중 한 곳에만 있고, 패널을 내리지 못하면 모두 그대로 두고 다음
+  tick에 다시 시도한다. claude 패널은 `Panel`로 판정된 신호(턴·제출·lifecycle)만 세고
+  나머지는 모두 drop한다.
 - **귀속할 수 없는 신호는 한 번 알린다.** hook에 `CLAUDE_PID`를 주지 않는 claude
   (2.1.246 이전)나 태생 env를 읽지 못하는 OS에서는 claude 패널 자신의 신호도
   `Unproven`이라 drop된다. 그런 신호가 claude 패널을 처음 이름하면 caucus는 패널의
@@ -1169,8 +1176,7 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 
 - 2.1.246보다 오래된 Claude Code나 태생 env를 읽지 못하는 OS에서도 claude 패널은
   뜨지만, 그 hook 신호는 귀속되지 않아 턴이 추적되지 않고 그것이 든 round는
-  fallback에서 끝난다. caucus는 패널마다 한 번 알릴 뿐 막지 않는다. 서브호스트의 hook
-  미설치 거부는 `spawn_role`의 답이 아니라 그 패널의 종료 이유로 온다.
+  fallback에서 끝난다. caucus는 패널마다 한 번 알릴 뿐 막지 않는다.
 - `caucus doctor`는 `claude --version`이 말하는 판을 정보 한 줄(`claude-version`)로
   알릴 뿐, 판으로도 읽지 못한 것으로도 실패하지 않는다. 그 실행은
   `child_output::output_within`을 쓴다: 자기 프로세스 그룹에서 돌고 두 파이프를 각자의
@@ -1709,9 +1715,11 @@ repo·느린 디스크에서 수백 ms가 걸려 단일 스레드 이벤트 루�
 그래서 라이브 제어 소켓 경로는 이를 워커 스레드로 미룬다: 요청 빌드(저렴)만 루프에서
 하고, `git worktree add`는 스레드에서 돌리며, MCP 툴 콜의 응답은 워크트리가 준비되고
 패널이 뜬 *나중* tick에 `poll_pending_spawns`가 보낸다(`session::runtime::spawn_async`).
-제어 프로토콜의 **지연 응답(deferred-reply)** 경로는 이것과, 바쁜 패널을 대상으로 한
+제어 프로토콜의 **지연 응답(deferred-reply)** 경로에는 이것과, 바쁜 패널을 대상으로 한
 `wait`(`session::runtime::wait` — 패널이 `working`/`spawning`을 벗어난 tick이나 timeout에
-`poll_waits`가 응답) 둘뿐이다 — 나머지 요청은 같은 tick에 동기 응답한다. 동시 같은-role spawn이 같은 브랜치명을 만들지
+`poll_waits`가 응답), 서브호스트에 패널을 띄운 `spawn_role`·`restart_panel`
+(`session::runtime::host_spawn` — 그 호스트가 spawn에 답한 tick이나 `HOST_GIT_WAIT`에
+`poll_host_spawns`가 응답)이 있다. 동시 같은-role spawn이 같은 브랜치명을 만들지
 않도록, 시퀀스 번호는 완료된 spawn(`role_counts`)에 in-flight spawn(`pending_spawns`)을
 더해 센다.
 

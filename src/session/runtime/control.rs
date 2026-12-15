@@ -140,7 +140,9 @@ impl Multiplexer {
     /// panels, on the same thread that pumps PTYs (Invariant I-5).
     ///
     /// Most requests are answered immediately via
-    /// [`Multiplexer::execute_control`]. Three are deferred.
+    /// [`Multiplexer::execute_control`]; a `spawn_role` or `restart_panel`
+    /// that starts a panel on a sub-host waits for that host's answer
+    /// (`Multiplexer::answer_when_started`). Three more are deferred.
     /// `spawn_role(worktree=true)`: its `git worktree add` (on a sub-host, the
     /// push and the daemon's checkout) is slow enough to freeze the
     /// single-threaded loop, so it is deferred off the loop
@@ -204,9 +206,7 @@ impl Multiplexer {
                 }
                 other => {
                     let response = self.execute_control(other);
-                    // A dropped reply channel means the control-socket
-                    // connection closed before we answered — nothing to do.
-                    let _ = reply.send(response);
+                    self.answer_when_started(response, reply);
                 }
             }
         }

@@ -7,9 +7,8 @@
 //! request-building stays on the event loop, the slow `git worktree add` runs on
 //! a worker thread, and the MCP tool call's reply is sent *later* — from
 //! [`Multiplexer::poll_pending_spawns`], once the worktree exists and the panel
-//! has launched. Besides `wait` (`session::runtime::wait`), this is the one
-//! deferred-reply path in the control protocol (`docs/design.md` §0 #4);
-//! every other request still answers synchronously.
+//! has launched; on a sub-host, once that host has answered its spawn too
+//! (`session::runtime::host_spawn`).
 //!
 //! A worktree on a sub-host is made by a task instead of a thread: this
 //! repo's `HEAD` is pushed to the host's checkout as the lane's branch, then
@@ -94,7 +93,10 @@ impl Multiplexer {
             worktree_branch,
             None,
             prompt.map(str::to_string),
-            host.clone(),
+            host.clone().map(|name| super::host_spawn::OnHost {
+                name,
+                kind: super::host_spawn::SpawnKind::Fresh,
+            }),
         );
         match spawned {
             Ok(id) => {
@@ -274,9 +276,7 @@ impl Multiplexer {
                 },
                 Err(msg) => ControlResponse::error(msg),
             };
-            // A dropped reply channel means the MCP client disconnected before
-            // we answered — the spawn still happened, which is fine.
-            let _ = pending.reply.send(response);
+            self.answer_when_started(response, pending.reply);
             // `remove(i)` shifted the next entry into `i`; do not advance.
         }
     }

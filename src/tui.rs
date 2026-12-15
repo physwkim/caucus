@@ -826,6 +826,8 @@ async fn event_loop(
         //     answer the deferred MCP call). New panels are pumped by step 4.
         mux.poll_pending_spawns();
         prof.lap("poll_pending_spawns");
+        mux.poll_host_spawns();
+        prof.lap("poll_host_spawns");
 
         // 3c. Sub-host lane fetches — record the commits of each remote
         //     worktree lane whose branch has just been fetched here.
