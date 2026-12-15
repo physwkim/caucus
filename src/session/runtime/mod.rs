@@ -180,7 +180,8 @@ pub struct Multiplexer {
     /// installed there ([`crate::hook::check_installed`]).
     claude_dir: Option<PathBuf>,
     /// Whether a claude started here proves its hook signals; proven before
-    /// the event loop runs ([`Multiplexer::prove_claude`]).
+    /// the event loop runs when the launch starts a claude
+    /// ([`Multiplexer::prove_claude`]), else first re-probed when one is asked.
     claude: crate::agent::claude_proof::ClaudeProof,
     /// The `prompt_id` a Hook-mode panel's submits last carried.
     hooked_turns: HashMap<PanelId, String>,

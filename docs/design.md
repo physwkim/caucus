@@ -1120,8 +1120,10 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   (`claude_of`)로 읽어 `no_claude`가 나온다("this OS's birth-env read failed for
   claude"). 같은 OS·같은 사용자이니 claude의 읽기도 증명되고, 띄운 claude를 다시
   읽지 않는다. 증명은 기다려 하고, 실패하면 한 번 더 해 두 번 모두 실패할 때만 두
-  이유를 함께 남긴다(`ClaudeProof::prove`): main은 이벤트 루프보다 먼저
-  `tui::setup`(`Multiplexer::prove_claude`)에서, daemon은 링크를 곧바로 받으며 자기
+  이유를 함께 남긴다(`ClaudeProof::prove`): main은 터미널을 넘겨받기 전
+  `tui::setup`(`Multiplexer::prove_claude`)에서 "checking claude …" 한 줄을 찍고(아직
+  Ctrl-C가 통한다), 그 실행이 이 머신에 claude를 띄울 때만(`fresh_starts_claude`,
+  `resume_starts_claude`) — 아니면 첫 claude spawn이 거부되며 재검사를 띄운다. daemon은 링크를 곧바로 받으며 자기
   스레드에서(`daemon::run`) — 결과가 나기 전의 welcome은 "this host is still
   checking claude"를 싣고, 결과는 나는 대로 `DaemonFrame::ClaudeProof`로 링크마다
   전해진다. 그동안 그 호스트의 claude는 곧바로 거부되고, 복원은 HOOKS_WAIT까지

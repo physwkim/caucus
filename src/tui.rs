@@ -348,9 +348,10 @@ pub fn run(
     // run as tokio tasks alongside the (blocking) event loop.
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     runtime.block_on(async move {
-        let _guard = TerminalGuard::enter(config.settings.mouse)?;
-        let (terminal, mut mux, signal, control) =
-            setup(config, session, prefix, LaunchMode::Fresh)?;
+        let (_guard, terminal, mut mux, signal, control) =
+            setup(config, session, prefix, LaunchMode::Fresh, |mux| {
+                mux.fresh_starts_claude(main_cli, &roles)
+            })?;
         mux.connect_hosts(Vec::new());
         spawn_fresh_roster(&mut mux, &roles, main_cli)?;
         event_loop(terminal, mux, signal, control).await
@@ -397,9 +398,10 @@ pub fn run_resumed(
 
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     runtime.block_on(async move {
-        let _guard = TerminalGuard::enter(config.settings.mouse)?;
-        let (terminal, mut mux, signal, control) =
-            setup(config, session, prefix, LaunchMode::Resume)?;
+        let (_guard, terminal, mut mux, signal, control) =
+            setup(config, session, prefix, LaunchMode::Resume, |mux| {
+                mux.resume_starts_claude(&record)
+            })?;
         restore_roster(&mut mux, &record)?;
         event_loop(terminal, mux, signal, control).await
     })
@@ -442,28 +444,37 @@ fn require_tty() -> Result<()> {
 /// The resolved type of the ratatui terminal the event loop drives.
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-/// Build the ratatui terminal and the [`Multiplexer`] (with its socket
-/// servers). Shared by the fresh-launch and resume paths.
+/// Build the [`Multiplexer`] (with its socket servers), prove this machine's
+/// claude when `starts_claude` says the launch starts one, then take the
+/// terminal over: the proof waits on the plain screen, where Ctrl-C still
+/// stops caucus. Shared by the fresh-launch and resume paths.
 fn setup(
     config: Config,
     session: Session,
     prefix: char,
     mode: LaunchMode,
+    starts_claude: impl FnOnce(&Multiplexer) -> bool,
 ) -> Result<(
+    TerminalGuard,
     Term,
     Multiplexer,
     crate::signal::server::SignalServer,
     crate::mcp::control_server::ControlServer,
 )> {
+    let mouse = config.settings.mouse;
+    // Panels tile the *body* — the whole screen minus the one-row status bar.
+    let area = body_area(whole_screen()?);
+    let (mut mux, signal_server, control_server) =
+        Multiplexer::new(session, config, area, prefix, mode).context("build multiplexer")?;
+    if starts_claude(&mux) {
+        eprintln!("checking claude …");
+        mux.prove_claude();
+    }
+    let guard = TerminalGuard::enter(mouse)?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(io::stdout())).context("init ratatui terminal")?;
     terminal.clear().ok();
-    // Panels tile the *body* — the whole screen minus the one-row status bar.
-    let area = body_area(whole_screen(&terminal)?);
-    let (mut mux, signal_server, control_server) =
-        Multiplexer::new(session, config, area, prefix, mode).context("build multiplexer")?;
-    mux.prove_claude();
-    Ok((terminal, mux, signal_server, control_server))
+    Ok((guard, terminal, mux, signal_server, control_server))
 }
 
 /// Absolute path of the running `caucus` binary — so the `mcp-serve` child is
@@ -982,13 +993,13 @@ async fn event_loop(
 }
 
 /// Whole-screen [`Rect`] from the terminal's current size.
-fn whole_screen(terminal: &Terminal<CrosstermBackend<Stdout>>) -> Result<Rect> {
-    let size = terminal.size().context("read terminal size")?;
+fn whole_screen() -> Result<Rect> {
+    let (width, height) = crossterm::terminal::size().context("read terminal size")?;
     Ok(Rect {
         x: 0,
         y: 0,
-        width: size.width,
-        height: size.height,
+        width,
+        height,
     })
 }
 
@@ -1136,6 +1147,52 @@ mod tests {
             setup(&mut mux, &tmp);
             resume_is_refused(&mut mux, &tmp, says);
         }
+    }
+
+    /// Only a launch that starts a claude on this machine proves one: a
+    /// codex-only roster, or a resume whose claudes run on a sub-host, waits
+    /// on no `claude --version`.
+    #[tokio::test]
+    async fn only_a_launch_that_starts_a_claude_here_proves_it() {
+        use crate::role::spec::AgentCli::{Claude, Codex};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut mux = crate::session::runtime::test_support::mux(&tmp);
+        let roles = |names: &[&str]| names.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert!(!mux.fresh_starts_claude(Some(Codex), &[]));
+        assert!(!mux.fresh_starts_claude(Some(Codex), &roles(&["serious-reviewer"])));
+        assert!(mux.fresh_starts_claude(Some(Codex), &roles(&["reviewer"])));
+        assert!(mux.fresh_starts_claude(None, &[]));
+
+        let panel = |role: &str, agent_cli, order_index, host: Option<&str>| PanelRecord {
+            role: role.into(),
+            agent_cli,
+            model: None,
+            order_index,
+            is_main: order_index == 0,
+            worktree_branch: None,
+            claude_session_id: None,
+            host: host.map(str::to_owned),
+            agent_id: None,
+            panel_id: Some(crate::session::id::PanelId::new()),
+        };
+        let mut record = SessionRecord {
+            id: crate::session::SessionId::new(),
+            topic: "t".into(),
+            repo_path: tmp.path().to_path_buf(),
+            created_at: chrono::Utc::now(),
+            layout_mode: crate::render::LayoutMode::Tiled,
+            panels: vec![
+                panel("main", Codex, 0, None),
+                panel("worker", Claude, 1, Some("box")),
+            ],
+            role_counts: std::collections::HashMap::new(),
+            roles_file: None,
+            control_sock: None,
+        };
+        assert!(!mux.resume_starts_claude(&record));
+        record.panels.push(panel("worker", Claude, 2, None));
+        assert!(mux.resume_starts_claude(&record));
+        mux.shutdown();
     }
 
     fn resume_is_refused(mux: &mut Multiplexer, tmp: &tempfile::TempDir, says: &str) {

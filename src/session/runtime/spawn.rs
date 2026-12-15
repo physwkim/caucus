@@ -809,16 +809,39 @@ impl Multiplexer {
         &mut self,
         record: &crate::session::record::SessionRecord,
     ) -> Result<(), String> {
-        let claude = record
-            .panels
-            .iter()
-            .filter(|p| p.host.is_none())
-            .any(|p| self.relaunch_plan(&p.role, p.agent_cli, None, None).claude);
-        if claude {
+        if self.resume_starts_claude(record) {
             self.claude_may_start(None)
         } else {
             Ok(())
         }
+    }
+
+    /// Whether resuming `record` starts a claude on this machine.
+    pub(crate) fn resume_starts_claude(
+        &self,
+        record: &crate::session::record::SessionRecord,
+    ) -> bool {
+        record
+            .panels
+            .iter()
+            .filter(|p| p.host.is_none())
+            .any(|p| self.relaunch_plan(&p.role, p.agent_cli, None, None).claude)
+    }
+
+    /// Whether a fresh launch, its main worker on `main_cli` and a panel per
+    /// `roles`, starts a claude on this machine.
+    pub(crate) fn fresh_starts_claude(&self, main_cli: Option<AgentCli>, roles: &[String]) -> bool {
+        let main = (self.config.roles.main_role(), main_cli);
+        std::iter::once(main)
+            .chain(roles.iter().map(|role| (role.as_str(), None)))
+            .any(|(role, agent_cli)| {
+                let cli = match self.admit_role(role, agent_cli, None, false) {
+                    Ok(Admission::Registered(spec)) => spec.agent_cli,
+                    Ok(Admission::AdHoc) => self.generic_role_spec(role).agent_cli,
+                    Err(_) => return false,
+                };
+                agent_cli.unwrap_or(cli) == AgentCli::Claude
+            })
     }
 
     /// [`crate::role::registry::RoleRegistry::admit`] for a spawn of `role`.
