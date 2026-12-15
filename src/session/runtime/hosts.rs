@@ -848,7 +848,8 @@ mod tests {
     /// `restart_panel` on the control socket are answered with that verdict:
     /// the call gets the refusal, the panel goes, a worktree made for it goes
     /// with its branch, and the tasks a restarted panel held close as "could
-    /// not be restarted".
+    /// not be restarted", while its lane stays in the session record for the
+    /// next resume.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_spawn_its_sub_host_refuses_is_undone_and_its_caller_told() {
         use crate::a2a::model::{Message, Part, Role, TaskState};
@@ -920,11 +921,16 @@ mod tests {
             .unwrap();
         let task = delta.task_id.to_string();
         mux.apply_task_delta(delta);
+        let lane = mux.panel_record(old).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let restarted = mux.execute_control(ControlRequest::RestartPanel { panel: old });
         mux.answer_when_started(restarted, tx);
         refused(answered(&mut mux, rx).await, "restart_panel");
         assert!(mux.panels.is_empty());
+        let kept = crate::session::record::SessionRecord::read(&mux.session.root_dir).unwrap();
+        assert_eq!(kept.panels.len(), 1);
+        assert_eq!(kept.panels[0].agent_id, lane.agent_id);
+        assert_eq!(kept.panels[0].host.as_deref(), Some("box"));
         let closed = mux.tasks.get(&task).unwrap();
         assert_eq!(closed.state, TaskState::Failed);
         let told = serde_json::to_string(&closed.task.status).unwrap();

@@ -12,22 +12,7 @@ impl Multiplexer {
             .panels
             .iter()
             .enumerate()
-            .map(|(idx, panel)| {
-                let manifest = self.manifests.get(&panel.id);
-                PanelRecord {
-                    role: panel.role.clone(),
-                    agent_cli: manifest.map(|m| m.agent_cli).unwrap_or(AgentCli::Claude),
-                    model: manifest.and_then(|m| m.model.clone()),
-                    order_index: idx,
-                    is_main: self.main_panel_id == Some(panel.id),
-                    worktree_branch: self.worktree_branches.get(&panel.id).cloned(),
-                    claude_session_id: manifest
-                        .and_then(|m| m.resumable_session_id().map(str::to_string)),
-                    host: panel.pty.host().map(str::to_string),
-                    agent_id: Some(panel.agent_id),
-                    panel_id: Some(panel.id),
-                }
-            })
+            .map(|(idx, panel)| self.record_of(idx, panel))
             .collect();
         // Sub-host panels not back yet keep their places for the next resume.
         let waiting = self.hosts.restores.iter().map(|restore| &restore.record);
@@ -48,6 +33,32 @@ impl Multiplexer {
             roles_file: self.config.roles_file.clone(),
             control_sock: self.session.control_sock.clone(),
         }
+    }
+
+    /// The record of the live `panel` at `idx` in the roster.
+    fn record_of(&self, idx: usize, panel: &Panel) -> crate::session::record::PanelRecord {
+        let manifest = self.manifests.get(&panel.id);
+        crate::session::record::PanelRecord {
+            role: panel.role.clone(),
+            agent_cli: manifest.map(|m| m.agent_cli).unwrap_or(AgentCli::Claude),
+            model: manifest.and_then(|m| m.model.clone()),
+            order_index: idx,
+            is_main: self.main_panel_id == Some(panel.id),
+            worktree_branch: self.worktree_branches.get(&panel.id).cloned(),
+            claude_session_id: manifest.and_then(|m| m.resumable_session_id().map(str::to_string)),
+            host: panel.pty.host().map(str::to_string),
+            agent_id: Some(panel.agent_id),
+            panel_id: Some(panel.id),
+        }
+    }
+
+    /// The record `panel` has in the session record, if it is live.
+    pub(super) fn panel_record(
+        &self,
+        panel: PanelId,
+    ) -> Option<crate::session::record::PanelRecord> {
+        let idx = self.panels.iter().position(|p| p.id == panel)?;
+        Some(self.record_of(idx, &self.panels[idx]))
     }
 
     /// Persist the session roster to `<session_root>/session.json`. Called

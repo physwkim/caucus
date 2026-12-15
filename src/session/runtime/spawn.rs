@@ -593,6 +593,20 @@ impl Multiplexer {
         {
             anyhow::bail!("cannot start claude for role '{role}': {why}");
         }
+        // The lane as recorded now: a host that refuses the replacement
+        // leaves it for the next resume.
+        let on_host = match host {
+            Some(name) => {
+                let lane = self
+                    .panel_record(panel_id)
+                    .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
+                Some(OnHost {
+                    name,
+                    kind: SpawnKind::Restart(Box::new(lane)),
+                })
+            }
+            None => None,
+        };
 
         // Tear down through the single owner. The worktree it leaves behind is
         // now ownerless and MUST reach a disposition on every exit path below:
@@ -612,10 +626,7 @@ impl Multiplexer {
             // A restarted panel keeps its preset role's prompt; the inline
             // prompt is a live-`spawn_role` concern only.
             None,
-            host.map(|name| OnHost {
-                name,
-                kind: SpawnKind::Restart,
-            }),
+            on_host,
         ) {
             Ok(id) => id,
             Err(err) => {

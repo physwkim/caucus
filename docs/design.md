@@ -1137,15 +1137,16 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   `host_spawn::SpawnKind`)와 함께 등록되고, 호스트의 답은 `settle_host_spawn` 하나가
   다룬다. 제어 소켓의 `spawn_role`·`restart_panel`은 그 답을 기다려(링크 요청의 기한
   `HOST_GIT_WAIT`까지) 답한다: 거부되거나 기한까지 답이 없으면 그 spawn을 여기서 실패한
-  spawn처럼 되돌린다 — 패널을 내리고, `spawn_role`이 만든 worktree는 거부면 branch째
-  지우며(agent가 돈 적이 없다), restart의 Task는 "could not be restarted"로 닫고 그
-  worktree는 branch를 남기고 지운 뒤, 그 이유를 도구 오류로 돌려준다. resume이 다시
-  띄운 패널을 호스트가 거부하면 그 패널을 내리고 Task를 그 이유와 함께 닫으며, 다시
-  체크아웃한 worktree는 지우되 branch는 남기고, 기록은 다음 resume을 위해 그대로
-  둔다(`hosts.unrestored`). 패널을 내리는 것과 그 기록을 `unrestored`로 옮기는 것은 한
-  번의 이동이고 세션 기록은 그 뒤 한 번 쓴다(`undo_host_spawn`): 기록은 살아 있는
-  패널과 `unrestored` 중 한 곳에만 있고, 패널을 내리지 못하면 모두 그대로 두고 다음
-  tick에 다시 시도한다. claude 패널은 `Panel`로 판정된 신호(턴·제출·lifecycle)만 세고
+  spawn처럼 되돌린다 — 패널을 내리고, Task를 닫으며(restart는 "could not be
+  restarted", 복원은 그 이유와 함께), 그 이유를 도구 오류로 돌려준다. 규칙은 하나다
+  (`undo_host_spawn`): 있던 lane을 잇는 spawn(restart·resume의 복원)은 그 lane의 기록을
+  지니고(`SpawnKind`), 되돌리면 그 기록을 다음 resume을 위해 `hosts.unrestored`로 옮기고
+  worktree는 지우되 branch는 남긴다. 새 lane(`spawn_role`)은 기록이 없어 아무것도 남기지
+  않고, 호스트가 거부했으면 agent가 돈 적이 없으니 만든 worktree를 branch째 지운다.
+  restart는 옛 패널을 내리기 전에 그 lane의 기록을 잡아 둔다. 패널을 내리는 것과 그
+  기록을 `unrestored`로 옮기는 것은 한 번의 이동이고 세션 기록은 그 뒤 한 번 쓴다:
+  기록은 살아 있는 패널과 `unrestored` 중 한 곳에만 있고, 패널을 내리지 못하면 모두
+  그대로 두고 다음 tick에 다시 시도한다. claude 패널은 `Panel`로 판정된 신호(턴·제출·lifecycle)만 세고
   나머지는 모두 drop한다.
 - **패널의 귀속은 첫 신호가 한 번 정한다.** claude 패널마다 귀속 상태
   (`Attribution`: `Unknown` → `Proven` | `Untracked`)가 있고, 중첩 claude의 것이 아닌

@@ -18,17 +18,39 @@ use super::*;
 use crate::mcp::protocol::ControlResponse;
 use crate::session::record::PanelRecord;
 
-/// What a spawn on a sub-host was, which decides what undoing it does.
+/// What a spawn on a sub-host was. One that carries on an existing lane
+/// holds that lane's record, which undoing it keeps for the next resume.
 pub(crate) enum SpawnKind {
-    /// A `spawn_role`: a worktree made for it goes with its branch when the
-    /// host refused it, since no agent ever ran there.
+    /// A `spawn_role`: a new lane.
     Fresh,
-    /// A `restart_panel`: its tasks close as "could not be restarted" and
-    /// its worktree goes, its branch kept.
-    Restart,
-    /// A restore on resume: its record goes back to
-    /// [`Hosts::unrestored`](super::hosts::Hosts) for the next resume.
+    /// A `restart_panel` of the lane recorded so.
+    Restart(Box<PanelRecord>),
+    /// A restore on resume of the lane recorded so.
     Restore(Box<PanelRecord>),
+}
+
+impl SpawnKind {
+    /// The tool undoing it answers for, and what its tasks are closed as.
+    fn told(&self, host: &str, why: &str) -> (&'static str, String) {
+        match self {
+            Self::Fresh => ("spawn_role", "could not be started".to_string()),
+            Self::Restart(_) => ("restart_panel", "could not be restarted".to_string()),
+            Self::Restore(_) => (
+                "resume",
+                format!(
+                    "could not be restored on resume: on host {host}: {why}, then resume again"
+                ),
+            ),
+        }
+    }
+
+    /// The record of the lane it carries on; none for a new lane.
+    fn into_lane(self) -> Option<PanelRecord> {
+        match self {
+            Self::Fresh => None,
+            Self::Restart(record) | Self::Restore(record) => Some(*record),
+        }
+    }
 }
 
 /// A sub-host spawn its host has not answered.
@@ -145,11 +167,13 @@ impl Multiplexer {
     }
 
     /// Undo `panel`'s spawn as one that failed here is undone: the panel
-    /// goes and the roster is persisted once, with a restore's record moved
-    /// back to [`Hosts::unrestored`](super::hosts::Hosts) in the same step;
-    /// then its worktree goes, its tasks close, and a waiting caller gets
-    /// the error. A panel that cannot be taken down keeps all of it for the
-    /// next tick. Whether it was undone.
+    /// goes and the roster is persisted once, with the record of the lane it
+    /// carried on, if any, moved to [`Hosts::unrestored`](super::hosts::Hosts)
+    /// in the same step; then its worktree goes, its tasks close, and a
+    /// waiting caller gets the error. A kept lane keeps its branch; a new one
+    /// its host refused leaves nothing, as no agent ran on it. A panel that
+    /// cannot be taken down keeps all of it for the next tick. Whether it was
+    /// undone.
     fn undo_host_spawn(&mut self, panel: PanelId, undo: Undo) -> bool {
         let Some(spawn) = self.hosts.spawning.remove(&panel) else {
             return false;
@@ -167,20 +191,13 @@ impl Multiplexer {
             Undo::Refused(why) => (true, why),
             Undo::Unanswered(why) => (false, why),
         };
-        let (tool, fate, worked) = match spawn.kind {
-            SpawnKind::Fresh => ("spawn_role", "could not be started".to_string(), !refused),
-            SpawnKind::Restart => ("restart_panel", "could not be restarted".to_string(), true),
-            SpawnKind::Restore(record) => {
-                self.hosts.unrestored.push(*record);
-                let fate = format!(
-                    "could not be restored on resume: on host {host}: {why}, then resume again"
-                );
-                ("resume", fate, true)
-            }
-        };
+        let (tool, fate) = spawn.kind.told(&host, &why);
+        let lane = spawn.kind.into_lane();
+        let keeps_branch = lane.is_some() || !refused;
+        self.hosts.unrestored.extend(lane);
         warn!(%panel, %host, %why, "sub-host spawn undone");
         self.persist_record();
-        if worked {
+        if keeps_branch {
             self.retire_worktree(&detached);
         } else if let Some(path) = detached.worktree_path.clone() {
             self.dispose_worktrees(
@@ -228,14 +245,8 @@ mod tests {
     use crate::session::runtime::test_support::*;
     use crate::term::{Grid, OutputCapture};
 
-    /// A refused restore's lane moves from the live panels to the records
-    /// kept for the next resume in one step, persisted once, so the session
-    /// record names it exactly once. A panel that cannot be taken down (here,
-    /// one no longer live) leaves its record where it was, for the next try.
-    #[tokio::test]
-    async fn a_refused_restore_lane_is_in_one_place() {
-        let tmp = TempDir::new().unwrap();
-        let mut mux = mux(&tmp);
+    /// A live claude panel with its manifest, and the record it has.
+    fn live_lane(mux: &mut Multiplexer) -> (PanelId, PanelRecord) {
         let inner = area().inner();
         let id = PanelId::new();
         let pty = Pty::spawn(&PtyCommand::new("/bin/cat"), inner.width, inner.height).unwrap();
@@ -259,15 +270,28 @@ mod tests {
         });
         mux.manifests.insert(id, manifest);
         mux.persist_record();
-        let record = mux.build_record().panels[0].clone();
-        let named = |mux: &Multiplexer| {
-            SessionRecord::read(&mux.session.root_dir)
-                .unwrap()
-                .panels
-                .iter()
-                .filter(|p| p.agent_id == record.agent_id)
-                .count()
-        };
+        (id, mux.panel_record(id).unwrap())
+    }
+
+    /// How many lanes the session record on disk names with `record`'s agent.
+    fn named(mux: &Multiplexer, record: &PanelRecord) -> usize {
+        SessionRecord::read(&mux.session.root_dir)
+            .unwrap()
+            .panels
+            .iter()
+            .filter(|p| p.agent_id == record.agent_id)
+            .count()
+    }
+
+    /// A refused restore's lane moves from the live panels to the records
+    /// kept for the next resume in one step, persisted once, so the session
+    /// record names it exactly once. A panel that cannot be taken down (here,
+    /// one no longer live) leaves its record where it was, for the next try.
+    #[tokio::test]
+    async fn a_refused_restore_lane_is_in_one_place() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let (id, record) = live_lane(&mut mux);
         let refused = || Undo::Refused("refused".into());
         let restore = || HostSpawn::new(SpawnKind::Restore(Box::new(record.clone())));
 
@@ -277,14 +301,50 @@ mod tests {
         assert!(mux.hosts.spawning.contains_key(&ghost));
         assert!(mux.hosts.unrestored.is_empty());
         assert_eq!(mux.panels.len(), 1);
-        assert_eq!(named(&mux), 1);
+        assert_eq!(named(&mux, &record), 1);
 
         mux.hosts.spawning.insert(id, restore());
         assert!(mux.undo_host_spawn(id, refused()));
         assert!(mux.panels.is_empty());
         assert!(!mux.hosts.spawning.contains_key(&id));
         assert_eq!(mux.hosts.unrestored, vec![record.clone()]);
-        assert_eq!(named(&mux), 1);
+        assert_eq!(named(&mux, &record), 1);
         mux.shutdown();
+    }
+
+    /// Undoing a restart keeps the lane it restarted for the next resume, as
+    /// undoing a restore does, refused or unanswered alike; a refused new
+    /// lane leaves no record.
+    #[tokio::test]
+    async fn an_undone_spawn_keeps_only_the_lane_it_carried_on() {
+        type Kind = fn(PanelRecord) -> SpawnKind;
+        let kinds: [(&str, Kind, bool); 3] = [
+            ("spawn_role", |_| SpawnKind::Fresh, false),
+            ("restart", |r| SpawnKind::Restart(Box::new(r)), true),
+            ("restore", |r| SpawnKind::Restore(Box::new(r)), true),
+        ];
+        for (name, kind, kept) in kinds {
+            for undo in [
+                Undo::Refused("refused".into()),
+                Undo::Unanswered("silent".into()),
+            ] {
+                let tmp = TempDir::new().unwrap();
+                let mut mux = mux(&tmp);
+                let (id, record) = live_lane(&mut mux);
+                mux.hosts
+                    .spawning
+                    .insert(id, HostSpawn::new(kind(record.clone())));
+                assert!(mux.undo_host_spawn(id, undo), "{name}");
+                assert!(mux.panels.is_empty(), "{name}");
+                let left = if kept {
+                    vec![record.clone()]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(mux.hosts.unrestored, left, "{name}");
+                assert_eq!(named(&mux, &record), usize::from(kept), "{name}");
+                mux.shutdown();
+            }
+        }
     }
 }
