@@ -666,6 +666,11 @@ impl Inner {
             DaemonFrame::Welcome(_) => warn!(host = %self.name, "unexpected second welcome"),
             DaemonFrame::Report(_) => warn!(host = %self.name, "unasked doctor report"),
             DaemonFrame::Load(load) => self.lock().load = Some(load),
+            DaemonFrame::ClaudeProof { proof } => self.status.send_modify(|status| {
+                if let LinkStatus::Connected(info) = status {
+                    info.claude_proof = proof;
+                }
+            }),
             DaemonFrame::Spawned { panel } => {
                 if let Some(p) = self.lock().panels.get_mut(&panel) {
                     p.unconfirmed = None;

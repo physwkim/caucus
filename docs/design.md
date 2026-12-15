@@ -1128,8 +1128,13 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   복원하기 전에 hook과 함께 읽어(`check_resume_claude`) 실패면 resume 전체를
   거부한다. 서브호스트의 claude는 daemon이 자기 결과로 같은 규칙을 따르고(spawn이
   claude라고 적는다: link 프로토콜 11), 거부한 패널은 이유를 출력에 남기고 끝난다 —
-  그 호스트의 다른 실행 실패와 같다. welcome의 `claude_proof`는 그 결과이고, resume은
-  hook과 함께 이를 보고 그 호스트의 claude 패널을 기다리게 한다
+  그 호스트의 다른 실행 실패와 같다. welcome의 `claude_proof`가 그 결과이고, 재검사가
+  결과를 바꾸면 daemon이 링크마다 알려(`DaemonFrame::ClaudeProof`, 프로토콜 12) main이
+  링크의 welcome 사본을 고친다. 실패한 결과는 링크가 붙어 있는 동안 10초마다 다시
+  검사하므로, main이 사본을 보고 거부해 daemon에 아무것도 묻지 않아도 claude를 고치면
+  통과가 전해진다. main은 그 사본을 hook과 함께 읽어 서브호스트 claude의 spawn(worktree를
+  만들거나 번호를 받기 전), restart(옛 패널을 내리기 전), resume을 판정한다; resume은
+  그 호스트의 claude 패널을 통과가 전해질 때까지, 길어야 `HOOKS_WAIT` 기다리게 한다
   (`poll_host_restores`). 그래서 claude 패널 자신의 claude는 언제나 `Panel`이고, claude
   패널은 `Panel`로 증명된 신호(턴·제출·lifecycle)만 세고 나머지는 모두 drop한다 —
   `Unproven`을 판정하는 단계가 없다.

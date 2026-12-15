@@ -1499,6 +1499,77 @@ mod tests {
         daemon.stop().await;
     }
 
+    /// A sub-host's claude proof that passes after its welcome is told to
+    /// main, whose copy every claude spawn, restart and restore reads: a
+    /// restore waiting on the welcome's failed proof goes on once the pass
+    /// arrives, long before `HOOKS_WAIT`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hosts_later_pass_is_told_and_ends_the_restore_wait() {
+        use super::super::host_restore::HooksWait;
+        use crate::agent::claude_proof::ClaudeProof;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FIXED: AtomicBool = AtomicBool::new(false);
+        fn cold() -> ClaudeProof {
+            ClaudeProof::scripted(|| {
+                if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("claude --version did not answer".into());
+                }
+                let deadline = Instant::now() + WAIT;
+                while !FIXED.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline {
+                        return Err("never fixed".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })
+        }
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let there = host_tmp.path().join("checkout");
+        init_repo(tmp.path());
+        init_repo(&there);
+        let paths = test_paths(&host_tmp);
+        let mut daemon = TestDaemon::proving(&paths, cold).await;
+        let mut gone = mux(&tmp);
+        gone.connect_host(HostConfig {
+            dir: there,
+            ..socket_host("box", paths.control_sock.clone())
+        });
+        until("box to connect", || gone.remote_target("box").is_ok()).await;
+        let host = gone.hosts.links[0].host.clone();
+        let req = gone.role_worktree_request("reviewer");
+        let repo = gone.host_repo("box").unwrap();
+        let made = gone.make_host_worktree("box", repo, req);
+        let handle = tokio::time::timeout(WAIT, made)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        push_remote_lane(&mut gone, "box", Some((handle.path, handle.branch)));
+        gone.shutdown();
+        gone.close_hosts().await;
+
+        let (mut back, record) = resume(gone, &tmp);
+        back.link_hosts(vec![host], vec![record.panels[0].clone()]);
+        until("box to connect", || back.remote_target("box").is_ok()).await;
+        for _ in 0..3 {
+            back.poll_host_restores();
+        }
+        assert!(matches!(back.hosts.restores[0].hooks, HooksWait::Until(_)));
+        let proof = || back.remote_target("box").unwrap().info.claude_proof;
+        assert_eq!(proof(), Err("claude --version did not answer".into()));
+
+        FIXED.store(true, Ordering::SeqCst);
+        until("the host's pass to be told", || proof().is_ok()).await;
+        back.poll_host_restores();
+        assert!(back.hosts.restores[0].checking_out(), "still waiting");
+        back.shutdown();
+        back.close_hosts().await;
+        daemon.stop().await;
+    }
+
     /// On resume, a sub-host claude panel whose host connects without
     /// caucus's hooks, or with a claude its daemon has not proven, is not
     /// started: it waits as for its host, its tasks kept, and past

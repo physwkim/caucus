@@ -55,6 +55,14 @@ pub(super) enum HooksWait {
     Over,
 }
 
+#[cfg(test)]
+impl HostRestore {
+    /// Whether it went past its host's checks to check its lane out again.
+    pub(super) fn checking_out(&self) -> bool {
+        matches!(self.stage, Stage::Checkout(_) | Stage::CheckedOut(_))
+    }
+}
+
 enum Stage {
     /// Waiting for the host to connect.
     Linking,

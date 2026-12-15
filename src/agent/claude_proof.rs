@@ -18,11 +18,17 @@ const VERSION_PROBE_LIMIT: Duration = Duration::from_secs(10);
 /// How long a child's birth environment may stay unreadable.
 const READ_LIMIT: Duration = Duration::from_secs(2);
 
+/// How often [`ClaudeProof::refresh`] probes a failed verdict again.
+const REPROBE_EVERY: Duration = Duration::from_secs(10);
+
 /// The verdict on the claudes this machine starts. A failed one starts a
 /// re-probe off the loop when read, and only a passing re-probe replaces it.
 pub(crate) struct ClaudeProof {
     verdict: Result<(), String>,
     reprobe: Option<mpsc::Receiver<Result<(), String>>>,
+    reprobed: Option<Instant>,
+    /// A pass [`ClaudeProof::refresh`] has not yet told.
+    untold: bool,
     prove: fn() -> Result<(), String>,
 }
 
@@ -38,6 +44,8 @@ impl ClaudeProof {
         Self {
             verdict: Err("caucus has not yet proven its claude".into()),
             reprobe: None,
+            reprobed: None,
+            untold: false,
             prove: prove_claude,
         }
     }
@@ -46,31 +54,62 @@ impl ClaudeProof {
         Self {
             verdict: prove(),
             reprobe: None,
+            reprobed: None,
+            untold: false,
             prove,
         }
     }
 
     /// The verdict, never waited for.
     pub(crate) fn check(&mut self) -> Result<(), String> {
-        if let Some(reprobe) = &self.reprobe {
-            match reprobe.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {}
-                Ok(Ok(())) => {
-                    self.verdict = Ok(());
-                    self.reprobe = None;
-                }
-                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => self.reprobe = None,
-            }
-        }
+        self.settle();
         if self.verdict.is_err() && self.reprobe.is_none() {
-            let (tx, rx) = mpsc::channel();
-            let prove = self.prove;
-            std::thread::spawn(move || {
-                let _ = tx.send(prove());
-            });
-            self.reprobe = Some(rx);
+            self.start_reprobe();
         }
         self.verdict.clone()
+    }
+
+    /// For a verdict others hold a copy of: a pass not yet told, which they
+    /// must now be told. Meanwhile a failed verdict is probed again at most
+    /// every [`REPROBE_EVERY`], so it passes once the claude is fixed even
+    /// while nothing here asks.
+    pub(crate) fn refresh(&mut self) -> Option<Result<(), String>> {
+        self.settle();
+        if std::mem::take(&mut self.untold) {
+            return Some(self.verdict.clone());
+        }
+        if self.verdict.is_err()
+            && self.reprobe.is_none()
+            && self.reprobed.is_none_or(|at| at.elapsed() >= REPROBE_EVERY)
+        {
+            self.start_reprobe();
+        }
+        None
+    }
+
+    fn settle(&mut self) {
+        let Some(reprobe) = &self.reprobe else {
+            return;
+        };
+        match reprobe.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Ok(Ok(())) => {
+                self.reprobe = None;
+                self.verdict = Ok(());
+                self.untold = true;
+            }
+            Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => self.reprobe = None,
+        }
+    }
+
+    fn start_reprobe(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let prove = self.prove;
+        std::thread::spawn(move || {
+            let _ = tx.send(prove());
+        });
+        self.reprobe = Some(rx);
+        self.reprobed = Some(Instant::now());
     }
 
     #[cfg(test)]
@@ -291,6 +330,37 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(proof.check(), Ok(()));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+    }
+
+    /// A failed verdict others copy is probed again every `REPROBE_EVERY`
+    /// though nothing asks, and its pass is told once, whoever settled it.
+    #[test]
+    fn a_held_proof_is_reprobed_and_its_pass_told_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let mut proof = ClaudeProof::scripted(|| match CALLS.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => Err("old".into()),
+            _ => Ok(()),
+        });
+        let settled = |proof: &mut ClaudeProof| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while proof.reprobe.is_some() {
+                assert!(Instant::now() < deadline, "the re-probe never answered");
+                std::thread::sleep(Duration::from_millis(5));
+                proof.settle();
+            }
+        };
+        assert_eq!(proof.refresh(), None);
+        settled(&mut proof);
+        assert_eq!(proof.refresh(), None);
+        assert!(proof.reprobe.is_none(), "probed again too soon");
+
+        proof.reprobed = proof.reprobed.map(|at| at - REPROBE_EVERY);
+        assert_eq!(proof.refresh(), None);
+        settled(&mut proof);
+        assert_eq!(proof.check(), Ok(()));
+        assert_eq!(proof.refresh(), Some(Ok(())));
+        assert_eq!(proof.refresh(), None);
         assert_eq!(CALLS.load(Ordering::SeqCst), 3);
     }
 }

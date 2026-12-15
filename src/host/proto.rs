@@ -38,8 +38,8 @@ use crate::session::id::{PanelId, SessionId};
 /// signal carries how long ago its hook fired, on the host's clock. 10: the
 /// welcome says whether a claude started there proves its hook signals. 11:
 /// a spawn says it starts a claude, which the daemon starts only once it
-/// proves its hook signals.
-pub const PROTO_VERSION: u32 = 11;
+/// proves its hook signals. 12: the daemon tells a change of that proof.
+pub const PROTO_VERSION: u32 = 12;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's
@@ -223,7 +223,7 @@ pub struct HostInfo {
     pub claude_hooks: Result<(), String>,
     /// Whether a claude started here proves its hook signals, or why not
     /// (`agent::claude_proof`): the daemon refuses a claude while it does
-    /// not.
+    /// not, and tells a change ([`DaemonFrame::ClaudeProof`]).
     pub claude_proof: Result<(), String>,
 }
 
@@ -246,6 +246,10 @@ pub enum DaemonFrame {
     Report(HostReport),
     /// The host's load, sent after the welcome and then periodically.
     Load(HostLoad),
+    /// The welcome's `claude_proof` changed.
+    ClaudeProof {
+        proof: Result<(), String>,
+    },
     /// The daemon now owns `panel` (a failed launch included: its error is in
     /// the output and an `exited` follows).
     Spawned {

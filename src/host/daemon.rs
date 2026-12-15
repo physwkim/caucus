@@ -60,6 +60,8 @@ const SIGNAL_BACKLOG: usize = 1024;
 const HELLO_WAIT: Duration = Duration::from_secs(10);
 /// How often each connection is sent the host's load.
 const LOAD_EVERY: Duration = Duration::from_secs(5);
+/// How often the daemon looks for a change of its claude's proof.
+const CLAUDE_PROOF_EVERY: Duration = Duration::from_secs(1);
 /// How long a link may go without a connection before the daemon kills its
 /// panels and drops its signals. A resume after that starts them again.
 const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -178,6 +180,8 @@ pub(crate) async fn run(
     let mut daemon = Daemon::new(paths.clone(), chores_done, claude);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut claude_tick = tokio::time::interval(CLAUDE_PROOF_EVERY);
+    claude_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut load_tick = tokio::time::interval(LOAD_EVERY);
     load_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut forget_tick = tokio::time::interval(FORGET_CHECK);
@@ -210,6 +214,7 @@ pub(crate) async fn run(
             }
             _ = tick.tick(), if daemon.wants_tick() => daemon.pump(Instant::now()),
             _ = load_tick.tick(), if daemon.clients().next().is_some() => daemon.push_load(),
+            _ = claude_tick.tick(), if daemon.clients().next().is_some() => daemon.refresh_claude(),
             _ = forget_tick.tick() => daemon.forget_idle(Instant::now()),
         }
     }
@@ -957,6 +962,20 @@ impl Daemon {
         let line = encode(&DaemonFrame::Load(super::load::sample()));
         for (_, client) in self.clients() {
             let _ = client.tx.try_send(line.clone());
+        }
+    }
+
+    /// Tell every connection a change of the claude proof its welcome gave.
+    fn refresh_claude(&mut self) {
+        let Some(proof) = self.claude.refresh() else {
+            return;
+        };
+        let line = encode(&DaemonFrame::ClaudeProof { proof });
+        for state in self.links.values_mut() {
+            if let Attachment::Connected(client) = &mut state.attached {
+                client.queued.push_back(line.clone());
+                client.flush();
+            }
         }
     }
 
