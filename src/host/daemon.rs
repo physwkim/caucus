@@ -72,7 +72,15 @@ const FORGET_CHECK: Duration = Duration::from_secs(60 * 60);
 /// stale control socket safe, so `run` takes it as an argument.
 #[derive(Debug)]
 pub struct DaemonLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        // A child still being spawned holds a copy of this descriptor until
+        // it execs, which would keep the lock past a close alone.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Take the daemon lock, or `None` when another daemon holds it.
@@ -91,7 +99,7 @@ pub fn lock(paths: &HostPaths) -> Result<Option<DaemonLock>> {
             // The pid is for a human (or a test) looking for the daemon.
             let _ = file.set_len(0);
             let _ = (&file).write_all(format!("{}\n", std::process::id()).as_bytes());
-            Ok(Some(DaemonLock { _file: file }))
+            Ok(Some(DaemonLock { file }))
         }
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(err)) => {
@@ -1916,5 +1924,48 @@ mod tests {
         }
         assert!(!path.exists());
         assert!(git(&repo, &["rev-parse", "--verify", "lane"]).is_err());
+    }
+
+    /// The daemon spawns from other threads, and a child forked before the
+    /// lock drops holds a copy of it until it execs: the next daemon still
+    /// finds the lock free.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_child_is_spawning() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = HostPaths {
+            state_dir: tmp.path().join("state"),
+            control_sock: tmp.path().join("unused.sock"),
+            signal_sock: tmp.path().join("unused-signal.sock"),
+            claude_dir: None,
+        };
+        let held = lock(&paths).unwrap().expect("no other daemon");
+        let (mut parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let fd = child.as_raw_fd();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", ":"]);
+        // SAFETY: the closure calls only `write` and `read`, which are
+        // async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut byte = *b"f";
+                libc::write(fd, byte.as_ptr().cast(), 1);
+                libc::read(fd, byte.as_mut_ptr().cast(), 1);
+                Ok(())
+            });
+        }
+        let spawning = std::thread::spawn(move || cmd.status());
+        parent.read_exact(&mut [0u8]).expect("the child forked");
+        drop(held);
+        let next = lock(&paths).unwrap();
+        parent.write_all(b"g").unwrap();
+        assert!(spawning.join().unwrap().unwrap().success());
+        drop(child);
+        assert!(next.is_some(), "the lock is free once dropped");
     }
 }
