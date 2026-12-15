@@ -211,20 +211,23 @@ pub(super) enum PanelNotice {
         role: String,
         reason: String,
     },
+    /// For the main worker: `panel`'s claude posts hook signals caucus
+    /// cannot attribute.
+    Unattributed { panel: PanelId },
 }
 
 impl PanelNotice {
     fn panel(&self) -> PanelId {
         match self {
             Self::Question(question) => question.panel,
-            Self::Undelivered { panel, .. } => *panel,
+            Self::Undelivered { panel, .. } | Self::Unattributed { panel } => *panel,
         }
     }
 
     /// The panel the notice is for, given the main worker's.
     fn to(&self, main: Option<PanelId>) -> Option<PanelId> {
         match self {
-            Self::Question(_) => main,
+            Self::Question(_) | Self::Unattributed { .. } => main,
             Self::Undelivered { to, .. } => Some(*to),
         }
     }
@@ -1710,6 +1713,11 @@ impl Multiplexer {
             } => visible(&format!(
                 "[caucus] your broadcast to panel {panel} (role: {role}) did not go \
                  through: {reason}"
+            ))
+            .into_owned(),
+            PanelNotice::Unattributed { panel } => visible(&format!(
+                "[caucus] {}",
+                super::unbound::unattributed(*panel)
             ))
             .into_owned(),
         }

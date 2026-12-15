@@ -16,7 +16,7 @@
 //! conversation as its parent, claims no panel, and the signal changes
 //! nothing (the server answers allow).
 
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::*;
 use crate::role::spec::AgentCli;
@@ -43,9 +43,20 @@ pub(super) enum SignalOwner {
     /// A claude the panel's agent started: dropped.
     Nested,
     /// The hook could not tell, or the panel's agent is not known. On a
-    /// claude panel it is dropped; on a codex panel it is codex's notify when
-    /// it names no conversation ([`Multiplexer::turn_claim`]).
+    /// claude panel it is dropped, and told once ([`Multiplexer::owner_of`]);
+    /// on a codex panel it is codex's notify when it names no conversation
+    /// ([`Multiplexer::turn_claim`]).
     Unproven,
+}
+
+/// What caucus tells, once, of a claude panel whose hook signals it cannot
+/// attribute: a claude before 2.1.246 gives its hooks no `CLAUDE_PID`.
+pub(super) fn unattributed(panel: PanelId) -> String {
+    format!(
+        "claude in panel {panel} sends hook signals caucus cannot attribute: Claude Code \
+         2.1.246 or later is needed. Its turns are not tracked; a round with it ends at its \
+         fallback."
+    )
 }
 
 impl Multiplexer {
@@ -70,19 +81,40 @@ impl Multiplexer {
         }
     }
 
+    /// [`Self::signal_owner`], telling the first signal of a claude panel's
+    /// that cannot be attributed, on the panel's timeline and to the main
+    /// worker, once in the panel's life.
+    pub(super) fn owner_of(&mut self, panel: PanelId, claude: Option<HookClaude>) -> SignalOwner {
+        let owner = self.signal_owner(panel, claude);
+        if owner == SignalOwner::Unproven
+            && self.hook_mode(panel)
+            && self.unattributed.insert(panel)
+        {
+            let body = unattributed(panel);
+            warn!(%panel, "{body}");
+            if let Some(mf) = self.manifests.get_mut(&panel)
+                && let Err(err) =
+                    crate::agent::manifest::record_unattributed(mf, &self.session.root_dir, &body)
+            {
+                warn!(%panel, error = %err, "manifest write failed");
+            }
+            self.enqueue_notice(super::rounds::PanelNotice::Unattributed { panel });
+        }
+        owner
+    }
+
     /// What `signal` is to its panel (`docs/design.md` §7.10). On a claude
     /// panel only a signal proven its own claude's counts. A codex panel's
     /// turns are its screen's, and its notify, which names no conversation,
     /// reports its message.
-    pub(super) fn turn_claim(&self, signal: &TurnSignal) -> TurnClaim {
-        let codex = || {
-            self.manifests
-                .get(&signal.panel_id)
-                .is_some_and(|m| m.agent_cli == AgentCli::Codex)
-        };
-        match self.signal_owner(signal.panel_id, signal.claude) {
+    pub(super) fn turn_claim(&mut self, signal: &TurnSignal) -> TurnClaim {
+        let codex = self
+            .manifests
+            .get(&signal.panel_id)
+            .is_some_and(|m| m.agent_cli == AgentCli::Codex);
+        match self.owner_of(signal.panel_id, signal.claude) {
             SignalOwner::Panel => TurnClaim::Panel { moves: true },
-            SignalOwner::Unproven if signal.conversation().is_none() && codex() => {
+            SignalOwner::Unproven if signal.conversation().is_none() && codex => {
                 TurnClaim::Panel { moves: false }
             }
             SignalOwner::Unproven | SignalOwner::Nested => TurnClaim::Foreign,
@@ -94,7 +126,7 @@ impl Multiplexer {
     /// move it to another conversation: `/clear` began one, a resume
     /// continued one, or the panel had none recorded.
     pub(super) fn handle_bound_lifecycle(&mut self, sig: LifecycleSignal) {
-        if self.signal_owner(sig.panel_id, sig.claude) != SignalOwner::Panel {
+        if self.owner_of(sig.panel_id, sig.claude) != SignalOwner::Panel {
             debug!(
                 panel = %sig.panel_id,
                 claude = ?sig.claude,
@@ -461,6 +493,68 @@ mod tests {
     fn env_stop_main(mux: &Multiplexer, panel: PanelId, claude: Option<HookClaude>) -> SignalEvent {
         let payload = serde_json::json!({ "session_id": "conv-main" });
         env_stop(mux, panel, claude, payload)
+    }
+
+    /// The first hook signal of a claude panel's that caucus cannot
+    /// attribute, a claude before 2.1.246 giving its hooks no `CLAUDE_PID`,
+    /// is told once: on the panel's timeline and to the main worker. Later
+    /// ones, of any kind, are dropped untold, and a codex panel's notify,
+    /// which names no claude, is told nothing.
+    #[tokio::test]
+    async fn an_unattributable_signal_is_told_once() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = panel_with_known_id(&mut mux, "conv-main");
+        mux.main_panel_id = Some(main);
+        let panel = panel_with_known_id(&mut mux, "conv-1");
+        let payload = || serde_json::json!({ "session_id": "conv-1" });
+
+        mux.ingest_signal(env_stop(&mux, panel, None, payload()), None, None);
+        mux.ingest_signal(env_stop(&mux, panel, None, payload()), None, None);
+        mux.ingest_signal(env_submit(&mux, panel, None, "turn-1"), None, None);
+
+        assert_eq!(state_of(&mux, panel), PanelState::Working);
+        let told = mux.take_main_notice_texts();
+        assert_eq!(
+            told,
+            vec![format!(
+                "[caucus] claude in panel {panel} sends hook signals caucus cannot attribute: \
+                 Claude Code 2.1.246 or later is needed. Its turns are not tracked; a round \
+                 with it ends at its fallback."
+            )]
+        );
+        let timeline: Vec<_> = mux.manifests[&panel]
+            .lane_events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.kind,
+                    crate::agent::lane_event::LaneEventKind::HooksUnattributed { body }
+                        if *body == super::unattributed(panel)
+                )
+            })
+            .collect();
+        assert_eq!(timeline.len(), 1, "{:?}", mux.manifests[&panel].lane_events);
+
+        let codex = push_cat_panel(&mut mux, "serious-reviewer", PanelState::Working);
+        mux.manifests.insert(
+            codex,
+            AgentManifest::new(
+                mux.session.id,
+                codex,
+                "serious-reviewer",
+                "serious-reviewer-1",
+                AgentCli::Codex,
+                None,
+            ),
+        );
+        mux.ingest_signal(
+            env_stop(&mux, codex, None, serde_json::Value::Null),
+            None,
+            None,
+        );
+        assert!(mux.take_main_notice_texts().is_empty());
+        mux.shutdown();
     }
 
     /// A claude the panel runs submits and stops under the panel's env too:

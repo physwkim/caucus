@@ -132,6 +132,10 @@ pub enum LaneEventKind {
     /// Capture only: no state transition and no settle semantics — if it ever
     /// hints settle (D-2), that must route through the turn-completion owner.
     NotificationSeen { body: String },
+    /// The panel's claude posted a hook signal caucus cannot attribute to it,
+    /// so its turns are not tracked (`docs/design.md` §7.10). Produced once
+    /// in the panel's life by `manifest::record_unattributed`.
+    HooksUnattributed { body: String },
     /// A worktree was created for this agent. Produced at the manifest's first
     /// write in `Multiplexer::spawn_panel_inner`.
     WorktreeCreated { path: PathBuf },
@@ -251,6 +255,9 @@ mod tests {
                 LaneEventKind::NotificationSeen { .. } => {
                     (manifest, "LaneEventKind::NotificationSeen {")
                 }
+                LaneEventKind::HooksUnattributed { .. } => {
+                    (manifest, "LaneEventKind::HooksUnattributed {")
+                }
                 LaneEventKind::WorktreeCreated { .. } => {
                     (spawn, "LaneEventKind::WorktreeCreated {")
                 }
@@ -293,6 +300,9 @@ mod tests {
             },
             LaneEventKind::NotificationSeen {
                 body: "build finished".into(),
+            },
+            LaneEventKind::HooksUnattributed {
+                body: "untracked".into(),
             },
             LaneEventKind::WorktreeCreated { path: path.clone() },
             LaneEventKind::WorktreeRemoved { path },

@@ -623,6 +623,22 @@ pub(crate) fn record_notification(
     )
 }
 
+/// Record on `manifest`'s timeline that its claude's hook signals cannot be
+/// attributed (`docs/design.md` §7.10), with no state transition.
+pub(crate) fn record_unattributed(
+    manifest: &mut AgentManifest,
+    session_root: &Path,
+    body: &str,
+) -> Result<(), ManifestError> {
+    write(
+        manifest,
+        session_root,
+        Some(LaneEvent::now(LaneEventKind::HooksUnattributed {
+            body: body.to_string(),
+        })),
+    )
+}
+
 /// Mark an agent's process as exited (`docs/design.md` §8.3).
 ///
 /// Single owner of the terminal `Exited` transition: flips `status` to
@@ -762,6 +778,7 @@ fn event_label(kind: &LaneEventKind) -> String {
         LaneEventKind::NotificationSeen { body } => {
             format!("notification ({body})")
         }
+        LaneEventKind::HooksUnattributed { body } => format!("hooks_unattributed ({body})"),
         LaneEventKind::WorktreeCreated { path } => {
             format!("worktree_created ({})", path.display())
         }

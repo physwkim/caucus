@@ -1125,6 +1125,13 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   다시 체크아웃한 worktree는 지우되 branch는 남기고, 기록은 다음 resume을 위해 그대로
   둔다(`settle_relaunch`, `hosts.unrestored`). claude 패널은 `Panel`로 판정된
   신호(턴·제출·lifecycle)만 세고 나머지는 모두 drop한다.
+- **귀속할 수 없는 신호는 한 번 알린다.** hook에 `CLAUDE_PID`를 주지 않는 claude
+  (2.1.246 이전)나 태생 env를 읽지 못하는 OS에서는 claude 패널 자신의 신호도
+  `Unproven`이라 drop된다. 그런 신호가 claude 패널을 처음 이름하면 caucus는 패널의
+  수명 동안 꼭 한 번 — 그 패널의 타임라인에 lane event(`HooksUnattributed`)로, main에
+  notice로 — 알린다(`Multiplexer::owner_of`): "claude in panel <id> sends hook signals
+  caucus cannot attribute: Claude Code 2.1.246 or later is needed. Its turns are not
+  tracked; a round with it ends at its fallback." 뒤의 신호는 알리지 않고 drop한다.
 - **Screen 모드는 claude가 아닌 CLI(codex)뿐이다.** 턴은 화면이 정하고, Stop은
   메시지만 알린다: 대화를 적지 않은 codex notify만 센다. 그 밖의 신호(lifecycle
   포함)는 버리고, watch는 화면 캡처로 결과를 읽는다.
@@ -1154,8 +1161,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 
 - 2.1.246보다 오래된 Claude Code나 태생 env를 읽지 못하는 OS에서도 claude 패널은
   뜨지만, 그 hook 신호는 귀속되지 않아 턴이 추적되지 않고 그것이 든 round는
-  fallback에서 끝난다. 서브호스트의 hook 미설치 거부는 `spawn_role`의 답이 아니라
-  그 패널의 종료 이유로 온다.
+  fallback에서 끝난다. caucus는 패널마다 한 번 알릴 뿐 막지 않는다. 서브호스트의 hook
+  미설치 거부는 `spawn_role`의 답이 아니라 그 패널의 종료 이유로 온다.
 - doctor의 ssh 검사는 `child_output::output_within`으로 돈다: 자기 프로세스 그룹에서
   돌고 두 파이프를 각자의 스레드가 읽어, 끝나면 파이프가 닫히기를 잠깐(`CLOSE_GRACE`)
   기다린 뒤 그룹을 통째로 죽이고 그때까지 읽은 것을 쓴다 — 그것이 띄워 출력을 쥔
@@ -1215,7 +1222,7 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 
 **규칙**: 패널의 모드는 spawn 때 정해지고 바뀌지 않는다(`Multiplexer::hook_mode`).
 claude 패널은 언제나 Hook 모드다 — caucus가 띄운 claude는 첫 바이트부터 caucus의
-hook을 돌린다(§7.10): caucus는
+hook을 돌린다. 그 신호를 귀속할 수 없는 claude도 띄우되 한 번 알린다(§7.10): caucus는
 claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고(`hook::check_installed` —
 스크립트가 실행 가능하고 `settings.json`이 hook 이벤트마다 현재 명령을 돌리는지;
 서브호스트는 그 daemon이 spawn이 올 때 확인한다), 없으면 spawn을 거부한다
