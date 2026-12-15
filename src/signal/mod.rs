@@ -124,7 +124,6 @@ pub struct TurnSignal {
 }
 
 impl TurnSignal {
-    /// The conversation its payload names (`session_id`).
     pub fn conversation(&self) -> Option<&str> {
         payload_conversation(&self.raw_hook_payload)
     }

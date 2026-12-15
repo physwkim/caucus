@@ -158,7 +158,6 @@ pub(super) struct Opened {
     pub(super) working: bool,
     /// The panel's watch it armed.
     pub(super) watch: Option<super::rounds::WatchId>,
-    /// The panel's turn mark before it.
     pub(super) mark: crate::agent::manifest::TurnMark,
 }
 
