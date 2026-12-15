@@ -572,7 +572,7 @@ caucus는 기동 시 unix domain socket을 연다:
 `<repo>/.caucus/sessions/<session_id>/caucus.sock`. 패널을 spawn할 때 caucus는
 그 agent 프로세스에 env를 주입한다 — `CAUCUS_SESSION_ID`, `CAUCUS_PANEL_ID`,
 `CAUCUS_SOCK`, `CAUCUS_SESSION_DIR`, 그리고 그 패널을 띄운 caucus 바이너리의 절대
-경로 `CAUCUS_BIN`(서브호스트 패널은 그 호스트 daemon의 것).
+경로 `CAUCUS_BIN`(서브호스트 패널은 그 호스트 daemon의 것, §7.3).
 
 주입과 함께 caucus는 패널 자식의 **터미널 신원**을 자기 것으로 바꾼다
 (`pty::PtyCommand::to_builder`, 단일 소유자): 패널의 터미널은 caucus의 vte
@@ -626,7 +626,9 @@ kind="${1:-stop}"
 # PATH에 caucus가 없으면 main이 이 호스트에 둔 사본을 쓴다.
 command -v caucus >/dev/null 2>&1 || PATH="$HOME/.caucus/bin:$PATH"
 if [ -n "$CAUCUS_SOCK" ]; then
-  "${CAUCUS_BIN:-caucus}" signal post \
+  bin=caucus
+  [ -x "$CAUCUS_BIN" ] && bin="$CAUCUS_BIN"
+  "$bin" signal post \
     --sock    "$CAUCUS_SOCK" \
     --session "$CAUCUS_SESSION_ID" \
     --panel   "$CAUCUS_PANEL_ID" \
@@ -639,9 +641,11 @@ exit 0
 
 패널 안의 hook은 그 패널을 띄운 caucus(`CAUCUS_BIN`)로 post한다. 이름으로 찾은
 `caucus`는 다른 설치일 수 있다: 이 머신에 구버전이 PATH에 있으면 그것은 모르는
-kind(`prompt-submit`)를 clap 규칙대로 exit 2로 거부한다. `CAUCUS_BIN`이 없는
-패널(그것을 주입하기 전의 caucus가 띄운 패널)만 이름을 쓴다 — 그 패널에는 그 이름이
-자기를 띄운 판이다.
+kind(`prompt-submit`)를 clap 규칙대로 exit 2로 거부한다. 이름은 `CAUCUS_BIN`이
+실행할 수 없을 때만 쓴다: 그것을 주입하기 전의 caucus가 띄운 패널(그 패널에는 그
+이름이 자기를 띄운 판이다), 또는 그 바이너리가 사라진 패널. caucus는 그 경로를
+프로세스가 시작할 때 `main`의 첫 동작으로 정한다(`running_caucus`) — 그 뒤 Linux의
+`current_exe`는 그사이 교체된 바이너리를 `<path> (deleted)`로 답한다.
 
 스크립트는 caucus가 무엇을 하든 0으로 끝난다. hook의 exit 2는 Stop을 막아 턴을
 잇게 하고 prompt 제출을 막으며, 그 밖의 실패 코드는 사용자에게 오류로 보인다. 잃은

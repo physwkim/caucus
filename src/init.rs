@@ -25,7 +25,8 @@ use crate::hook::{
 ///
 /// One script serves every caucus hook event, selected by its single argument
 /// (absent = `stop`). With the env it posts through `CAUCUS_BIN`, the caucus
-/// that spawned the panel. It exits 0 whatever caucus does.
+/// that spawned the panel, or `caucus` by name when that runs nothing. It
+/// exits 0 whatever caucus does.
 ///
 /// When the env is absent the conversation may still BE a caucus panel whose
 /// process no longer inherits the panel's env (Claude Code's daemon re-hosts
@@ -51,8 +52,9 @@ const TURN_SIGNAL_SCRIPT: &str = "#!/bin/sh\n\
 kind=\"${1:-stop}\"\n\
 #\n\
 # In a panel, post with the caucus that spawned it (CAUCUS_BIN): a `caucus`\n\
-# found by name may be another install, one that rejects this kind. A panel\n\
-# of a caucus that sets no CAUCUS_BIN has only the name.\n\
+# found by name may be another install, one that rejects this kind. The name\n\
+# serves only when CAUCUS_BIN runs nothing: a panel of a caucus that sets\n\
+# none, or whose binary is gone.\n\
 #\n\
 # The hooks are installed globally (~/.claude/settings.json), so they also\n\
 # fire in ordinary Claude Code sessions that are NOT caucus panels — and in\n\
@@ -65,7 +67,9 @@ kind=\"${1:-stop}\"\n\
 # prompt, and any other failure is shown to the user.\n\
 command -v caucus >/dev/null 2>&1 || PATH=\"$HOME/.caucus/bin:$PATH\"\n\
 if [ -n \"$CAUCUS_SOCK\" ]; then\n\
-  \"${CAUCUS_BIN:-caucus}\" signal post \\\n\
+  bin=caucus\n\
+  [ -x \"$CAUCUS_BIN\" ] && bin=\"$CAUCUS_BIN\"\n\
+  \"$bin\" signal post \\\n\
     --sock    \"$CAUCUS_SOCK\" \\\n\
     --session \"$CAUCUS_SESSION_ID\" \\\n\
     --panel   \"$CAUCUS_PANEL_ID\" \\\n\
@@ -1193,8 +1197,15 @@ mod tests {
         if !matches!(env, Env::None) {
             cmd.env("CAUCUS_SOCK", tmp.path().join("c.sock"));
         }
-        if matches!(env, Env::Panel) {
-            cmd.env("CAUCUS_BIN", &session_bin);
+        match env {
+            Env::Panel => {
+                cmd.env("CAUCUS_BIN", &session_bin);
+            }
+            Env::BinGonePanel => {
+                let gone = format!("{} (deleted)", session_bin.display());
+                cmd.env("CAUCUS_BIN", gone);
+            }
+            Env::None | Env::OlderPanel => {}
         }
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(0), "hook script must never block");
@@ -1213,6 +1224,9 @@ mod tests {
         Panel,
         /// A panel of a caucus that sets no `CAUCUS_BIN`.
         OlderPanel,
+        /// A panel whose `CAUCUS_BIN` runs nothing, as a binary replaced
+        /// under it is named on Linux.
+        BinGonePanel,
     }
 
     /// Where [`run_hook_script`] puts its stub `caucus`.
@@ -1266,17 +1280,20 @@ mod tests {
     }
 
     /// A panel's hook posts with the caucus that spawned it, never with a
-    /// `caucus` found by name; a panel of a caucus that names none keeps the
-    /// name.
+    /// `caucus` found by name; a panel of a caucus that names none, or names
+    /// one that runs nothing, posts by name.
     #[test]
     fn hook_script_posts_with_the_panels_own_caucus() {
         let argv = run_hook_script(Some("prompt-submit"), Env::Panel, Stub::Rejecting);
         assert!(by_caucus_bin(&argv), "{argv:?}");
         assert_eq!(kind_of(&argv), Some("prompt-submit"), "{argv:?}");
 
-        let argv = run_hook_script(None, Env::OlderPanel, Stub::OnPath);
-        assert!(!by_caucus_bin(&argv), "{argv:?}");
-        assert_eq!(kind_of(&argv), Some("stop"), "{argv:?}");
+        for env in [Env::OlderPanel, Env::BinGonePanel] {
+            let argv = run_hook_script(None, env, Stub::OnPath);
+            assert!(!by_caucus_bin(&argv), "{argv:?}");
+            assert_eq!(kind_of(&argv), Some("stop"), "{argv:?}");
+            assert!(argv.iter().any(|a| a == "--sock"), "{argv:?}");
+        }
     }
 
     /// A caucus that rejects the hook's arguments, as one older than the

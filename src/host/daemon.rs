@@ -769,7 +769,7 @@ impl Daemon {
     /// A worktree request's answer goes to `chores_done`, for the run loop to
     /// send to the link's connection.
     fn new(paths: HostPaths, chores_done: mpsc::UnboundedSender<(Link, DaemonFrame)>) -> Self {
-        let caucus_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus"));
+        let caucus_bin = crate::running_caucus().to_path_buf();
         Self {
             hostname: hostname(),
             machine_id: super::machine_id(),

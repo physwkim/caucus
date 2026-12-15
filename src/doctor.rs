@@ -762,10 +762,7 @@ fn run_selftest(hook_command: &str, sock: &Path) -> Result<(), String> {
     let mut child = std::process::Command::new("sh")
         .args(["-c", hook_command])
         .env("CAUCUS_SOCK", sock)
-        .env(
-            "CAUCUS_BIN",
-            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus")),
-        )
+        .env("CAUCUS_BIN", crate::running_caucus())
         .env("CAUCUS_SESSION_ID", SELFTEST_ID)
         .env("CAUCUS_PANEL_ID", SELFTEST_ID)
         .stdin(std::process::Stdio::piped())

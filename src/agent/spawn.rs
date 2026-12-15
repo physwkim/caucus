@@ -107,17 +107,9 @@ pub struct SpawnRequest {
     /// codex (`docs/design.md` §0 #4). `None` for sub-agents.
     pub caucus_mcp: Option<CaucusMcp>,
     /// The caucus a panel's hooks (`CAUCUS_BIN`) and a codex panel's `notify`
-    /// run. `None` is this running binary (`running_caucus`); a sub-host
-    /// panel names the one on its host.
+    /// run. `None` is this running binary ([`crate::running_caucus`]); a
+    /// sub-host panel names the one on its host.
     pub caucus_bin: Option<PathBuf>,
-}
-
-/// The caucus binary this process runs, resolved once: on Linux a later
-/// `current_exe` names a binary replaced since start (a `cargo install`
-/// mid-session) as `<path> (deleted)`, a path that runs nothing.
-fn running_caucus() -> &'static std::path::Path {
-    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus")))
 }
 
 impl Default for SpawnRequest {
@@ -294,7 +286,7 @@ pub(crate) fn build_command(request: &SpawnRequest, panel_id: PanelId) -> PtyCom
     let caucus_bin = request
         .caucus_bin
         .clone()
-        .unwrap_or_else(|| running_caucus().to_path_buf());
+        .unwrap_or_else(|| crate::running_caucus().to_path_buf());
     let args: Vec<OsString> = match cli {
         AgentCli::Claude => claude_args(
             &request.role,

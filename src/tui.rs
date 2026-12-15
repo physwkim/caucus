@@ -469,7 +469,7 @@ fn setup(
 /// Absolute path of the running `caucus` binary — so the `mcp-serve` child is
 /// the exact same build.
 fn caucus_bin() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("caucus"))
+    crate::running_caucus().to_path_buf()
 }
 
 /// Spawn a fresh roster: the main worker panel plus one panel per `roles`.
