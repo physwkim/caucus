@@ -43,7 +43,7 @@ struct SpawnPanelOpts<'a> {
 /// path disposes of it. `worktree_path` is `None` for a panel sharing the main
 /// checkout.
 #[derive(Clone)]
-struct DetachedPanel {
+pub(super) struct DetachedPanel {
     /// The sub-host the panel ran on, which its worktree is on.
     host: Option<String>,
     worktree_path: Option<PathBuf>,
@@ -469,7 +469,7 @@ impl Multiplexer {
     /// Every exit path that leaves a panel's worktree ownerless — a
     /// [`Self::kill_panel`], or a [`Self::restart_panel`] that fails *after*
     /// its teardown — routes the orphan through here, so none can leak on disk.
-    fn retire_worktree(&mut self, detached: &DetachedPanel) {
+    pub(super) fn retire_worktree(&mut self, detached: &DetachedPanel) {
         let Some(path) = detached.worktree_path.clone() else {
             return;
         };
@@ -646,6 +646,14 @@ impl Multiplexer {
     /// teardown in one place while leaving the worktree disposition explicit at
     /// each call site.
     fn detach_panel(&mut self, panel_id: PanelId) -> Result<DetachedPanel> {
+        let detached = self.take_panel(panel_id)?;
+        self.persist_record();
+        Ok(detached)
+    }
+
+    /// [`Self::detach_panel`] without persisting the roster, for a caller
+    /// that moves the panel's lane elsewhere and persists once after.
+    pub(super) fn take_panel(&mut self, panel_id: PanelId) -> Result<DetachedPanel> {
         let Some(idx) = self.panels.iter().position(|p| p.id == panel_id) else {
             anyhow::bail!("no such panel: {panel_id}");
         };
@@ -692,7 +700,6 @@ impl Multiplexer {
             self.focus.set_focus(next.map(|p| p.id));
         }
         self.rebuild_layout_tree();
-        self.persist_record();
         Ok(detached)
     }
 

@@ -268,7 +268,7 @@ impl Multiplexer {
                 return false;
             }
         };
-        let Some(record) = self.hosts.relaunched.remove(&panel) else {
+        let Some(record) = self.hosts.relaunched.get(&panel) else {
             return false;
         };
         let fate = format!(
@@ -276,11 +276,30 @@ impl Multiplexer {
             record.host.as_deref().unwrap_or_default()
         );
         warn!(role = %record.role, %fate, "sub-host panel refused by its host");
-        if let Err(err) = self.remove_panel(panel, &fate) {
-            warn!(%panel, error = %format!("{err:#}"), "refused sub-host panel not removed");
-        }
+        self.unrestore(panel, &fate)
+    }
+
+    /// Move the lane of `panel`, a restore its host refused, from the live
+    /// panels to [`Hosts::unrestored`](super::hosts::Hosts), persisting once;
+    /// then retire its worktree and close its tasks with `fate`. A panel that
+    /// cannot be taken down keeps its lane and its record in
+    /// `hosts.relaunched`, for the next try. Whether it moved.
+    pub(super) fn unrestore(&mut self, panel: PanelId, fate: &str) -> bool {
+        let Some(record) = self.hosts.relaunched.remove(&panel) else {
+            return false;
+        };
+        let detached = match self.take_panel(panel) {
+            Ok(detached) => detached,
+            Err(err) => {
+                warn!(%panel, error = %format!("{err:#}"), "refused sub-host panel not taken down");
+                self.hosts.relaunched.insert(panel, record);
+                return false;
+            }
+        };
         self.hosts.unrestored.push(record);
         self.persist_record();
+        self.retire_worktree(&detached);
+        self.close_tasks_of(panel, fate);
         true
     }
 

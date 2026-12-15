@@ -1123,8 +1123,11 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   — 그 호스트의 다른 실행 실패와 같다 — `spawned` 답이 그 이유를 싣는다. resume이
   다시 띄운 패널을 호스트가 거부하면 그 패널을 내리고 Task를 그 이유와 함께 닫으며,
   다시 체크아웃한 worktree는 지우되 branch는 남기고, 기록은 다음 resume을 위해 그대로
-  둔다(`settle_relaunch`, `hosts.unrestored`). claude 패널은 `Panel`로 판정된
-  신호(턴·제출·lifecycle)만 세고 나머지는 모두 drop한다.
+  둔다(`settle_relaunch`, `hosts.unrestored`). 패널을 내리는 것과 그 기록을
+  `unrestored`로 옮기는 것은 한 번의 이동이고 세션 기록은 그 뒤 한 번 쓴다
+  (`Multiplexer::unrestore`): 기록은 살아 있는 패널과 `unrestored` 중 한 곳에만 있고,
+  패널을 내리지 못하면 기록은 패널에 남아 다음 tick에 다시 시도한다. claude 패널은
+  `Panel`로 판정된 신호(턴·제출·lifecycle)만 세고 나머지는 모두 drop한다.
 - **귀속할 수 없는 신호는 한 번 알린다.** hook에 `CLAUDE_PID`를 주지 않는 claude
   (2.1.246 이전)나 태생 env를 읽지 못하는 OS에서는 claude 패널 자신의 신호도
   `Unproven`이라 drop된다. 그런 신호가 claude 패널을 처음 이름하면 caucus는 패널의

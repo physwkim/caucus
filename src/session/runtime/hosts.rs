@@ -1619,6 +1619,64 @@ mod tests {
         daemon.stop().await;
     }
 
+    /// A refused restore's lane moves from the live panels to the records
+    /// kept for the next resume in one step, persisted once, so the session
+    /// record names it exactly once. A panel that cannot be taken down (here,
+    /// one no longer live) leaves its record where it was, for the next try.
+    #[tokio::test]
+    async fn a_refused_restore_lane_is_in_one_place() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let inner = crate::session::runtime::test_support::area().inner();
+        let id = PanelId::new();
+        let pty = Pty::spawn(&PtyCommand::new("/bin/cat"), inner.width, inner.height).unwrap();
+        let manifest = AgentManifest::new(
+            mux.session.id,
+            id,
+            "reviewer",
+            "reviewer-1",
+            AgentCli::Claude,
+            None,
+        );
+        mux.panels.push(Panel {
+            id,
+            role: "reviewer".to_string(),
+            agent_id: manifest.agent_id,
+            state: PanelState::Idle,
+            worktree_path: None,
+            pty,
+            grid: Grid::new(80, 24),
+            capture: OutputCapture::new(),
+        });
+        mux.manifests.insert(id, manifest);
+        mux.persist_record();
+        let record = mux.build_record().panels[0].clone();
+        let named = |mux: &Multiplexer| {
+            SessionRecord::read(&mux.session.root_dir)
+                .unwrap()
+                .panels
+                .iter()
+                .filter(|p| p.agent_id == record.agent_id)
+                .count()
+        };
+
+        let ghost = PanelId::new();
+        mux.hosts.relaunched.insert(ghost, record.clone());
+        assert!(!mux.unrestore(ghost, "refused"));
+        assert_eq!(mux.hosts.relaunched.get(&ghost), Some(&record));
+        assert!(mux.hosts.unrestored.is_empty());
+        assert_eq!(mux.panels.len(), 1);
+        assert_eq!(named(&mux), 1);
+
+        mux.hosts.relaunched.insert(id, record.clone());
+        assert!(mux.unrestore(id, "refused"));
+        assert!(mux.panels.is_empty());
+        assert!(!mux.hosts.relaunched.contains_key(&id));
+        assert_eq!(mux.hosts.unrestored, vec![record.clone()]);
+        assert_eq!(named(&mux), 1);
+        mux.shutdown();
+    }
+
     /// A sub-host panel whose host is not back by shutdown stays in the
     /// session record for the next resume; one whose host left `hosts.toml`
     /// does not.
