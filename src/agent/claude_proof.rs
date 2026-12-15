@@ -192,7 +192,14 @@ fn proof(
 /// Whether `claude --version`'s answer names a Claude Code that sets
 /// `CLAUDE_PID`.
 fn claude_sets_pid(answer: &str) -> Result<(), String> {
-    let version = answer.split_whitespace().find_map(|word| {
+    let Some(line) = answer.lines().find(|line| line.contains("(Claude Code)")) else {
+        let first = answer.lines().next().unwrap_or_default();
+        return Err(format!(
+            "claude --version did not name Claude Code; it began {first:?}"
+        ));
+    };
+    let named = line.split("(Claude Code)").next().unwrap_or_default();
+    let version = named.split_whitespace().next_back().and_then(|word| {
         let (release, prerelease) = match word.split_once('-') {
             Some((release, _)) => (release, true),
             None => (word, false),
@@ -215,7 +222,7 @@ fn claude_sets_pid(answer: &str) -> Result<(), String> {
         Some((word, ..)) => Err(format!(
             "claude {word} predates {since}, the first to set CLAUDE_PID: update claude to ≥{since}"
         )),
-        None => Err(format!("cannot read a claude version from {answer:?}")),
+        None => Err(format!("cannot read a claude version from {line:?}")),
     }
 }
 
@@ -280,20 +287,20 @@ mod tests {
         for (answer, proves) in [
             ("2.1.246 (Claude Code)\n", true),
             ("2.1.334 (Claude Code)", true),
-            ("2.2.0", true),
+            ("2.2.0 (Claude Code)", true),
             ("2.1.300-rc.1 (Claude Code)", true),
             ("Update available!\n2.1.250 (Claude Code)", true),
             ("2.1.245 (Claude Code)", false),
-            ("2.1.245-beta.2", false),
+            ("2.1.245-beta.2 (Claude Code)", false),
             ("2.1.246-rc.1 (Claude Code)", false),
-            ("1.9.999", false),
+            ("1.9.999 (Claude Code)", false),
             ("Claude Code", false),
             ("", false),
         ] {
             assert_eq!(claude_sets_pid(answer).is_ok(), proves, "{answer:?}");
         }
         assert!(
-            claude_sets_pid("2.1.200")
+            claude_sets_pid("2.1.200 (Claude Code)")
                 .unwrap_err()
                 .contains("update claude to ≥2.1.246")
         );
@@ -331,7 +338,10 @@ mod tests {
         );
         assert_eq!(read_a_child(), Ok(()));
         assert_eq!(
-            proof(|| Ok("2.1.246".into()), || Err("unread".into())),
+            proof(
+                || Ok("2.1.246 (Claude Code)".into()),
+                || Err("unread".into())
+            ),
             Err("unread".into())
         );
     }
@@ -370,6 +380,25 @@ mod tests {
         assert_eq!(
             version_of(&closed, Duration::from_secs(5)),
             Ok("2.1.300 (Claude Code)\n".into())
+        );
+    }
+
+    /// The version is the one on the line naming Claude Code, never another
+    /// number the output carries; output naming none is refused, quoting its
+    /// first line.
+    #[test]
+    fn only_the_line_naming_claude_code_gives_its_version() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let noted = fake_claude(
+            &tmp,
+            "echo 'Update available: 2.1.300'\necho '2.1.200 (Claude Code)'",
+        );
+        let answer = version_of(&noted, Duration::from_secs(5)).unwrap();
+        let why = claude_sets_pid(&answer).unwrap_err();
+        assert!(why.starts_with("claude 2.1.200 predates"), "{why}");
+        assert_eq!(
+            claude_sets_pid("2.1.300\nnode v22.1.0\n"),
+            Err("claude --version did not name Claude Code; it began \"2.1.300\"".into())
         );
     }
 

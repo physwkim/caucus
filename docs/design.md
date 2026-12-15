@@ -1116,7 +1116,9 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   설치되어 있고(`hook::check_installed`) 그 머신의 claude가 증명되어 있기를
   요구하고, 아니면 그 이유로 spawn을 곧바로 거부한다(`agent::claude_proof`).
   증명은 둘이다: `claude --version`이 `CLAUDE_PID`를 넣는 가장 오래된 판(2.1.246)
-  이상이고("update claude to ≥2.1.246"), 패널의 claude처럼 `CLAUDE_PID` 없이 태어난 자식 하나를 hook과 같은 함수
+  이상이고("update claude to ≥2.1.246") — 판은 Claude Code를 이름하는 줄의
+  `x.y.z (Claude Code)`에서만 읽고, 그런 줄이 없으면 첫 줄을 인용해 거부하며 다른 숫자로
+  대신하지 않는다 — 패널의 claude처럼 `CLAUDE_PID` 없이 태어난 자식 하나를 hook과 같은 함수
   (`claude_of`)로 읽어 `no_claude`가 나온다("this OS's birth-env read failed for
   claude"). 같은 OS·같은 사용자이니 claude의 읽기도 증명되고, 띄운 claude를 다시
   읽지 않는다. 증명은 기다려 하고, 실패하면 한 번 더 해 두 번 모두 실패할 때만 두
