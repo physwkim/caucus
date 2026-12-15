@@ -1248,7 +1248,8 @@ welcome으로만 알려지므로 `HOOKS_WAIT`(60초)가 지나면 그 Task를 �
 띄우지 않고, 패널은 다음 resume을 위해 세션 기록에 남는다(`hosts.unrestored`). 이
 기다림은 하나(`wait_for_claude`)여서, worktree를 다시 체크아웃한 뒤 띄우려는 복원도 띄우기
 직전에 같은 기다림을 거친다 — 그사이 다시 뜬 daemon이 claude를 증명하지 못해도 기다리고, 만료면
-체크아웃을 지우고(branch는 남는다) 같은 길로 세션 기록에 남는다. hook을 `--settings`로 넘기지 않으므로 설치된 hook과
+체크아웃을 지우고(branch는 남는다) 같은 길로 세션 기록에 남는다. 통과한 복원은 기다림이
+끝나, 뒤에 다시 거부되면 `HOOKS_WAIT`를 새로 기다린다. hook을 `--settings`로 넘기지 않으므로 설치된 hook과
 겹쳐 한 이벤트가 두 번 오는 일이 없다. codex와 다른 CLI는 Screen 모드다: 어떤
 hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,
 턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상

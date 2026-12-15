@@ -207,20 +207,26 @@ impl Multiplexer {
     /// The wait every sub-host claude passes before it starts again: it
     /// starts only where its hooks are and its daemon proved it, and
     /// meanwhile it waits as for its host. Past [`HOOKS_WAIT`] its tasks are
-    /// closed and its record is kept for the next resume.
+    /// closed and its record is kept for the next resume. Let through, its
+    /// wait ends, so a later refusal waits a whole [`HOOKS_WAIT`] again.
     fn wait_for_claude(
         &mut self,
         mut restore: HostRestore,
         info: &crate::host::HostInfo,
     ) -> ClaudeWait {
         let record = &restore.record;
-        if !self
+        let refused = self
             .relaunch_plan(&record.role, record.agent_cli, None, None)
             .claude
-        {
-            return ClaudeWait::Start(restore);
-        }
-        let Err(why) = info.claude_hooks.clone().and(info.claude_proof.clone()) else {
+            .then(|| {
+                info.claude_hooks
+                    .clone()
+                    .and(info.claude_proof.clone())
+                    .err()
+            })
+            .flatten();
+        let Some(why) = refused else {
+            restore.hooks = HooksWait::None;
             return ClaudeWait::Start(restore);
         };
         match restore.hooks {

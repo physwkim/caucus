@@ -1657,13 +1657,14 @@ mod tests {
         daemon.stop().await;
     }
 
-    /// A restore that checked its lane out passes the same wait before it
-    /// starts: a host whose daemon comes back unable to prove its claude
-    /// keeps it waiting, and past `HOOKS_WAIT` it stays in the session
-    /// record for the next resume.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_checked_out_restore_waits_for_its_hosts_claude_too() {
-        use super::super::host_restore::HooksWait;
+    /// A resumed sub-host claude lane, refused once at its first wait, then
+    /// let through to check its lane out once `let_through` has run on it,
+    /// whose host's daemon then comes back unable to prove its claude.
+    async fn checked_out_on_an_unproven_host(
+        tmp: &TempDir,
+        host_tmp: &TempDir,
+        let_through: impl FnOnce(&mut Multiplexer),
+    ) -> (Multiplexer, TestDaemon) {
         use crate::agent::claude_proof::ClaudeProof;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1688,16 +1689,14 @@ mod tests {
                 Err("claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246".into())
             })
         }
-        let tmp = TempDir::new().unwrap();
-        let host_tmp = TempDir::new().unwrap();
-        let (mut back, mut daemon) = resumed_host_lane(&tmp, &host_tmp, cold).await;
-        let panel = back.hosts.restores[0].record.panel_id;
+        let (mut back, mut daemon) = resumed_host_lane(tmp, host_tmp, cold).await;
         FIXED.store(true, Ordering::SeqCst);
         let proof = |back: &Multiplexer| back.remote_target("box").map(|t| t.info.claude_proof);
         until("the host's pass to be told", || {
             proof(&back).is_ok_and(|p| p.is_ok())
         })
         .await;
+        let_through(&mut back);
         back.poll_host_restores();
         until("the checkout to be answered", || {
             back.hosts.restores[0].checkout_answered()
@@ -1705,11 +1704,25 @@ mod tests {
         .await;
 
         daemon.stop().await;
-        let mut daemon = TestDaemon::proving(&test_paths(&host_tmp), old).await;
+        let daemon = TestDaemon::proving(&test_paths(host_tmp), old).await;
         until("box to come back unproven", || {
             proof(&back).is_ok_and(|p| p.is_err_and(|why| why.contains("update claude")))
         })
         .await;
+        (back, daemon)
+    }
+
+    /// A restore that checked its lane out passes the same wait before it
+    /// starts: a host whose daemon comes back unable to prove its claude
+    /// keeps it waiting, and past `HOOKS_WAIT` it stays in the session
+    /// record for the next resume.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_checked_out_restore_waits_for_its_hosts_claude_too() {
+        use super::super::host_restore::HooksWait;
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let (mut back, mut daemon) = checked_out_on_an_unproven_host(&tmp, &host_tmp, |_| {}).await;
+        let panel = back.hosts.restores[0].record.panel_id;
         back.poll_host_restores();
         assert!(back.panels.is_empty(), "started unproven");
         assert!(back.hosts.restores[0].checking_out(), "no longer waits");
@@ -1722,6 +1735,34 @@ mod tests {
         let recorded = SessionRecord::read(&back.session.root_dir).unwrap();
         assert_eq!(recorded.panels.len(), 1);
         assert_eq!(recorded.panels[0].panel_id, panel);
+        back.shutdown();
+        back.close_hosts().await;
+        daemon.stop().await;
+    }
+
+    /// A restore let through has its wait ended: refused again later, past
+    /// the end of its first wait, it waits a whole `HOOKS_WAIT` anew rather
+    /// than being given up at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restore_let_through_waits_afresh_when_refused_again() {
+        use super::super::host_restore::HooksWait;
+        let tmp = TempDir::new().unwrap();
+        let host_tmp = TempDir::new().unwrap();
+        let (mut back, mut daemon) = checked_out_on_an_unproven_host(&tmp, &host_tmp, |back| {
+            assert!(matches!(back.hosts.restores[0].hooks, HooksWait::Until(_)));
+            back.hosts.restores[0].hooks = HooksWait::Until(Instant::now());
+        })
+        .await;
+        let refused = Instant::now();
+        back.poll_host_restores();
+        assert!(back.panels.is_empty(), "started unproven");
+        assert!(!back.hosts.restores.is_empty(), "given up at once");
+        assert!(
+            matches!(back.hosts.restores[0].hooks,
+                HooksWait::Until(until) if until > refused + WAIT),
+            "{:?}",
+            back.hosts.restores[0].hooks
+        );
         back.shutdown();
         back.close_hosts().await;
         daemon.stop().await;
