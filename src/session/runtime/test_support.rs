@@ -25,6 +25,14 @@ pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
     mux
 }
 
+/// Make `mux`'s main worker one whose claude was left untracked.
+pub(crate) fn untracked_main(mux: &mut Multiplexer) {
+    let main = PanelId::new();
+    mux.main_panel_id = Some(main);
+    mux.attribution
+        .insert(main, crate::session::record::Attribution::Untracked);
+}
+
 /// Point `mux`'s claude panels at a Claude Code config without caucus's
 /// hooks.
 pub(crate) fn without_claude_hooks(mux: &mut Multiplexer, tmp: &TempDir) {

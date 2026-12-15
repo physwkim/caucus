@@ -1171,6 +1171,14 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
     tracked; a round with it ends at its fallback.", 태생 env를 읽지 못했으면 "caucus
     cannot read the environment claude <pid> was started with (platform or
     permissions); its turns are not tracked." — 판을 올리라고 하지 않는다.
+  - notice는 그것이 말하는 패널에 보내지 않는다(`PanelNotice::to`). main이
+    `Untracked`면 main에 보내는 notice는 없고, 사용자가 볼 상태 줄이 그 자리에 선다:
+    TUI 상태 줄이 그동안 내내 "main의 claude가 2.1.246보다 낮아 caucus가 추적하지
+    못합니다 — claude를 업데이트하고 caucus를 다시 시작하세요"로 시작한다. 그런 main은
+    `Idle`로 보이는 일이 없으므로 main에 갈 것은 기다리지 않고 버린다
+    (`Multiplexer::main_reachable`): 끝난 worker의 round는 `dropped-rounds.log`로
+    쏟고, 대기 notice·resume notice·task notice는 버리며, main을 tenant로 하는
+    task는 거절한다. Screen 모드로 되돌리지 않는다 — 옛 claude는 지원하지 않는다.
 - **Screen 모드는 claude가 아닌 CLI(codex)뿐이다.** 턴은 화면이 정하고, Stop은
   메시지만 알린다: 대화를 적지 않은 codex notify만 센다. 그 밖의 신호(lifecycle
   포함)는 버리고, watch는 화면 캡처로 결과를 읽는다.
@@ -1200,7 +1208,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 
 - 2.1.246보다 오래된 Claude Code나 태생 env를 읽지 못하는 OS에서도 claude 패널은
   뜨지만, 그 hook 신호는 귀속되지 않아 턴이 추적되지 않고 그것이 든 round는
-  fallback에서 끝난다. caucus는 패널마다 한 번 알릴 뿐 막지 않는다.
+  fallback에서 끝난다. caucus는 패널마다 한 번 알릴 뿐 막지 않는다. main이면
+  caucus가 main에 전할 수 있는 것이 없다.
 - `caucus doctor`는 `claude --version`이 말하는 판을 정보 한 줄(`claude-version`)로
   알릴 뿐, 판으로도 읽지 못한 것으로도 실패하지 않는다. 그 실행은
   `child_output::output_within`을 쓴다: 자기 프로세스 그룹에서 돌고 두 파이프를 각자의

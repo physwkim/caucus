@@ -1045,20 +1045,36 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, mux: &Multiplexer) ->
             }
 
             let status = status_line(mux);
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    status,
-                    Style::default().fg(Color::Black).bg(Color::Cyan),
-                )),
-                status_row,
-            );
+            let style = if mux.main_untracked() {
+                Style::default().fg(Color::White).bg(Color::Red)
+            } else {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            };
+            frame.render_widget(Paragraph::new(Span::styled(status, style)), status_row);
         })
         .context("draw frame")?;
     Ok(())
 }
 
+/// What the status bar leads with while the main worker's claude is
+/// untracked ([`Multiplexer::main_untracked`]), for as long as it is.
+const UNTRACKED_MAIN: &str = "main의 claude가 2.1.246보다 낮아 caucus가 추적하지 못합니다 — \
+                              claude를 업데이트하고 caucus를 다시 시작하세요";
+
 /// One-line status bar: panel count, focus, working-panel count, and the keymap hint.
 fn status_line(mux: &Multiplexer) -> String {
+    let line = status_hints(mux);
+    if !mux.main_untracked() {
+        line
+    } else if mux.pending_close().is_some() || mux.scroll_state().is_some() {
+        // The modal prompt the user is answering keeps the front of the bar.
+        format!("{line} · {UNTRACKED_MAIN}")
+    } else {
+        format!(" {UNTRACKED_MAIN} ·{line}")
+    }
+}
+
+fn status_hints(mux: &Multiplexer) -> String {
     let focused = mux
         .focused()
         .and_then(|id| mux.panels().iter().find(|p| p.id == id))
@@ -1114,6 +1130,23 @@ fn status_line(mux: &Multiplexer) -> String {
 mod tests {
     use super::*;
     use crate::session::record::PanelRecord;
+
+    /// While main's claude is untracked the status bar leads with the fix;
+    /// otherwise it says nothing of it.
+    #[tokio::test]
+    async fn the_status_bar_tells_the_user_main_is_untracked() {
+        use crate::session::runtime::test_support::{mux, untracked_main};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        assert!(!status_line(&mux).contains(UNTRACKED_MAIN));
+        untracked_main(&mut mux);
+        assert!(
+            status_line(&mux).starts_with(&format!(" {UNTRACKED_MAIN} · caucus")),
+            "{}",
+            status_line(&mux)
+        );
+        mux.shutdown();
+    }
 
     /// A resume that would start a claude where caucus's hooks are missing
     /// is refused with the reason before anything is restored: no panel is

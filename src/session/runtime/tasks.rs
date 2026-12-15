@@ -507,6 +507,11 @@ impl Multiplexer {
 
         let waiting: Vec<PanelId> = self.outbox.notices.keys().copied().collect();
         for panel in waiting {
+            if self.untracked_main(panel) {
+                let dropped = self.outbox.notices.remove(&panel).map_or(0, |q| q.len());
+                warn!(%panel, dropped, "main worker's claude is untracked; task notices dropped");
+                continue;
+            }
             if !self.takes_envelopes(panel)
                 || self.outbox.in_flight.contains_key(&panel)
                 || !self.envelope_ready(panel)
@@ -556,6 +561,13 @@ impl Multiplexer {
         self.panels
             .iter()
             .any(|p| p.id == panel && p.state() != PanelState::Exited)
+            && !self.untracked_main(panel)
+    }
+
+    /// Whether `panel` is the main worker, untracked: no envelope is ever
+    /// written to it, and what it is told is dropped, not kept.
+    fn untracked_main(&self, panel: PanelId) -> bool {
+        Some(panel) == self.main_panel_id && self.main_untracked()
     }
 
     /// Whether an envelope may be typed into `panel` now, beyond the send's
@@ -1021,6 +1033,14 @@ impl Multiplexer {
                 )),
                 _ => Ok(()),
             }
+        } else if self.untracked_main(panel) {
+            Err(Refusal::new(
+                ErrorCode::UnsupportedOperation,
+                format!(
+                    "tenant {panel} is the main worker, whose claude caucus cannot track: \
+                     nothing would reach it"
+                ),
+            ))
         } else if self.panels.iter().any(|p| p.id == panel) {
             Err(Refusal::new(
                 ErrorCode::InvalidRequest,

@@ -159,6 +159,13 @@ impl Multiplexer {
         self.attribution.get(&panel) == Some(&Attribution::Untracked)
     }
 
+    /// Whether the main worker's claude was left [`Attribution::Untracked`]:
+    /// caucus never sees it go idle, so nothing for it can be delivered, and
+    /// only the user, told on the status bar, can fix its claude.
+    pub fn main_untracked(&self) -> bool {
+        self.main_panel_id.is_some_and(|main| self.untracked(main))
+    }
+
     /// What `signal` is to its panel (`docs/design.md` §7.10). On a claude
     /// panel only a signal proven its own claude's counts. A codex panel's
     /// turns are its screen's, and its notify, which names no conversation,

@@ -227,12 +227,14 @@ impl PanelNotice {
         }
     }
 
-    /// The panel the notice is for, given the main worker's.
+    /// The panel the notice is for, given the main worker's: never the
+    /// panel it is about, which could not act on it.
     fn to(&self, main: Option<PanelId>) -> Option<PanelId> {
-        match self {
+        let to = match self {
             Self::Question(_) | Self::Unattributed { .. } => main,
             Self::Undelivered { to, .. } => Some(*to),
-        }
+        };
+        to.filter(|to| *to != self.panel())
     }
 }
 
@@ -910,9 +912,10 @@ impl Multiplexer {
     /// slowest worker before hearing from the fast ones.
     ///
     /// A ready watch whose main worker is *gone* — no main panel id, the panel no
-    /// longer exists, or it has `Exited` (the agent process died on its own; only
+    /// longer exists, it has `Exited` (the agent process died on its own; only
     /// `kill_panel` clears the id, so a self-exit leaves `main_panel_id` pointing
-    /// at an `Exited` panel) — has its contribution spilled to
+    /// at an `Exited` panel), or its claude is untracked and so never seen
+    /// idle ([`Multiplexer::main_untracked`]) — has its contribution spilled to
     /// `dropped-rounds.log` and its watch spent: no caucus→main push can ever
     /// land, so re-queuing would spin forever, and discarding silently would lose
     /// the sub-agent's work. A delivery that *fails* (e.g. the main PTY writer
@@ -930,18 +933,10 @@ impl Multiplexer {
         let now = Instant::now();
         let watches = self.take_watches_for_poll();
 
-        // Resolve main's liveness once. Main is *gone* — no caucus→main push can
-        // ever land — when there is no main panel id, the panel no longer exists,
-        // or it has `Exited`. A ready watch against a gone main is spilled and
+        // A ready watch against a main no push can reach is spilled and
         // dropped, never re-queued forever.
-        let main = self.main_panel_id.and_then(|id| {
-            self.panels
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| (id, p.state()))
-        });
-        let main_gone = !matches!(main, Some((_, s)) if s != PanelState::Exited);
-        let main_id = main.map(|(id, _)| id);
+        let main_gone = !self.main_reachable();
+        let main_id = self.main_panel_id;
         let deliverable = self.main_deliverable();
 
         // The workers ready this tick, rendered, for the one push below.
@@ -1266,6 +1261,15 @@ impl Multiplexer {
         if self.resume_round_notice.is_none() {
             return;
         }
+        // An untracked main stays untracked on resume too, so unlike a main
+        // that is gone, no later run delivers it either. The work it names is
+        // already in `dropped-rounds.log`.
+        if self.main_untracked() {
+            warn!("main worker's claude is untracked; dropping the resume notice");
+            self.resume_round_notice = None;
+            crate::session::round_record::clear_notice(&self.session.root_dir);
+            return;
+        }
         let Some(main_id) = self.main_panel_id else {
             return;
         };
@@ -1462,7 +1466,7 @@ impl Multiplexer {
     /// `Spawning` once its CLI enables bracketed paste, which Claude Code's
     /// folder-trust dialog already does, and "No, exit" is its default.
     pub(super) fn main_deliverable(&mut self) -> bool {
-        let Some(id) = self.main_panel_id else {
+        let Some(id) = self.main_panel_id.filter(|_| self.main_reachable()) else {
             return false;
         };
         let Some(generation) = self
@@ -1477,6 +1481,20 @@ impl Multiplexer {
             && self
                 .panel_screen_cached(id, generation)
                 .is_some_and(|scan| scan.blocked.is_none() && !scan.dialog)
+    }
+
+    /// Whether a caucus→main push can ever land: the main panel is on screen,
+    /// has not exited, and its claude's turns are tracked. While it is not,
+    /// what is owed to main is dropped, its work spilled to
+    /// `dropped-rounds.log`, never queued: no later tick could deliver it.
+    fn main_reachable(&self) -> bool {
+        self.main_panel_id.is_some_and(|main| {
+            !self.main_untracked()
+                && self
+                    .panels
+                    .iter()
+                    .any(|p| p.id == main && p.state() != PanelState::Exited)
+        })
     }
 
     /// Whether no un-submitted human keystroke is holding `panel`
@@ -1612,28 +1630,34 @@ impl Multiplexer {
     /// primary deliverable.
     ///
     /// A failed injection keeps the notice queued so a later tick retries
-    /// (mirroring round delivery). A notice whose panel is gone — no main
-    /// panel, or it `Exited` — is dropped with a warning: no wake path will
-    /// ever exist, exactly the round-delivery rule.
+    /// (mirroring round delivery). A notice no panel can take — it is about
+    /// the main worker itself, main is not reachable
+    /// (`Multiplexer::main_reachable`), or its panel `Exited` — is dropped
+    /// with a warning: no wake path will ever exist, exactly the
+    /// round-delivery rule.
     pub fn poll_notices(&mut self) {
         if self.pending_notices.is_empty() {
             return;
         }
         let main = self.main_panel_id;
-        let live = |panels: &[Panel], id: PanelId| {
-            panels
-                .iter()
-                .any(|p| p.id == id && p.state() != PanelState::Exited)
+        let takes = |mux: &Self, to: PanelId| {
+            if Some(to) == main {
+                mux.main_reachable()
+            } else {
+                mux.panels
+                    .iter()
+                    .any(|p| p.id == to && p.state() != PanelState::Exited)
+            }
         };
         let (queued, gone): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.pending_notices)
             .into_iter()
-            .partition(|n| n.to(main).is_some_and(|to| live(&self.panels, to)));
+            .partition(|n| n.to(main).is_some_and(|to| takes(self, to)));
         self.pending_notices = queued;
         for notice in gone {
             warn!(
                 to = ?notice.to(main),
                 notice = %self.render_notice(&notice),
-                "notice's panel gone; dropping it"
+                "no panel can take the notice; dropping it"
             );
         }
         let mut recipients: Vec<PanelId> = Vec::new();
@@ -5115,6 +5139,45 @@ mod tests {
             mux.pending_notices.is_empty(),
             "no main worker will ever answer; the queue must not accrete"
         );
+        mux.shutdown();
+    }
+
+    /// A main whose claude is untracked is never seen idle, so nothing owed
+    /// to it waits: the notice about it is addressed to no panel, main is
+    /// not deliverable though its panel is idle, a finished worker's round
+    /// is spilled to `dropped-rounds.log`, and the resume notice is dropped
+    /// with its durable copy.
+    #[tokio::test]
+    async fn an_untracked_main_is_owed_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = push_claude_panel(&mut mux, "main", PanelState::Idle);
+        mux.main_panel_id = Some(main);
+        let sub = push_cat_panel(&mut mux, "reviewer", PanelState::Idle);
+        arm(&mut mux, sub, 600);
+        let root = mux.session.root_dir.clone();
+        crate::session::round_record::write_notice(&root, "[caucus] work dropped").unwrap();
+        mux.resume_round_notice = Some("[caucus] work dropped".into());
+
+        assert_eq!(
+            mux.owner_of(main, None),
+            super::super::unbound::SignalOwner::Untracked
+        );
+        assert!(mux.main_untracked());
+        assert!(mux.take_main_notice_texts().is_empty());
+        assert_eq!(mux.pending_notices.len(), 1);
+        mux.poll_notices();
+        assert!(mux.pending_notices.is_empty());
+        assert!(!mux.main_deliverable());
+
+        mux.poll_worker_watches();
+        assert!(mux.watches.is_empty(), "spilled, not kept for main");
+        let log = std::fs::read_to_string(root.join("dropped-rounds.log")).unwrap();
+        assert!(log.contains(&format!("panel {sub}")), "{log}");
+
+        mux.poll_resume_notice();
+        assert_eq!(mux.resume_round_notice, None);
+        assert_eq!(crate::session::round_record::read_notice(&root), None);
         mux.shutdown();
     }
 
