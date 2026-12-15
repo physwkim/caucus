@@ -1119,7 +1119,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   이상이고("update claude to ≥2.1.246"), 패널의 claude처럼 `CLAUDE_PID` 없이 태어난 자식 하나를 hook과 같은 함수
   (`claude_of`)로 읽어 `no_claude`가 나온다("this OS's birth-env read failed for
   claude"). 같은 OS·같은 사용자이니 claude의 읽기도 증명되고, 띄운 claude를 다시
-  읽지 않는다. 증명은 어떤 이벤트 루프보다 먼저, 그 자리에서 기다려 한 번 한다:
+  읽지 않는다. 증명은 어떤 이벤트 루프보다 먼저, 그 자리에서 기다려 하고, 실패하면
+  한 번 더 해 두 번 모두 실패할 때만 두 이유를 함께 남긴다(`ClaudeProof::prove`):
   main은 `tui::setup`(`Multiplexer::prove_claude`), daemon은 링크를 받기 전
   (`daemon::run`, main의 handshake 대기 안). claude spawn은 그 결과를 읽기만 하고
   기다리지 않는다: 통과면 예전처럼 띄우는 그 호출에서 패널을 올리고, 실패면 그

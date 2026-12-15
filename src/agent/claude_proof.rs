@@ -1,8 +1,8 @@
 //! Whether a claude caucus starts proves its hook signals (`docs/design.md`
 //! §7.10): the `claude` on `PATH` sets `CLAUDE_PID` for its hooks, and a
 //! child born here as a panel's claude is reads, as its hooks read a claude,
-//! as started by no claude. Proven once before any event loop runs; a claude
-//! spawn only reads the verdict.
+//! as started by no claude. Proven before any event loop runs, once more if
+//! that fails; a claude spawn only reads the verdict.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -34,9 +34,18 @@ pub(crate) struct ClaudeProof {
 
 impl ClaudeProof {
     /// Prove it here, waiting up to [`VERSION_PROBE_LIMIT`] and
-    /// [`READ_LIMIT`]: only before an event loop runs.
+    /// [`READ_LIMIT`] for each of at most two tries: only before an event
+    /// loop runs, where a failed verdict stops what starts.
     pub(crate) fn prove() -> Self {
-        Self::proven_by(prove_claude)
+        Self::proven_at_startup(prove_claude)
+    }
+
+    fn proven_at_startup(prove: fn() -> Result<(), String>) -> Self {
+        let mut proof = Self::proven_by(prove);
+        if let Err(first) = &proof.verdict {
+            proof.verdict = prove().map_err(|again| format!("{first}; tried again: {again}"));
+        }
+        proof
     }
 
     /// Not yet proven: the first read refuses and starts a probe.
@@ -299,6 +308,36 @@ mod tests {
         assert_eq!(
             proof(|| Ok("2.1.246".into()), || Err("unread".into())),
             Err("unread".into())
+        );
+    }
+
+    /// A startup proof that fails is tried once more before it stands, and a
+    /// second failure keeps both reasons.
+    #[test]
+    fn a_failed_startup_proof_is_tried_once_more() {
+        static PASSING: AtomicUsize = AtomicUsize::new(0);
+        let proof = ClaudeProof::proven_at_startup(|| {
+            PASSING.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!((proof.verdict, PASSING.load(Ordering::SeqCst)), (Ok(()), 1));
+
+        static FLAKY: AtomicUsize = AtomicUsize::new(0);
+        let proof = ClaudeProof::proven_at_startup(|| match FLAKY.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("claude --version did not answer".into()),
+            _ => Ok(()),
+        });
+        assert_eq!((proof.verdict, FLAKY.load(Ordering::SeqCst)), (Ok(()), 2));
+
+        static BROKEN: AtomicUsize = AtomicUsize::new(0);
+        let proof = ClaudeProof::proven_at_startup(|| {
+            Err(format!("try {}", BROKEN.fetch_add(1, Ordering::SeqCst) + 1))
+        });
+        assert_eq!(proof.verdict, Err("try 1; tried again: try 2".into()));
+        assert_eq!(BROKEN.load(Ordering::SeqCst), 2);
+        assert!(
+            proof.reprobe.is_none(),
+            "a re-probe started before any loop"
         );
     }
 
