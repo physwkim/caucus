@@ -170,8 +170,8 @@ pub(super) struct PastedTurn {
     pub(super) turn: Option<usize>,
     /// The panel's watch it armed.
     pub(super) watch: Option<super::rounds::WatchId>,
-    /// The panel's turn mark before the paste: a watch started before it
-    /// waits on an earlier turn.
+    /// The panel's turn mark before the paste: a turn that ended before it
+    /// is not the paste's.
     pub(super) mark: crate::agent::manifest::TurnMark,
 }
 

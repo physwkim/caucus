@@ -1255,9 +1255,9 @@ hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨
   무장한 watch를 거둔다 — 그 watch만, id로(`WatchId`): main이 그 뒤 `queue_tasks`로
   설정한 watch는 새 id를 받아 main의 것이 되므로 남되, 그 시작 표시가 거둔 턴 뒤로
   옮겨져(`watch_past_withdrawn_turn`) 그 턴의 어떤 것도 결과로 읽지 않는다 — 쉬는
-  패널에 건 watch처럼 곧 출력 없이 정착한다. 옮기는 것은 paste 때의 턴 표시
-  (`PastedTurn::mark`) 이후에 시작한 watch뿐이다: 그 전에 무장한 watch는 paste 전에
-  끝난 턴을 기다리고, 그 턴이 결과다. Ctrl-C는 줄을
+  패널에 건 watch처럼 곧 출력 없이 정착한다. 옮기지 않는 것은 시작 표시와 paste 때의
+  턴 표시(`PastedTurn::mark`) 사이에 턴이 끝난 watch뿐이다: 그 watch는 paste 전에 끝난
+  턴을 기다렸고, 그 턴이 결과다(`turn_ended_between`). Ctrl-C는 줄을
   지우고 send를 `Interrupted`로 답하며 같은 note를 낸다. 선택 메뉴가 떠 있는 동안의
   키는 메뉴에 답하고 줄은 그대로 둔다. Enter 없는 send는 쓴 글을 사용자에게 넘긴다.
   키 가운데 줄을 제출하는 것은 맨 `\r` 하나뿐이다. 사용자가 친 글 위에는 붙인다: send는

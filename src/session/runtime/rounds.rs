@@ -704,16 +704,19 @@ impl Multiplexer {
     }
 
     /// The panel's turn, opened by a paste at `pasted`, was withdrawn, its
-    /// prompt never submitted: a watch started since that has not settled
-    /// reads nothing of it. One started before waits on an earlier turn.
+    /// prompt never submitted: a watch on it that has not settled reads
+    /// nothing of it, unless a turn it waits on ended before the paste.
     pub(super) fn watch_past_withdrawn_turn(&mut self, panel: PanelId, pasted: TurnMark) {
         let mark = self.panel_turn_mark(panel);
+        let manifest = self.manifests.get(&panel);
         for w in self
             .watches
             .iter_mut()
-            .filter(|w| w.panel == panel && w.settled.is_none() && w.turn_start >= pasted)
+            .filter(|w| w.panel == panel && w.settled.is_none())
         {
-            w.turn_start = mark;
+            if !manifest.is_some_and(|m| m.turn_ended_between(w.turn_start, pasted)) {
+                w.turn_start = mark;
+            }
         }
     }
 
@@ -2557,6 +2560,39 @@ mod tests {
 
         let w = &mux.watches[watch_of(&mux, worker)];
         assert_eq!(w.captured, ["T1 done"]);
+        mux.shutdown();
+    }
+
+    /// A watch main armed on a worker before the user pasted into it waits
+    /// on a turn of its own: lane events between its arming and the paste
+    /// end no turn, so it reads nothing of the withdrawn one.
+    #[tokio::test]
+    async fn a_withdrawn_paste_moves_a_watch_whose_turn_has_not_ended() {
+        use crate::agent::lane_event::LaneEventKind;
+        use crate::session::runtime::input::{PastedTurn, Submission};
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let main = push_cat_panel(&mut mux, "main", PanelState::Working);
+        mux.main_panel_id = Some(main);
+        let worker = push_claude_panel(&mut mux, "worker", PanelState::Idle);
+        let mode = Some(ReadPanelMode::SinceLastTurn);
+        mux.queue_tasks(worker, Vec::new(), mode, None, None);
+        mux.record_lane_event(worker, LaneEventKind::Started);
+
+        let opened = mux.open_turn(worker, Submission::Work);
+        assert!(opened.watch.is_none(), "main's watch owns the panel");
+        let turns = mux.panels[1].capture().total_turns();
+        let pasted = PastedTurn {
+            turn: Some(turns),
+            watch: opened.watch,
+            mark: opened.mark,
+        };
+        mux.pasted_turn.insert(worker, pasted);
+        mux.withdraw_pasted_turn(worker);
+        mux.poll_worker_watches();
+
+        let w = &mux.watches[watch_of(&mux, worker)];
+        assert!(w.captured.is_empty(), "{:?}", w.captured);
         mux.shutdown();
     }
 

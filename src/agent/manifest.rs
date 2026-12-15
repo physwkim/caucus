@@ -207,15 +207,24 @@ impl AgentManifest {
     /// local command, a reconciled wedge, or a stalled prompt: the four ways a
     /// turn closes.
     pub fn turn_ended_since(&self, mark: TurnMark) -> bool {
-        self.events_since(mark).iter().any(|e| {
-            matches!(
-                e.kind,
-                LaneEventKind::TurnCompleted
-                    | LaneEventKind::LocalCommandCompleted { .. }
-                    | LaneEventKind::TurnReconciled
-                    | LaneEventKind::PromptStalled
-            )
-        })
+        self.turn_ended_between(mark, self.mark())
+    }
+
+    /// Whether a turn ended at or after `from` and before `to`.
+    pub fn turn_ended_between(&self, from: TurnMark, to: TurnMark) -> bool {
+        self.lane_events
+            .get(from.0..to.0)
+            .unwrap_or(&[])
+            .iter()
+            .any(|e| {
+                matches!(
+                    e.kind,
+                    LaneEventKind::TurnCompleted
+                        | LaneEventKind::LocalCommandCompleted { .. }
+                        | LaneEventKind::TurnReconciled
+                        | LaneEventKind::PromptStalled
+                )
+            })
     }
 
     /// Whether a prompt submitted at or after `mark` stalled
