@@ -1110,18 +1110,19 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
     manifest·lane event 스트림·round 어디에도 닿지 않는다.
   - `Panel`: manifest가 claude 패널로 적고 `started_by`가 `no_claude`. 패널의 신호다.
   - `Unproven`: `claude`가 없거나(codex notify, 구버전 claude·caucus) 태생 env를
-    읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 턴 신호는 패널의 것으로
-    세지만, 제출 신호는 버리고 `SessionStart`는 대화를 옮기지 않는다. Stop은 그
-    transcript가 패널의 현재 대화를 잇는다고 보일 때만 대화를 옮긴다
-    (`Multiplexer::conversation_moves`): 머리의 마지막 `derived-from` 기록이 현재 대화를
-    `via: clear`나 `compact`로 적고, `via: subprocess`는 하나도 적지 않아야 한다 — 다른
-    claude가 띄운 claude(중첩 `claude -p`)는 띄운 쪽을 subprocess로 적고, 띄운 쪽의
-    `clear` 계보까지 지고 올 수 있으므로 후계가 아니다. 그 밖의 Stop은 패널이 이미 지닌
-    대화를 시작된 것으로 적을 뿐이다. 턴 신호의 메시지·transcript는 그 신호가 패널의
-    것일 때만 적는다(`manifest::is_own`): 대화를 옮기거나, 패널의 대화를 그대로 적는다
-    (codex처럼 대화가 없는 agent면 둘 다 없다). 아닌 신호는 Screen 모드에서 아무것도
-    남기지 않고, Hook 모드에서는 턴을 끝내되 메시지 없이 끝낸다 — 앞 턴의 메시지를
-    이 턴의 결과로 읽지 않게.
+    읽지 못했거나 비어 있었거나, 패널에 manifest가 없다. 제출 신호는 버리고
+    `SessionStart`는 대화를 옮기지 않는다. 턴 신호는 증명이 없으니 잘못 판정했을 때의
+    대가로 두 문턱을 따로 둔다(`Multiplexer::turn_claim`). transcript는 머리의 마지막
+    `derived-from` 기록만 보며, main이 읽을 수 있는 로컬 패널의 것만 읽는다.
+    - **턴 메시지**(`last_message`, `transcript_path`, `TurnReported`): 남이라고
+      **보일 때만** 버린다 — transcript가 자기를 띄운 claude를 `via: subprocess`로
+      적으면(중첩 `claude -p`) `Nested`처럼 통째로 drop한다. 읽지 못하면(서브호스트)
+      센다. 틀린 메시지는 한 턴을 잃지만, 추적하지 못한 `/clear` 뒤 메시지를 모두
+      버리면 세션 전체를 잃는다 — caucus 자신도 패널을 재사용할 때 `/clear`를 보낸다.
+    - **대화 id**: **증명될 때만** 옮긴다 — 신호가 패널의 현재 대화를 그대로 적거나,
+      transcript가 현재 대화를 `via: clear`나 `compact`로 잇고 launcher를 적지 않을
+      때(launcher를 적은 claude는 띄운 쪽의 `clear` 계보까지 지고 올 수 있다). 틀린
+      id는 재개를 망가뜨린다. 그 밖의 Stop은 메시지만 남기고 대화는 그대로 둔다.
 - **어떻게 띄워도 패널이 멈추지 않는다.** 판정은 패널 쪽 상태를 쓰지 않는다 — PTY
   자식 pid(exec하지 않는 wrapper면 claude가 아니다)도, `SessionStart`에서 배운
   pid(놓치거나 wrapper가 claude를 다시 띄우면 낡는다)도 아니다. 증거는 신호를 낸
@@ -1149,11 +1150,11 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   OS) 그 패널을 평생 Screen 모드로 둔다(manifest `screen_mode`). 서브호스트 패널은 main이
   그 자식을 읽을 수 없어 이 검사를 하지 않는다. 같은 이유로 main은 서브호스트 패널의
   transcript도 읽지 못해, 그 패널의 `Unproven` Stop은 `/clear` 뒤에도 대화를 옮기지
-  못한다(`conversation_moves`) — 그 대화는 패널이 증명된 신호를 받을 때까지 이전 id로
-  재개된다.
+  못한다(`turn_claim`) — 메시지는 세지만, 그 대화는 패널이 증명된 신호를 받을 때까지
+  이전 id로 재개된다. 같은 패널에서 중첩 claude의 메시지도 센다.
 - `CLAUDE_PID`를 넣지 않는 구버전 Claude Code, 이 변경 전 `caucus`가 PATH에 있는
-  호스트에서는 모든 신호가 `Unproven`이다 — 중첩 claude의 Stop도 패널의 것으로 세고,
-  제출은 모두 버린다. 그래서 그 Hook 모드 패널에 사용자가 친 프롬프트는 턴을 열지
+  호스트에서는 모든 신호가 `Unproven`이다 — 중첩 claude의 Stop도 그 transcript가
+  launcher를 적지 않으면 패널의 것으로 세고, 제출은 모두 버린다. 그래서 그 Hook 모드 패널에 사용자가 친 프롬프트는 턴을 열지
   못한다. spawn 때 이것을 가릴 Claude Code 버전 검사는 없다.
 - `CLAUDE_PID`를 지우고 띄운 중첩 claude(`env -u CLAUDE_PID claude -p`, `env -i`)는
   `no_claude`로 읽혀 패널의 신호로 센다. 패널을 멈추게 하지는 않는다.

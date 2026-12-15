@@ -124,6 +124,11 @@ pub struct TurnSignal {
 }
 
 impl TurnSignal {
+    /// The conversation its payload names (`session_id`).
+    pub fn conversation(&self) -> Option<&str> {
+        payload_conversation(&self.raw_hook_payload)
+    }
+
     /// Construct a signal stamped with `Utc::now()`. `transcript_path` is
     /// lifted from `raw_hook_payload` here, so a constructed signal can never
     /// disagree with its own payload about where the transcript lives.
@@ -504,10 +509,7 @@ impl UnboundSignal {
     /// conversation id and transcript path out of `raw_hook_payload` so a
     /// constructed signal can never disagree with its own payload.
     pub fn now(kind: UnboundKind, last_message: Option<String>, raw_hook_payload: Value) -> Self {
-        let claude_session_id = raw_hook_payload
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let claude_session_id = payload_conversation(&raw_hook_payload).map(str::to_string);
         let transcript_path = extract_transcript_path(&raw_hook_payload);
         Self {
             unbound: true,
@@ -594,6 +596,12 @@ pub type SignalEnvelope = (
     SignalEvent,
     Option<tokio::sync::oneshot::Sender<StopDirective>>,
 );
+
+/// The conversation a Claude hook payload names (`session_id`). `None` for a
+/// payload naming none — codex's notify JSON.
+pub(crate) fn payload_conversation(payload: &Value) -> Option<&str> {
+    payload.get("session_id").and_then(Value::as_str)
+}
 
 /// Lift the conversation-transcript path out of a hook payload. Claude Code's
 /// Stop hook documents the `transcript_path` field; codex's notify JSON has no

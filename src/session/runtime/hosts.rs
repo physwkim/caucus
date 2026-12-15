@@ -558,7 +558,7 @@ impl Multiplexer {
             event.set_entered(self.entered_here(panel, event.fired_ns(), edge));
         }
         match event {
-            SignalEvent::Turn(signal) => self.handle_bound_signal(signal, reply),
+            SignalEvent::Turn(signal) => self.handle_signal_with_reply(signal, reply),
             SignalEvent::Unbound(sig) => self.handle_unbound_signal(sig, reply, source),
             SignalEvent::Note(note) => self.handle_note(note),
             SignalEvent::Lifecycle(sig) => self.handle_bound_lifecycle(sig),

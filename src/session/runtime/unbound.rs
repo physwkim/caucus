@@ -25,12 +25,14 @@ use crate::signal::{
     UnboundSignal,
 };
 
-/// The conversation a Claude hook payload names (`session_id`). `None` for a
-/// payload naming none — codex's notify JSON.
-pub(super) fn payload_conversation(payload: &serde_json::Value) -> Option<&str> {
-    payload
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
+/// What a turn signal is to the panel it names ([`Multiplexer::turn_claim`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnClaim {
+    /// Another claude's: proven so, or its transcript names the claude that
+    /// launched it. Dropped, and its hook allowed.
+    Foreign,
+    /// The panel's turn. `moves`: its conversation becomes the panel's.
+    Panel { moves: bool },
 }
 
 /// Whose a hook signal posted under a panel's env is
@@ -69,49 +71,47 @@ impl Multiplexer {
         }
     }
 
-    /// Whether `signal`'s conversation becomes its panel's: it is the
-    /// panel's own claude's, or, unproven, its transcript shows it succeeds
-    /// the panel's conversation ([`succeeds`]).
-    pub(super) fn conversation_moves(&self, signal: &TurnSignal) -> bool {
+    /// What `signal` is to its panel. Without proof its message counts
+    /// unless its transcript shows a claude launched it, as a wrong message
+    /// costs a turn; its conversation moves only when proven, by the claude
+    /// itself or by a transcript that carries the panel's conversation on, as
+    /// a wrong one is what a relaunch resumes. A sub-host panel's transcript
+    /// is not here to read.
+    pub(super) fn turn_claim(&self, signal: &TurnSignal) -> TurnClaim {
         match self.signal_owner(signal.panel_id, signal.claude) {
-            SignalOwner::Panel => true,
-            SignalOwner::Nested => false,
-            SignalOwner::Unproven => {
-                let Some(current) = self
-                    .manifests
-                    .get(&signal.panel_id)
-                    .and_then(|m| m.claude_session_id())
-                else {
-                    return false;
-                };
-                payload_conversation(&signal.raw_hook_payload) == Some(current)
-                    || signal
-                        .transcript_path
-                        .as_deref()
-                        .is_some_and(|transcript| succeeds(transcript, current))
-            }
+            SignalOwner::Panel => return TurnClaim::Panel { moves: true },
+            SignalOwner::Nested => return TurnClaim::Foreign,
+            SignalOwner::Unproven => {}
+        }
+        let current = self
+            .manifests
+            .get(&signal.panel_id)
+            .and_then(|m| m.claude_session_id());
+        if current.is_some() && signal.conversation() == current {
+            return TurnClaim::Panel { moves: true };
+        }
+        let local = self
+            .panels
+            .iter()
+            .find(|p| p.id == signal.panel_id)
+            .is_some_and(|p| p.pty.host().is_none());
+        let lineage = signal
+            .transcript_path
+            .as_deref()
+            .filter(|_| local)
+            .and_then(lineage);
+        match lineage {
+            Some(lineage) if lineage.launched => TurnClaim::Foreign,
+            lineage => TurnClaim::Panel {
+                moves: current
+                    .zip(lineage)
+                    .is_some_and(|(current, lineage)| lineage.carries.iter().any(|c| c == current)),
+            },
         }
     }
 
-    /// Ingest a turn signal posted with the `CAUCUS_*` env: another claude's
-    /// is dropped, and its hook allowed; any other settles the panel.
-    pub(super) fn handle_bound_signal(
-        &mut self,
-        sig: TurnSignal,
-        reply: Option<tokio::sync::oneshot::Sender<StopDirective>>,
-    ) {
-        if self.signal_owner(sig.panel_id, sig.claude) != SignalOwner::Nested {
-            return self.handle_signal_with_reply(sig, reply);
-        }
-        debug!(
-            panel = %sig.panel_id,
-            claude = ?sig.claude,
-            "turn signal of a claude the panel runs; dropped"
-        );
-    }
-
-    /// Ingest a lifecycle signal, under the same rule as
-    /// [`Self::handle_bound_signal`]. Only the panel's own claude, proven,
+    /// Ingest a lifecycle signal: another claude's is dropped
+    /// ([`Self::signal_owner`]). Only the panel's own claude, proven,
     /// can submit to it or, by its `SessionStart`, move it to another
     /// conversation: `/clear` began one, a resume continued one, or the
     /// panel had none recorded.
@@ -208,46 +208,43 @@ impl Multiplexer {
     }
 }
 
-/// The most of a transcript [`succeeds`] reads: its `derived-from` record
+/// The most of a transcript [`lineage`] reads: its `derived-from` record
 /// comes with the conversation's first records.
 const TRANSCRIPT_HEAD_CAP: u64 = 4 * 1024 * 1024;
 
-/// Whether the transcript at `path` is of a conversation that succeeds
-/// `current` in the same claude: its `derived-from` record, the last in its
-/// head as Claude Code keeps the last, names `current` as the conversation
-/// a `/clear` or a compaction carried on. A claude another claude launched
-/// names its launcher `via: subprocess`, and can carry that launcher's own
-/// `clear` lineage with it, so a record naming any launcher proves nothing.
-fn succeeds(path: &std::path::Path, current: &str) -> bool {
+/// What a transcript's `derived-from` record, the last in its head as Claude
+/// Code keeps the last, says of its conversation.
+struct Lineage {
+    /// It names a claude that launched this one (`via: subprocess`). Such a
+    /// claude can carry its launcher's own `clear` lineage with it.
+    launched: bool,
+    /// The conversations a `/clear` or a compaction carried on into it.
+    carries: Vec<String>,
+}
+
+fn lineage(path: &std::path::Path) -> Option<Lineage> {
     use std::io::Read;
     let mut head = Vec::new();
-    let read = std::fs::File::open(path)
-        .and_then(|file| file.take(TRANSCRIPT_HEAD_CAP).read_to_end(&mut head));
-    if read.is_err() {
-        return false;
-    }
-    let Some(sessions) = head
+    std::fs::File::open(path)
+        .and_then(|file| file.take(TRANSCRIPT_HEAD_CAP).read_to_end(&mut head))
+        .ok()?;
+    let record = head
         .split(|&b| b == b'\n')
         .rev()
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .find(|r| r.get("type").and_then(serde_json::Value::as_str) == Some("derived-from"))
-        .and_then(|r| r.get("sessions")?.as_array().cloned())
-    else {
-        return false;
-    };
-    let field = |s: &serde_json::Value, key: &str| {
-        s.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
-    let via = |s: &serde_json::Value| field(s, "via");
-    !sessions
-        .iter()
-        .any(|s| via(s).as_deref() == Some("subprocess"))
-        && sessions.iter().any(|s| {
-            matches!(via(s).as_deref(), Some("clear" | "compact"))
-                && field(s, "id").as_deref() == Some(current)
-        })
+        .find(|r| r.get("type").and_then(serde_json::Value::as_str) == Some("derived-from"))?;
+    let sessions = record.get("sessions")?.as_array()?;
+    fn via(s: &serde_json::Value) -> Option<&str> {
+        s.get("via").and_then(serde_json::Value::as_str)
+    }
+    Some(Lineage {
+        launched: sessions.iter().any(|s| via(s) == Some("subprocess")),
+        carries: sessions
+            .iter()
+            .filter(|s| matches!(via(s), Some("clear" | "compact")))
+            .filter_map(|s| s.get("id")?.as_str().map(str::to_owned))
+            .collect(),
+    })
 }
 
 #[cfg(test)]
@@ -891,19 +888,31 @@ mod tests {
         mux.shutdown();
     }
 
-    /// An unproven Stop that names another conversation than the panel's,
-    /// as a claude the agent started does, writes nothing of the panel's: on
-    /// a Screen-mode panel no report, on a Hook-mode panel a turn end with
-    /// no message. The panel's own Stop then reports its message.
+    /// Without proof, a Stop's message counts unless its transcript names a
+    /// claude that launched it: after a `/clear` caucus cannot trace, the
+    /// panel's own messages still count on either mode, and on a sub-host,
+    /// whose transcript main cannot read, every message counts. Its
+    /// conversation moves only when proven.
     #[tokio::test]
-    async fn an_unproven_stop_of_another_conversation_writes_no_message() {
+    async fn an_unproven_stop_counts_unless_a_claude_launched_it() {
         let tmp = TempDir::new().unwrap();
         let mut mux = mux(&tmp);
+        let hook = panel_with_known_id(&mut mux, "conv-own");
         let screen = panel_with_known_id(&mut mux, "conv-own");
         mux.manifests.get_mut(&screen).unwrap().screen_mode = true;
-        let hook = panel_with_known_id(&mut mux, "conv-own");
-        let stop = |mux: &Multiplexer, panel: PanelId, sid: &str| {
-            let transcript = format!("/t/{sid}.jsonl");
+        let remote = panel_with_known_id(&mut mux, "conv-own");
+        cut_feed(&mut mux, remote, &tmp);
+        let launched = tmp.path().join("launched.jsonl");
+        let derived = serde_json::json!({
+            "type": "derived-from", "v": 1, "sessionId": "conv-n", "sessions": [
+                { "type": "claude_code_session", "id": "conv-x", "via": "subprocess" },
+            ],
+        });
+        std::fs::write(&launched, format!("{derived}\n")).unwrap();
+        let untraced = tmp.path().join("untraced.jsonl");
+        std::fs::write(&untraced, "{\"type\":\"user\"}\n").unwrap();
+        let stop = |mux: &Multiplexer, panel: PanelId, sid: &str, transcript: &std::path::Path| {
+            let transcript = transcript.display().to_string();
             let payload = serde_json::json!({ "session_id": sid, "transcript_path": transcript });
             let mut stop = env_stop(mux, panel, None, payload);
             if let SignalEvent::Turn(s) = &mut stop {
@@ -911,31 +920,29 @@ mod tests {
             }
             stop
         };
-        let transcript = |mux: &Multiplexer, panel: PanelId| {
+        let since = |mux: &Multiplexer, panel: PanelId, mark| {
             mux.manifests[&panel]
-                .transcript_path()
-                .map(|p| p.display().to_string())
+                .last_message_since(mark)
+                .map(str::to_owned)
         };
 
-        let mark = mux.manifests[&screen].mark();
-        mux.ingest_signal(stop(&mux, screen, "conv-nested"), None, None);
-        assert_eq!(mux.manifests[&screen].last_message_since(mark), None);
-        assert_eq!(transcript(&mux, screen), None);
-        mux.ingest_signal(stop(&mux, screen, "conv-own"), None, None);
-        let own = mux.manifests[&screen].last_message_since(mark);
-        assert_eq!(own, Some("conv-own answer"));
-        assert_eq!(
-            transcript(&mux, screen).as_deref(),
-            Some("/t/conv-own.jsonl")
-        );
+        for panel in [hook, screen] {
+            let mark = mux.manifests[&panel].mark();
+            mux.ingest_signal(stop(&mux, panel, "conv-n", &launched), None, None);
+            assert_eq!(state_of(&mux, panel), PanelState::Working, "dropped");
+            assert_eq!(since(&mux, panel, mark), None);
+            mux.ingest_signal(stop(&mux, panel, "conv-b", &untraced), None, None);
+            assert_eq!(since(&mux, panel, mark).as_deref(), Some("conv-b answer"));
+            let mf = &mux.manifests[&panel];
+            assert_eq!(mf.transcript_path(), Some(untraced.as_path()));
+            assert_eq!(mf.claude_session_id(), Some("conv-own"));
+        }
+        assert_eq!(state_of(&mux, hook), PanelState::Idle);
 
-        mux.ingest_signal(stop(&mux, hook, "conv-own"), None, None);
-        mux.note_prompt_delivered(hook);
-        let mark = mux.manifests[&hook].mark();
-        mux.ingest_signal(stop(&mux, hook, "conv-nested"), None, None);
-        assert_eq!(state_of(&mux, hook), PanelState::Idle, "it counts");
-        assert_eq!(mux.manifests[&hook].last_message_since(mark), None);
-        assert_eq!(transcript(&mux, hook).as_deref(), Some("/t/conv-own.jsonl"));
+        let mark = mux.manifests[&remote].mark();
+        mux.ingest_signal(stop(&mux, remote, "conv-n", &launched), None, Some("box"));
+        assert_eq!(since(&mux, remote, mark).as_deref(), Some("conv-n answer"));
+        assert_eq!(mux.manifests[&remote].claude_session_id(), Some("conv-own"));
         mux.shutdown();
     }
 
@@ -953,7 +960,7 @@ mod tests {
         let SignalEvent::Turn(stop) = env_stop(&mux, panel, None, payload) else {
             unreachable!()
         };
-        assert!(mux.conversation_moves(&stop));
+        assert_eq!(mux.turn_claim(&stop), TurnClaim::Panel { moves: true });
         mux.shutdown();
     }
 

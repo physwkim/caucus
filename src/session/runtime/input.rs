@@ -411,6 +411,17 @@ impl Multiplexer {
     ) {
         use crate::signal::StopDirective;
 
+        let moves = match self.turn_claim(&signal) {
+            super::unbound::TurnClaim::Foreign => {
+                debug!(
+                    panel = %signal.panel_id,
+                    claude = ?signal.claude,
+                    "turn signal of another claude; dropped"
+                );
+                return;
+            }
+            super::unbound::TurnClaim::Panel { moves } => moves,
+        };
         let hooked = self.hook_mode(signal.panel_id);
         if hooked {
             self.hook_came(signal.panel_id, &[], signal.entered);
@@ -440,7 +451,7 @@ impl Multiplexer {
         // ([`Multiplexer::hook_mode`]): its Stop moves no turn and its reply
         // sender drops here — allow. What the Stop says is still recorded.
         if !hooked {
-            self.record_turn_signal(&signal, false);
+            self.record_turn_signal(&signal, false, moves);
             self.remind_unreported_tasks(signal.panel_id);
             return;
         }
@@ -533,7 +544,7 @@ impl Multiplexer {
             self.remind_unreported_tasks(signal.panel_id);
         }
 
-        self.record_turn_signal(&signal, true);
+        self.record_turn_signal(&signal, true, moves);
 
         if delivered_by_hook {
             self.reopen_turn_after_hook_delivery(signal.panel_id);
@@ -563,10 +574,9 @@ impl Multiplexer {
     }
 
     /// Record what a turn signal says on the panel's manifest — its message,
-    /// its conversation, and, if `ends` (Hook mode), its end — and the
-    /// commits its turn made.
-    fn record_turn_signal(&mut self, signal: &TurnSignal, ends: bool) {
-        let moves = self.conversation_moves(signal);
+    /// its conversation if it `moves`, and, if `ends` (Hook mode), its end —
+    /// and the commits its turn made.
+    fn record_turn_signal(&mut self, signal: &TurnSignal, ends: bool, moves: bool) {
         // A turn signal can carry Claude's conversation id for the first time;
         // re-persist the session record so a relaunch can `--resume` it.
         let mut session_id_changed = false;
@@ -710,7 +720,7 @@ impl Multiplexer {
         payload: &serde_json::Value,
         source: &str,
     ) {
-        let Some(sid) = super::unbound::payload_conversation(payload) else {
+        let Some(sid) = crate::signal::payload_conversation(payload) else {
             return;
         };
         let Some(manifest) = self.manifests.get_mut(&panel) else {
