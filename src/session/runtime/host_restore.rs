@@ -57,6 +57,19 @@ impl HostRestore {
     pub(super) fn checking_out(&self) -> bool {
         matches!(self.stage, Stage::Checkout(_) | Stage::CheckedOut(_))
     }
+
+    /// Whether its host answered the checkout, not yet taken.
+    pub(super) fn checkout_answered(&self) -> bool {
+        matches!(&self.stage, Stage::Checkout(rx) if !rx.is_empty())
+    }
+}
+
+/// What a restore's wait for its host's claude lets it do.
+enum ClaudeWait {
+    Start(HostRestore),
+    /// What [`Multiplexer::poll_host_restores`] keeps: the restore while it
+    /// waits, nothing once it is given up.
+    Hold(Option<HostRestore>),
 }
 
 enum Stage {
@@ -146,6 +159,10 @@ impl Multiplexer {
         };
         if let Stage::CheckedOut(path) = &restore.stage {
             let path = path.clone();
+            let restore = match self.wait_for_claude(restore, &info) {
+                ClaudeWait::Start(restore) => restore,
+                ClaudeWait::Hold(waiting) => return waiting,
+            };
             return self.relaunch(restore, Some(path));
         }
 
@@ -166,35 +183,11 @@ impl Multiplexer {
                 }
             };
         }
-        // Before the panel is touched: a claude starts only where its hooks
-        // are and its daemon proved it, and meanwhile it waits as for its
-        // host.
-        let record = &restore.record;
-        let plan = self.relaunch_plan(&record.role, record.agent_cli, None, None);
-        if plan.claude
-            && let Err(why) = info.claude_hooks.clone().and(info.claude_proof.clone())
-        {
-            match restore.hooks {
-                HooksWait::None => {
-                    warn!(host = %restore.host, role = %record.role, %why, "sub-host claude panel waits until its claude may start on its host");
-                    restore.hooks = HooksWait::Until(Instant::now() + HOOKS_WAIT);
-                }
-                HooksWait::Until(until) if Instant::now() >= until => {
-                    let fate = format!(
-                        "could not be restored on resume: on host {}: {why}, then resume again",
-                        restore.host
-                    );
-                    warn!(role = %restore.record.role, %fate, "sub-host claude panel not started");
-                    if let Some(old) = restore.record.panel_id {
-                        self.close_tasks_of(old, &fate);
-                    }
-                    self.hosts.unrestored.push(restore.record);
-                    return None;
-                }
-                HooksWait::Until(_) => {}
-            }
-            return Some(restore);
-        }
+        // Before the panel is touched.
+        let mut restore = match self.wait_for_claude(restore, &info) {
+            ClaudeWait::Start(restore) => restore,
+            ClaudeWait::Hold(waiting) => return waiting,
+        };
         // The host may still hold the panel's exited remains.
         if let Some(old) = &old {
             repo.link.kill(old.panel_id);
@@ -209,6 +202,48 @@ impl Multiplexer {
         });
         restore.stage = Stage::Checkout(self.check_out_lane(&restore.host, repo, path, branch));
         Some(restore)
+    }
+
+    /// The wait every sub-host claude passes before it starts again: it
+    /// starts only where its hooks are and its daemon proved it, and
+    /// meanwhile it waits as for its host. Past [`HOOKS_WAIT`] its tasks are
+    /// closed and its record is kept for the next resume.
+    fn wait_for_claude(
+        &mut self,
+        mut restore: HostRestore,
+        info: &crate::host::HostInfo,
+    ) -> ClaudeWait {
+        let record = &restore.record;
+        if !self
+            .relaunch_plan(&record.role, record.agent_cli, None, None)
+            .claude
+        {
+            return ClaudeWait::Start(restore);
+        }
+        let Err(why) = info.claude_hooks.clone().and(info.claude_proof.clone()) else {
+            return ClaudeWait::Start(restore);
+        };
+        match restore.hooks {
+            HooksWait::None => {
+                warn!(host = %restore.host, role = %record.role, %why, "sub-host claude panel waits until its claude may start on its host");
+                restore.hooks = HooksWait::Until(Instant::now() + HOOKS_WAIT);
+                ClaudeWait::Hold(Some(restore))
+            }
+            HooksWait::Until(until) if Instant::now() >= until => {
+                let fate = format!(
+                    "could not be restored on resume: on host {}: {why}, then resume again",
+                    restore.host
+                );
+                warn!(role = %record.role, %fate, "sub-host claude panel not started");
+                if let Some(old) = record.panel_id {
+                    self.close_tasks_of(old, &fate);
+                }
+                let record = self.remove_checkout(restore);
+                self.hosts.unrestored.push(record);
+                ClaudeWait::Hold(None)
+            }
+            HooksWait::Until(_) => ClaudeWait::Hold(Some(restore)),
+        }
     }
 
     /// Have the host check `branch` out at `path` again. The answer comes on
@@ -308,19 +343,26 @@ impl Multiplexer {
         if let Some(old) = restore.record.panel_id {
             self.close_tasks_of(old, "could not be restored on resume");
         }
+        self.remove_checkout(restore);
+        None
+    }
+
+    /// Remove the worktree checked out for `restore`, its branch kept; its
+    /// record is handed back.
+    fn remove_checkout(&mut self, restore: HostRestore) -> PanelRecord {
         if let Stage::CheckedOut(path) = restore.stage {
             self.dispose_worktrees(
                 vec![Orphan {
                     host: Some(restore.host),
                     path,
-                    branch: restore.record.worktree_branch,
+                    branch: restore.record.worktree_branch.clone(),
                     owner: Some(restore.agent),
                     unrecorded_turns: Vec::new(),
                 }],
                 false,
             );
         }
-        None
+        restore.record
     }
 
     /// Stop bringing sub-host panels back, on shutdown. They stay in the
