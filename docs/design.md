@@ -1127,26 +1127,28 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   Ctrl-C가 통한다), 그 실행이 이 머신에 claude를 띄울 때만(`fresh_starts_claude`,
   `resume_starts_claude`) — 아니면 같은 증명을 곧바로 루프 밖에서 시작하고
   (`prove_claude_in_background`), 끝나기 전에 온 claude spawn은 "caucus is still
-  checking claude; retry in a few seconds"로 곧바로 거부한다. daemon은 링크를 받기
-  전에(`daemon::run`) 한다 — 그래서 welcome은 언제나 끝난 결과를 싣고, 링크가 다시
-  보내는 Spawn도 끝난 결과를 만난다. 증명이 기다릴 수 있는 한계(`PROVE_LIMIT`: 두 번 ×
-  (`claude --version`의 실행·출력 읽기까지 5초 + 태생 env 읽기 1초))는 main의 handshake 대기(`HANDSHAKE_WAIT`, 15초)
-  안에 ssh·bridge·daemon 시작 몫 3초를 남기고 들어가며, 이는 컴파일 때 확인한다.
-  claude spawn은 그 결과를 읽기만 하고
-  기다리지 않는다: 통과면 예전처럼 띄우는 그 호출에서 패널을 올리고, 실패면 그
-  이유로 거부하며 루프 밖 재검사 하나를 띄운다 — 재검사는 통과일 때만 결과를
+  checking claude; retry in a few seconds"로 곧바로 거부한다. claude spawn은 그 결과를
+  읽기만 하고 기다리지 않는다: 통과면 예전처럼 띄우는 그 호출에서 패널을 올리고, 실패면
+  그 이유로 거부하며 루프 밖 재검사 하나를 띄운다 — 재검사는 claude spawn이 실패한
+  결과를 만날 때만, 한 번에 하나만 돌고(시계로 돌리지 않는다), 통과일 때만 결과를
   바꾼다. restart는 옛 패널을 내리기 전에 같은 결과를 읽고, resume은 아무것도
   복원하기 전에 hook과 함께 읽어(`check_resume_claude`) 실패면 resume 전체를
-  거부한다. 서브호스트의 claude는 daemon이 자기 결과로 같은 규칙을 따르고(spawn이
-  claude라고 적는다: link 프로토콜 11), 거부한 패널은 이유를 출력에 남기고 끝난다 —
-  그 호스트의 다른 실행 실패와 같다. welcome의 `claude_proof`가 그 결과이고, 재검사가
-  결과를 바꾸면 daemon이 링크마다 알려(`DaemonFrame::ClaudeProof`, 프로토콜 12) main이
-  링크의 welcome 사본을 고친다. 실패한 결과는 링크가 붙어 있는 동안 10초마다 다시
-  검사하므로, main이 사본을 보고 거부해 daemon에 아무것도 묻지 않아도 claude를 고치면
-  통과가 전해진다. main은 그 사본을 hook과 함께 읽어 서브호스트 claude의 spawn(worktree를
-  만들거나 번호를 받기 전), restart(옛 패널을 내리기 전), resume을 판정한다; resume은
-  그 호스트의 claude 패널을 통과가 전해질 때까지, 길어야 `HOOKS_WAIT` 기다리게 한다
-  (`poll_host_restores`). 그래서 claude 패널 자신의 claude는 언제나 `Panel`이고, claude
+  거부한다. 서브호스트의 claude는 그 호스트의 daemon이 spawn이 올 때 판정하고(spawn이
+  claude라고 적는다: link 프로토콜 11), welcome은 claude에 대해 아무것도 싣지 않는다
+  (프로토콜 13). daemon은 hook이 설치되어 있지 않거나 패널의 `PATH`에서 `claude`를
+  찾지 못하면 곧바로 거부하고, 아니면 그 실행 파일을 작업 스레드에서 증명하는 동안
+  spawn을 그 패널에 온 프레임과 함께 붙잡아 두었다가 결과대로 띄우거나 거부한다 — 같은
+  실행 파일의 증명이 돌고 있으면 그 결과를 함께 받는다(`HostClaude`). 통과만 그
+  실행 파일의 정체(경로·크기·수정 시각, `ClaudeBinary`)를 열쇠로 기억해 같은 파일의
+  다음 spawn은 곧바로 띄우고, 업그레이드로 파일이 바뀌면 다시 증명한다; 실패는
+  기억하지 않아 다음 spawn이 다시 증명한다. 그래서 daemon은 링크를 곧바로 받고,
+  링크가 새 daemon에 다시 보내는 Spawn도 같은 길로 증명된다. 거부한 패널은 이유를
+  출력에 남기고 끝나며 — 그 호스트의 다른 실행 실패와 같다 — `spawned` 답이 그
+  이유를 싣는다. main은 서브호스트의 claude를 미리 판정하지 않는다: spawn·restart는
+  보내고, 거부는 그 패널의 종료 이유로 온다. resume이 다시 띄운 패널을 호스트가
+  거부하면 그 패널을 내리고 Task를 그 이유와 함께 닫으며, 다시 체크아웃한 worktree는
+  지우되 branch는 남기고, 기록은 다음 resume을 위해 그대로 둔다(`settle_relaunch`,
+  `hosts.unrestored`). 그래서 claude 패널 자신의 claude는 언제나 `Panel`이고, claude
   패널은 `Panel`로 증명된 신호(턴·제출·lifecycle)만 세고 나머지는 모두 drop한다 —
   `Unproven`을 판정하는 단계가 없다.
 - **Screen 모드는 claude가 아닌 CLI(codex)뿐이다.** 턴은 화면이 정하고, Stop은
@@ -1179,7 +1181,8 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 
 - 증명할 수 없는 claude는 띄우지 않는다: 태생 env를 읽지 못하는 OS, 2.1.246보다
   오래된 Claude Code, `claude --version`이 5초 안에 답하고 출력을 닫지 않는 호스트(그것이 띄운
-  프로세스가 출력을 쥐고 있는 래퍼 포함)에서는 claude
+  프로세스가 출력을 쥐고 있는 래퍼 포함 — 검사는 자기 프로세스 그룹에서 돌고, 5초가
+  지나면 그 그룹을 통째로 죽인다)에서는 claude
   패널을 쓸 수 없고 codex 패널만 쓸 수 있다. 서브호스트의 거부는 `spawn_role`의
   답이 아니라 그 패널의 종료 이유로 온다.
 - 검사는 PATH의 `claude`와 그 호스트를 본다. hook이 부르는 `caucus`가 PATH의 이 변경
@@ -1241,18 +1244,13 @@ hook을 돌리고, 그 신호를 증명할 수 없는 claude는 띄우지 않는
 `agent::claude_proof`): caucus는
 claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고(`hook::check_installed` —
 스크립트가 실행 가능하고 `settings.json`이 hook 이벤트마다 현재 명령을 돌리는지;
-서브호스트는 welcome의 `claude_hooks`로 알린다), 없으면 spawn을 거부한다
+서브호스트는 그 daemon이 spawn이 올 때 확인한다), 없으면 spawn을 거부한다
 (`caucus init --install-hook`). `caucus resume`은 아무것도 복원하기 전에 이 확인을 한 번
 하고(`check_resume_claude`, claude 증명과 함께), 실패하면 그 안내와 함께 resume을 거부한다 — 패널을 하나씩
-실패시키거나 hook 때문에 Task를 닫지 않는다. 서브호스트의 claude 패널은 그 호스트가 hook이
-설치된 채 연결될 때까지 호스트를 기다리듯 Task를 지닌 채 기다리되, hook은 연결할 때의
-welcome으로만 알려지므로 `HOOKS_WAIT`(60초)가 지나면 그 Task를 닫으며 그 호스트에 hook을
-설치하고 다시 resume하라고 알린다. 그 복원은 거기서 끝나, 뒤에 통과가 전해져도 아무것도
-띄우지 않고, 패널은 다음 resume을 위해 세션 기록에 남는다(`hosts.unrestored`). 이
-기다림은 하나(`wait_for_claude`)여서, worktree를 다시 체크아웃한 뒤 띄우려는 복원도 띄우기
-직전에 같은 기다림을 거친다 — 그사이 다시 뜬 daemon이 claude를 증명하지 못해도 기다리고, 만료면
-체크아웃을 지우고(branch는 남는다) 같은 길로 세션 기록에 남는다. 통과한 복원은 기다림이
-끝나, 뒤에 다시 거부되면 `HOOKS_WAIT`를 새로 기다린다. hook을 `--settings`로 넘기지 않으므로 설치된 hook과
+실패시키거나 hook 때문에 Task를 닫지 않는다. 서브호스트의 claude 패널은 resume에서
+그 호스트가 연결되면 곧바로 spawn을 보낸다; 호스트가 거부하면(hook이 없거나 claude를
+증명하지 못하면) Task를 그 이유와 함께 닫으며 그 호스트를 고친 뒤 다시 resume하라고
+알리고, 패널은 다음 resume을 위해 세션 기록에 남는다(`hosts.unrestored`). hook을 `--settings`로 넘기지 않으므로 설치된 hook과
 겹쳐 한 이벤트가 두 번 오는 일이 없다. codex와 다른 CLI는 Screen 모드다: 어떤
 hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,
 턴은 `\r`이 열고 화면이 닫는다(`poll_lost_turns` — 거기서는 경고가 아니라 정상

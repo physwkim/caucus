@@ -1,11 +1,14 @@
 //! Whether a claude caucus starts proves its hook signals (`docs/design.md`
-//! §7.10): the `claude` on `PATH` sets `CLAUDE_PID` for its hooks, and a
-//! child born here as a panel's claude is reads, as its hooks read a claude,
-//! as started by no claude. Proven before any event loop runs, once more if
-//! that fails; a claude spawn only reads the verdict.
+//! §7.10): the `claude` it runs sets `CLAUDE_PID` for its hooks, and a child
+//! born here as a panel's claude is reads, as its hooks read a claude, as
+//! started by no claude. Main proves its own before its event loop runs, once
+//! more if that fails, and probes a failed verdict again only when a claude
+//! is asked for; a host's daemon proves its claude when a claude spawn comes.
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::signal::StartedBy;
 use crate::signal::post::claude_of;
@@ -18,14 +21,6 @@ const VERSION_PROBE_LIMIT: Duration = Duration::from_secs(5);
 /// How long a child's birth environment may stay unreadable.
 const READ_LIMIT: Duration = Duration::from_secs(1);
 
-/// The longest [`ClaudeProof::prove`] waits: two tries, each a version probe
-/// and a read.
-pub(crate) const PROVE_LIMIT: Duration =
-    Duration::from_secs(2 * (VERSION_PROBE_LIMIT.as_secs() + READ_LIMIT.as_secs()));
-
-/// How often [`ClaudeProof::refresh`] probes a failed verdict again.
-const REPROBE_EVERY: Duration = Duration::from_secs(10);
-
 /// A claude refused while the first proof runs off the loop.
 const STILL_CHECKING: &str = "caucus is still checking claude; retry in a few seconds";
 
@@ -34,9 +29,6 @@ const STILL_CHECKING: &str = "caucus is still checking claude; retry in a few se
 pub(crate) struct ClaudeProof {
     verdict: Result<(), String>,
     probe: Option<Probe>,
-    reprobed: Option<Instant>,
-    /// A pass [`ClaudeProof::refresh`] has not yet told.
-    untold: bool,
     prove: fn() -> Result<(), String>,
 }
 
@@ -96,8 +88,6 @@ impl ClaudeProof {
         Self {
             verdict,
             probe,
-            reprobed: None,
-            untold: false,
             prove,
         }
     }
@@ -109,24 +99,6 @@ impl ClaudeProof {
             self.start_reprobe();
         }
         self.verdict.clone()
-    }
-
-    /// For a verdict others hold a copy of: a pass not yet told, which they
-    /// must now be told. Meanwhile a failed verdict is probed again at most
-    /// every [`REPROBE_EVERY`], so it passes once the claude is fixed even
-    /// while nothing here asks.
-    pub(crate) fn refresh(&mut self) -> Option<Result<(), String>> {
-        self.settle();
-        if std::mem::take(&mut self.untold) {
-            return Some(self.verdict.clone());
-        }
-        if self.verdict.is_err()
-            && self.probe.is_none()
-            && self.reprobed.is_none_or(|at| at.elapsed() >= REPROBE_EVERY)
-        {
-            self.start_reprobe();
-        }
-        None
     }
 
     fn settle(&mut self) {
@@ -141,14 +113,10 @@ impl ClaudeProof {
                 Err("caucus's claude proof ended without an answer".into())
             }
         };
-        let first = matches!(probe, Probe::First(_));
-        self.probe = None;
-        if verdict.is_ok() {
-            self.untold = true;
-            self.verdict = verdict;
-        } else if first {
+        if verdict.is_ok() || matches!(probe, Probe::First(_)) {
             self.verdict = verdict;
         }
+        self.probe = None;
     }
 
     fn start_reprobe(&mut self) {
@@ -158,7 +126,6 @@ impl ClaudeProof {
             let _ = tx.send(prove());
         });
         self.probe = Some(Probe::Again(rx));
-        self.reprobed = Some(Instant::now());
     }
 
     #[cfg(test)]
@@ -173,11 +140,59 @@ impl ClaudeProof {
     }
 }
 
+/// The claude binary a spawn would run, as it is now: a proof of it holds
+/// until it is replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ClaudeBinary {
+    /// What the spawn runs.
+    pub(crate) path: PathBuf,
+    /// The file that is, after links.
+    real: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl ClaudeBinary {
+    /// `program` as a spawn whose `PATH` is `search` would run it.
+    pub(crate) fn find(program: &str, search: Option<&OsStr>) -> Result<Self, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let runnable = |path: &Path| {
+            std::fs::metadata(path)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        let path = if program.contains('/') {
+            Some(PathBuf::from(program))
+        } else {
+            search
+                .into_iter()
+                .flat_map(std::env::split_paths)
+                .map(|dir| dir.join(program))
+                .find(|path| runnable(path))
+        }
+        .ok_or_else(|| format!("no {program} on this host's PATH"))?;
+        let unreadable = |err: std::io::Error| format!("cannot read {}: {err}", path.display());
+        let real = std::fs::canonicalize(&path).map_err(unreadable)?;
+        let meta = std::fs::metadata(&real).map_err(unreadable)?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            path,
+            real,
+        })
+    }
+}
+
+/// Prove the claude at `claude` as main proves its own at startup, once
+/// more if that fails: for a host's daemon, when a claude spawn comes.
+pub(crate) fn prove_binary(claude: &Path) -> Result<(), String> {
+    tried_twice(|| proof(|| version_of(claude, VERSION_PROBE_LIMIT), read_a_child))
+}
+
 fn prove_claude() -> Result<(), String> {
     proof(claude_version, read_a_child)
 }
 
-fn tried_twice(prove: fn() -> Result<(), String>) -> Result<(), String> {
+fn tried_twice(prove: impl Fn() -> Result<(), String>) -> Result<(), String> {
     prove().or_else(|first| prove().map_err(|again| format!("{first}; tried again: {again}")))
 }
 
@@ -227,11 +242,11 @@ fn claude_sets_pid(answer: &str) -> Result<(), String> {
 }
 
 fn claude_version() -> Result<String, String> {
-    version_of("claude", VERSION_PROBE_LIMIT)
+    version_of(Path::new("claude"), VERSION_PROBE_LIMIT)
 }
 
 /// What `program --version` writes, run and read within `limit`.
-fn version_of(program: &str, limit: Duration) -> Result<String, String> {
+fn version_of(program: &Path, limit: Duration) -> Result<String, String> {
     let out = crate::child_output::output_within(
         std::process::Command::new(program).arg("--version"),
         limit,
@@ -347,12 +362,12 @@ mod tests {
     }
 
     /// A fake `claude` that answers with `script`.
-    fn fake_claude(dir: &tempfile::TempDir, script: &str) -> String {
+    fn fake_claude(dir: &tempfile::TempDir, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let fake = dir.path().join("claude");
         std::fs::write(&fake, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        fake.to_str().unwrap().to_owned()
+        fake
     }
 
     /// A version probe ends within its limit even when `claude` exits
@@ -531,37 +546,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(proof.check(), Ok(()));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
-    }
-
-    /// A failed verdict others copy is probed again every `REPROBE_EVERY`
-    /// though nothing asks, and its pass is told once, whoever settled it.
-    #[test]
-    fn a_held_proof_is_reprobed_and_its_pass_told_once() {
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let mut proof = ClaudeProof::scripted(|| match CALLS.fetch_add(1, Ordering::SeqCst) {
-            0 | 1 => Err("old".into()),
-            _ => Ok(()),
-        });
-        let settled = |proof: &mut ClaudeProof| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while proof.probe.is_some() {
-                assert!(Instant::now() < deadline, "the re-probe never answered");
-                std::thread::sleep(Duration::from_millis(5));
-                proof.settle();
-            }
-        };
-        assert_eq!(proof.refresh(), None);
-        settled(&mut proof);
-        assert_eq!(proof.refresh(), None);
-        assert!(proof.probe.is_none(), "probed again too soon");
-
-        proof.reprobed = proof.reprobed.map(|at| at - REPROBE_EVERY);
-        assert_eq!(proof.refresh(), None);
-        settled(&mut proof);
-        assert_eq!(proof.check(), Ok(()));
-        assert_eq!(proof.refresh(), Some(Ok(())));
-        assert_eq!(proof.refresh(), None);
         assert_eq!(CALLS.load(Ordering::SeqCst), 3);
     }
 }

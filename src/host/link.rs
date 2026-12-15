@@ -47,14 +47,6 @@ const PANEL_QUEUE: usize = 1024;
 const INPUT_REPLAY: usize = 1 << 20;
 /// How long a connection has to answer `hello`.
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(15);
-/// What a fresh daemon's welcome waits on besides its claude proof: ssh,
-/// the bridge and the daemon's start.
-const HANDSHAKE_ROOM: Duration = Duration::from_secs(3);
-const _: () = assert!(
-    crate::agent::claude_proof::PROVE_LIMIT.as_secs() + HANDSHAKE_ROOM.as_secs()
-        <= HANDSHAKE_WAIT.as_secs(),
-    "a fresh daemon proves its claude before its welcome, within HANDSHAKE_WAIT"
-);
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// How long a connection stays up before its drop restarts the backoff.
@@ -211,9 +203,16 @@ enum Kill {
     Sent,
 }
 
+/// Where a panel's spawn stands with its host.
+enum Spawn {
+    /// Not yet answered: each new connection sends it again.
+    Sent(SpawnSpec),
+    Started,
+    Refused(String),
+}
+
 struct LinkPanel {
-    /// The spawn, until the daemon confirms it.
-    unconfirmed: Option<SpawnSpec>,
+    spawn: Spawn,
     /// First output byte main has not seen.
     next: u64,
     size: (u16, u16),
@@ -354,7 +353,7 @@ impl HostLink {
         self.open(
             panel,
             (cols, rows),
-            Some(spec.clone()),
+            Spawn::Sent(spec.clone()),
             0,
             [ClientFrame::Spawn { panel, spec }],
         )
@@ -368,7 +367,7 @@ impl HostLink {
         self.open(
             panel,
             (cols, rows),
-            None,
+            Spawn::Started,
             taken,
             [
                 ClientFrame::Attach { panel, from: 0 },
@@ -381,7 +380,7 @@ impl HostLink {
         &self,
         panel: PanelId,
         size: (u16, u16),
-        unconfirmed: Option<SpawnSpec>,
+        spawn: Spawn,
         input_base: u64,
         frames: [ClientFrame; N],
     ) -> Result<RemotePty, PtyError> {
@@ -398,7 +397,7 @@ impl HostLink {
             state.panels.insert(
                 panel,
                 LinkPanel {
-                    unconfirmed,
+                    spawn,
                     next: 0,
                     size,
                     exited: false,
@@ -438,6 +437,15 @@ impl HostLink {
                 mpsc::error::TrySendError::Full(_) => PtyError::WriterFull,
                 mpsc::error::TrySendError::Closed(_) => PtyError::WriterClosed,
             })
+    }
+
+    /// The host's answer to `panel`'s spawn, once it came.
+    fn spawn_answer(&self, panel: PanelId) -> Option<Result<(), String>> {
+        match &self.inner.lock().panels.get(&panel)?.spawn {
+            Spawn::Sent(_) => None,
+            Spawn::Started => Some(Ok(())),
+            Spawn::Refused(why) => Some(Err(why.clone())),
+        }
     }
 
     /// The offset past `panel`'s last input byte, counted from its spawn.
@@ -600,7 +608,7 @@ impl Inner {
         } = &mut *state;
         let mut frames = Vec::new();
         for (&panel, p) in panels.iter_mut().filter(|(_, p)| !p.exited) {
-            if let Some(spec) = &p.unconfirmed {
+            if let Spawn::Sent(spec) = &p.spawn {
                 frames.push(ClientFrame::Spawn {
                     panel,
                     spec: spec.clone(),
@@ -661,7 +669,7 @@ impl Inner {
                 .lock()
                 .panels
                 .get(panel)
-                .is_some_and(|p| p.unconfirmed.is_some()),
+                .is_some_and(|p| matches!(p.spawn, Spawn::Sent(_))),
             ClientFrame::AddWorktree { req, .. } | ClientFrame::RemoveWorktree { req, .. } => {
                 self.lock().requests.contains_key(req)
             }
@@ -674,14 +682,9 @@ impl Inner {
             DaemonFrame::Welcome(_) => warn!(host = %self.name, "unexpected second welcome"),
             DaemonFrame::Report(_) => warn!(host = %self.name, "unasked doctor report"),
             DaemonFrame::Load(load) => self.lock().load = Some(load),
-            DaemonFrame::ClaudeProof { proof } => self.status.send_modify(|status| {
-                if let LinkStatus::Connected(info) = status {
-                    info.claude_proof = proof;
-                }
-            }),
-            DaemonFrame::Spawned { panel } => {
+            DaemonFrame::Spawned { panel, refused } => {
                 if let Some(p) = self.lock().panels.get_mut(&panel) {
-                    p.unconfirmed = None;
+                    p.spawn = refused.map_or(Spawn::Started, Spawn::Refused);
                 }
             }
             DaemonFrame::Output {
@@ -1279,6 +1282,11 @@ impl RemotePty {
         self.link.input_end(self.panel)
     }
 
+    /// Whether its host started it, or why not; `None` until it answers.
+    pub(crate) fn spawn_answer(&self) -> Option<Result<(), String>> {
+        self.link.spawn_answer(self.panel)
+    }
+
     pub(crate) fn is_alive(&mut self) -> bool {
         !self.exited && !self.killed
     }
@@ -1325,8 +1333,6 @@ mod tests {
             signal_sock: "/nonexistent".into(),
             session_dir: "/nonexistent".into(),
             panels: Vec::new(),
-            claude_hooks: Ok(()),
-            claude_proof: Ok(()),
         };
         let checkout = |dir: &str| Checkout {
             dir: dir.into(),

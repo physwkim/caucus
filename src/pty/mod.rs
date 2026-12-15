@@ -617,6 +617,15 @@ impl Pty {
         }
     }
 
+    /// Whether its spawn started it, or why not; `None` until a sub-host
+    /// answers.
+    pub(crate) fn spawn_answer(&self) -> Option<Result<(), String>> {
+        match self {
+            Pty::Local(_) => Some(Ok(())),
+            Pty::Remote(remote) => remote.spawn_answer(),
+        }
+    }
+
     /// Whether output the panel makes now reaches this process: always for a
     /// local PTY, only while its host link is up for a remote one.
     pub(crate) fn feed_live(&self) -> bool {

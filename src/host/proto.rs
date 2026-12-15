@@ -38,8 +38,10 @@ use crate::session::id::{PanelId, SessionId};
 /// signal carries how long ago its hook fired, on the host's clock. 10: the
 /// welcome says whether a claude started there proves its hook signals. 11:
 /// a spawn says it starts a claude, which the daemon starts only once it
-/// proves its hook signals. 12: the daemon tells a change of that proof.
-pub const PROTO_VERSION: u32 = 12;
+/// proves its hook signals. 12: the daemon tells a change of that proof. 13:
+/// the welcome says nothing of claude; the daemon checks a claude spawn when
+/// it comes and `spawned` says whether it refused it.
+pub const PROTO_VERSION: u32 = 13;
 
 /// Longest line either side reads. Input frames carry whole pastes and spawn
 /// frames carry the role prompt, so this sits well above the signal socket's
@@ -83,7 +85,8 @@ pub struct SpawnSpec {
     /// (`agent::codex_trust`); main cannot write that file.
     #[serde(default)]
     pub trust_codex_cwd: bool,
-    /// It starts a claude, which runs only once it proves its hook signals
+    /// It starts a claude, which runs only where caucus's hooks are installed
+    /// and once the daemon proves it, as the spawn comes
     /// (`agent::claude_proof`); one that cannot is refused with the reason.
     #[serde(default)]
     pub claude: bool,
@@ -218,13 +221,6 @@ pub struct HostInfo {
     /// This session's panels here, exited or not. A resumed main re-adopts
     /// a running one instead of starting it again.
     pub panels: Vec<HostPanel>,
-    /// Whether caucus's claude hooks are installed for the daemon's user, or
-    /// why not: a claude panel is started here only when they are.
-    pub claude_hooks: Result<(), String>,
-    /// Whether a claude started here proves its hook signals, or why not
-    /// (`agent::claude_proof`): the daemon refuses a claude while it does
-    /// not, and tells a change ([`DaemonFrame::ClaudeProof`]).
-    pub claude_proof: Result<(), String>,
 }
 
 /// A panel the welcome lists.
@@ -246,14 +242,12 @@ pub enum DaemonFrame {
     Report(HostReport),
     /// The host's load, sent after the welcome and then periodically.
     Load(HostLoad),
-    /// The welcome's `claude_proof` changed.
-    ClaudeProof {
-        proof: Result<(), String>,
-    },
-    /// The daemon now owns `panel` (a failed launch included: its error is in
-    /// the output and an `exited` follows).
+    /// The daemon now owns `panel`. One it did not start says why; that is
+    /// also in its output, and an `exited` follows.
     Spawned {
         panel: PanelId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
     },
     /// `data` is the panel's output starting at byte `offset`.
     Output {

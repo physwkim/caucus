@@ -1,7 +1,7 @@
 //! A daemon and a link in one process, over real sockets and real PTYs.
 
-use crate::agent::claude_proof::ClaudeProof;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,12 +28,12 @@ pub(crate) struct TestDaemon {
 }
 
 impl TestDaemon {
-    /// A daemon whose claude is proven.
     pub(crate) async fn start(paths: &HostPaths) -> Self {
-        Self::proving(paths, ClaudeProof::passed).await
+        Self::proving(paths, |_| Ok(())).await
     }
 
-    pub(crate) async fn proving(paths: &HostPaths, prove: fn() -> ClaudeProof) -> Self {
+    /// A daemon that proves a claude spawn's binary by `prove`.
+    pub(crate) async fn proving(paths: &HostPaths, prove: fn(&Path) -> Result<(), String>) -> Self {
         let lock = daemon::lock(paths).unwrap().expect("no other daemon");
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(daemon::run(paths.clone(), lock, prove, async {
@@ -60,10 +60,16 @@ impl TestDaemon {
     }
 }
 
-/// A daemon's paths in `tmp`, its claude panels' hooks installed there.
+/// A daemon's paths in `tmp`, its claude panels' hooks installed there and
+/// a `claude` on their `PATH` that echoes its input.
 pub(crate) fn test_paths(tmp: &tempfile::TempDir) -> HostPaths {
+    use std::os::unix::fs::PermissionsExt;
     let claude_dir = tmp.path().join("claude");
     crate::init::install_claude_hook(&claude_dir).unwrap();
+    let bin = tmp.path().join("state").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("claude"), "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
     HostPaths {
         state_dir: tmp.path().join("state"),
         control_sock: tmp.path().join("ctl").join("daemon.sock"),
@@ -688,6 +694,53 @@ async fn a_restarted_host_reports_the_old_panels_gone() {
     host.stop().await;
 }
 
+/// A claude spawn its daemon has not answered when that daemon stops goes
+/// again to the next one, fresh, which proves the spawn's claude as it comes
+/// and starts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_spawn_replayed_to_a_fresh_daemon_is_proven_and_started() {
+    use std::os::unix::fs::PermissionsExt;
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    fn unanswered(_: &Path) -> Result<(), String> {
+        ASKED.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(60));
+        Err("never answered".into())
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = test_paths(&tmp);
+    let claude = tmp.path().join("replayed-claude");
+    std::fs::write(&claude, "#!/bin/sh\necho up\nexec cat\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut host = TestDaemon::proving(&paths, unanswered).await;
+    let (link, _signals) = link(&paths, SessionId::new());
+    link.wait_connected(WAIT).await.unwrap();
+    let mut pty = link
+        .spawn(
+            PanelId::new(),
+            &PtyCommand::new(&claude),
+            80,
+            24,
+            Some(crate::role::spec::AgentCli::Claude),
+        )
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !ASKED.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the spawn was never proven");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pty.spawn_answer(), None);
+
+    host.stop().await;
+    wait_status(&link, |s| matches!(s, LinkStatus::Connecting { .. })).await;
+    let mut host = TestDaemon::start(&paths).await;
+    let mut out = String::new();
+    read_until(&mut pty, &mut out, "up").await;
+    assert_eq!(pty.spawn_answer(), Some(Ok(())));
+
+    link.close(WAIT).await;
+    host.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panel_runs_the_daemons_own_caucus_by_name() {
     let tmp = tempfile::tempdir().unwrap();
@@ -760,8 +813,6 @@ fn fake_welcome() -> String {
         signal_sock: "/nonexistent".into(),
         session_dir: "/nonexistent".into(),
         panels: Vec::new(),
-        claude_hooks: Ok(()),
-        claude_proof: Ok(()),
     }))
 }
 

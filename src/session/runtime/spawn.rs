@@ -285,9 +285,11 @@ impl Multiplexer {
         };
 
         // A claude runs in Hook mode for life: its hooks must report its
-        // submits, turns and local commands from its first byte.
+        // submits, turns and local commands from its first byte. A sub-host's
+        // daemon checks its own as the spawn reaches it.
         if agent_cli.unwrap_or(spec.agent_cli) == AgentCli::Claude
-            && let Err(why) = self.claude_may_start(remote.as_ref())
+            && remote.is_none()
+            && let Err(why) = self.claude_may_start_here()
         {
             anyhow::bail!("cannot start claude for role '{role}': {why}");
         }
@@ -448,9 +450,15 @@ impl Multiplexer {
         if self.main_panel_id == Some(panel_id) {
             anyhow::bail!("cannot kill the main worker panel");
         }
+        self.remove_panel(panel_id, "was killed")
+    }
+
+    /// Kill and detach `panel_id`, retire its worktree (its branch kept) and
+    /// close its tasks with `why`.
+    pub(super) fn remove_panel(&mut self, panel_id: PanelId, why: &str) -> Result<()> {
         let detached = self.detach_panel(panel_id)?;
         self.retire_worktree(&detached);
-        self.close_tasks_of(panel_id, "was killed");
+        self.close_tasks_of(panel_id, why);
         Ok(())
     }
 
@@ -561,8 +569,8 @@ impl Multiplexer {
         );
         let resumed = relaunch.resume.is_some();
         // A restarted panel stays on its host. A host that cannot take the
-        // replacement now, or a claude that may not start, refuses the
-        // restart before the old panel is torn down.
+        // replacement now, or a claude that may not start on this machine,
+        // refuses the restart before the old panel is torn down.
         let host = self
             .panels
             .iter()
@@ -573,7 +581,8 @@ impl Multiplexer {
             .map(|host| self.remote_target(host))
             .transpose()?;
         if relaunch.claude
-            && let Err(why) = self.claude_may_start(remote.as_ref())
+            && remote.is_none()
+            && let Err(why) = self.claude_may_start_here()
         {
             anyhow::bail!("cannot start claude for role '{role}': {why}");
         }
@@ -748,33 +757,19 @@ impl Multiplexer {
         }
     }
 
-    /// Whether a claude may start where it would: on this machine, once
-    /// caucus's hooks are installed and its claude is proven
-    /// ([`crate::agent::claude_proof`]); on `remote`, once its hooks are and
-    /// its claude is proven, as its daemon last told.
-    pub(super) fn claude_may_start(
-        &mut self,
-        remote: Option<&super::hosts::RemoteTarget>,
-    ) -> Result<(), String> {
-        match remote {
-            None => self
-                .claude_dir
-                .as_deref()
-                .ok_or_else(|| "$HOME is not set".to_owned())
-                .and_then(crate::hook::check_installed)
-                .and_then(|()| self.claude.check()),
-            Some(target) => target
-                .info
-                .claude_hooks
-                .clone()
-                .and(target.info.claude_proof.clone())
-                .map_err(|why| format!("on host {}: {why}", target.info.hostname)),
-        }
+    /// Whether a claude may start on this machine: once caucus's hooks are
+    /// installed and its claude is proven ([`crate::agent::claude_proof`]).
+    pub(super) fn claude_may_start_here(&mut self) -> Result<(), String> {
+        self.claude_dir
+            .as_deref()
+            .ok_or_else(|| "$HOME is not set".to_owned())
+            .and_then(crate::hook::check_installed)
+            .and_then(|()| self.claude.check())
     }
 
     /// What a `spawn_role(worktree=true)` on `host` is refused for before
     /// its worktree is made: a role not admitted, a host that cannot take a
-    /// panel now, or a claude that may not start there.
+    /// panel now, or a claude that may not start on this machine.
     pub(crate) fn admit_worktree_spawn(
         &mut self,
         role: &str,
@@ -789,7 +784,8 @@ impl Multiplexer {
         };
         let remote = host.map(|host| self.remote_target(host)).transpose()?;
         if agent_cli.unwrap_or(cli) == AgentCli::Claude
-            && let Err(why) = self.claude_may_start(remote.as_ref())
+            && remote.is_none()
+            && let Err(why) = self.claude_may_start_here()
         {
             anyhow::bail!("cannot start claude for role '{role}': {why}");
         }
@@ -816,7 +812,7 @@ impl Multiplexer {
         record: &crate::session::record::SessionRecord,
     ) -> Result<(), String> {
         if self.resume_starts_claude(record) {
-            self.claude_may_start(None)
+            self.claude_may_start_here()
         } else {
             Ok(())
         }
