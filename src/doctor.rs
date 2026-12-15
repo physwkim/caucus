@@ -1049,12 +1049,16 @@ mod tests {
     fn claude_spawn_check_warns_on_an_outdated_script() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("claude");
-        crate::init::install_claude_hook(&dir).unwrap();
+        crate::init::install_claude_hook(&dir, crate::init::HookScript::Replace).unwrap();
         assert_eq!(claude_spawn_check(&dir).severity, Severity::Ok);
         std::fs::write(crate::hook::hook_script_path(&dir), "#!/bin/sh\n").unwrap();
         let check = claude_spawn_check(&dir);
         assert_eq!(check.severity, Severity::Warn, "{}", check.detail);
-        assert!(check.detail.contains("outdated"), "{}", check.detail);
+        assert!(
+            check.detail.contains("declares no version"),
+            "{}",
+            check.detail
+        );
     }
 
     #[test]

@@ -59,7 +59,7 @@ impl TestDaemon {
 pub(crate) fn test_paths(tmp: &tempfile::TempDir) -> HostPaths {
     use std::os::unix::fs::PermissionsExt;
     let claude_dir = tmp.path().join("claude");
-    crate::init::install_claude_hook(&claude_dir).unwrap();
+    crate::init::install_claude_hook(&claude_dir, crate::init::HookScript::Replace).unwrap();
     let bin = tmp.path().join("state").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("claude"), "#!/bin/sh\nexec cat\n").unwrap();

@@ -593,7 +593,10 @@ caucus가 tmux 안에서 돌든 밖에서 돌든 구성상 동일하고, 패널 
 **Claude `Stop` hook**. caucus는 이 hook을 `caucus init --install-hook`으로
 설치한다 — Claude `~/.claude/settings.json`에 merge하고 `.bak` 백업을 남긴다.
 ssh 서브호스트에서는 `caucus host bridge`가 연결될 때마다 같은 설치를 돌린다 —
-hook이 이미 최신이면 settings.json은 건드리지 않는다.
+hook이 이미 최신이면 settings.json은 건드리지 않고, 스크립트는 없거나 그 빌드가 받는
+판보다 낮을 때만 쓴다(`HookScript::KeepCompatible`, §7.11): 그 머신의 다른 caucus
+빌드가 쓴, 맞는 스크립트는 그대로 둔다. `caucus init --install-hook`은 사용자가
+돌린 것이므로 언제나 이 빌드의 스크립트를 쓴다.
 같은 설치가 `PostCompact` / `SessionStart` / `UserPromptSubmit` hook도 함께
 wire한다 — 스크립트는 하나이고, 이벤트별 인자만 다르다 (§7.9, §7.11). 설치는 `HOOK_EVENTS`가 나열한
 이벤트만 남기고, settings.json에 있는 **다른 모든** 이벤트의 caucus hook은
@@ -618,6 +621,7 @@ hook을 실행하게 되어 어떤 패널도 신호를 보내지 못하고 어�
 
 ```sh
 #!/bin/sh
+# caucus-turn-signal v1
 # CAUCUS_* env는 caucus가 패널 spawn 시 주입. Claude hook payload는 stdin JSON.
 # $1은 hook 이벤트 인자: Stop 항목은 인자 없이(기본 stop), PostCompact/
 # SessionStart 항목은 post-compact / session-start를 넘긴다 (§7.9),
@@ -1272,12 +1276,14 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
 claude 패널은 언제나 Hook 모드다 — caucus가 띄운 claude는 첫 바이트부터 caucus의
 hook을 돌린다. 그 신호를 귀속할 수 없는 claude도 띄우되 한 번 알린다(§7.10): caucus는
 claude를 띄우기 전에 그 호스트에 hook이 설치됐는지 확인하고(`hook::check_installed` —
-스크립트가 실행 가능하고 그 내용이 이 caucus가 쓰는 `TURN_SIGNAL_SCRIPT`와 같으며
-`settings.json`이 hook 이벤트마다 현재 명령을 돌리는지; 서브호스트는 그 daemon이 spawn이
-올 때 확인한다), 없으면 spawn을 거부한다(`caucus init --install-hook`). 낡은 스크립트는
-이름으로 찾은 다른 판의 caucus를 부르므로 설치되지 않은 것과 같다. 확인은 아무것도
-고쳐 쓰지 않는다 — 고치는 것은 그 안내를 따르는 사용자다(서브호스트는 bridge가 연결마다
-설치한다, §7.2).
+스크립트가 실행 가능하고 `# caucus-turn-signal v<N>` 줄의 N이 이 빌드가 받는 최소판
+`TURN_SIGNAL_MIN` 이상이며 `settings.json`이 hook 이벤트마다 현재 명령을 돌리는지;
+서브호스트는 그 daemon이 spawn이 올 때 확인한다), 없으면 spawn을 거부한다(`caucus init
+--install-hook`). 판이 없거나 낮은 스크립트는 이름으로 찾은 다른 판의 caucus를 부르므로
+설치되지 않은 것과 같다. 더 높은 판, 곧 다른 빌드가 쓴 스크립트는 받는다 — 같은 머신의
+두 빌드가 서로의 스크립트 때문에 spawn을 거부하지 않는다. 확인 자체는 아무것도 쓰지
+않는다: `caucus init --install-hook`은 이 빌드의 스크립트를 쓰고, 서브호스트의 bridge는
+연결마다 그 스크립트가 이 확인을 통과하지 못할 때만 쓴다(§7.2).
 `caucus doctor`도 같은 확인을 `claude-hooks`로 보인다. `caucus resume`은 아무것도 복원하기 전에 이 확인을 한 번
 하고(`check_resume_claude`), 실패하면 그 안내와 함께 resume을 거부한다 — 패널을 하나씩
 실패시키거나 hook 때문에 Task를 닫지 않는다. 서브호스트의 claude 패널은 resume에서

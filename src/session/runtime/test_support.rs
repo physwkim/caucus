@@ -20,7 +20,7 @@ pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
     let (mut mux, _signal, _control) =
         Multiplexer::new(session, config, area(), 'a', LaunchMode::Fresh).unwrap();
     let claude_dir = tmp.path().join(".claude-config");
-    crate::init::install_claude_hook(&claude_dir).unwrap();
+    crate::init::install_claude_hook(&claude_dir, crate::init::HookScript::Replace).unwrap();
     mux.claude_dir = Some(claude_dir);
     mux
 }

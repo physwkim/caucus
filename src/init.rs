@@ -41,6 +41,7 @@ use crate::hook::{
 /// — the binary, not the script, decides which kinds the unbound path can
 /// carry.
 pub(crate) const TURN_SIGNAL_SCRIPT: &str = "#!/bin/sh\n\
+# caucus-turn-signal v1\n\
 # caucus turn-signal hook. CAUCUS_* env is injected by caucus at panel spawn;\n\
 # the Claude hook payload is read from stdin by `caucus signal post`.\n\
 #\n\
@@ -78,6 +79,24 @@ elif command -v caucus >/dev/null 2>&1; then\n\
   caucus signal post --discover --kind \"$kind\"\n\
 fi\n\
 exit 0\n";
+
+/// The oldest turn-signal script version, declared on its
+/// `# caucus-turn-signal v<N>` line, this caucus works with: v1 posts
+/// through `CAUCUS_BIN`, falls back to `caucus` by name, and exits 0. A
+/// newer script, another build's, serves too.
+pub(crate) const TURN_SIGNAL_MIN: u32 = 1;
+
+/// Whether a hook install writes this build's turn-signal script over the
+/// one already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookScript {
+    /// Always: `caucus init --install-hook`, which the user ran.
+    Replace,
+    /// Only where the script would not serve this caucus
+    /// (`hook::script_unusable`): a sub-host's bridge, on a machine
+    /// another caucus build may share it with.
+    KeepCompatible,
+}
 
 /// Result of the `--install-hook` step.
 #[derive(Debug)]
@@ -151,7 +170,7 @@ pub fn run(repo: &Path, install_hook: bool) -> Result<InitOutcome> {
     };
 
     if install_hook {
-        let (script, install) = install_home_hook()?;
+        let (script, install) = install_home_hook(HookScript::Replace)?;
         outcome.hook_script = Some(script);
         outcome.hook_install = Some(install);
     }
@@ -160,11 +179,12 @@ pub fn run(repo: &Path, install_hook: bool) -> Result<InitOutcome> {
 }
 
 /// Install caucus's turn-signal hook into this user's `~/.claude`, as `caucus
-/// init --install-hook` and a sub-host's bridge do: `settings.json` changes,
-/// after a `.bak` of it, only when the hook is missing or stale.
-pub fn install_home_hook() -> Result<(PathBuf, HookInstall)> {
+/// init --install-hook` and a sub-host's bridge do: the script is written as
+/// `script` says, and `settings.json` changes, after a `.bak` of it, only
+/// when the hook is missing or stale.
+pub fn install_home_hook(script: HookScript) -> Result<(PathBuf, HookInstall)> {
     let home = std::env::var_os("HOME").context("$HOME not set — cannot locate ~/.claude")?;
-    install_claude_hook(&PathBuf::from(home).join(".claude"))
+    install_claude_hook(&PathBuf::from(home).join(".claude"), script)
 }
 
 /// The single `.gitignore` line `caucus init` ensures is present. Scoped to the
@@ -317,13 +337,14 @@ fn lock_settings(claude_dir: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-/// Write the turn-signal script under `claude_dir` and merge a caucus `Stop`
-/// hook pointing at it into `<claude_dir>/settings.json`. Returns the script's
-/// absolute path alongside the install result.
+/// Write the turn-signal script under `claude_dir`, as `script` says, and
+/// merge a caucus `Stop` hook pointing at it into
+/// `<claude_dir>/settings.json`. Returns the script's absolute path alongside
+/// the install result.
 ///
-/// The script is rewritten on every install, so an upgraded caucus refreshes a
-/// stale script body in place; it carries no project state, so rewriting it can
-/// never clobber another project's configuration.
+/// [`HookScript::Replace`] rewrites the script, so an upgraded caucus
+/// refreshes a stale body in place; it carries no project state, so rewriting
+/// it can never clobber another project's configuration.
 ///
 /// Idempotent on the *current* hook: when the exact command is already wired,
 /// the settings file is left untouched ([`HookInstall::AlreadyPresent`]).
@@ -337,7 +358,10 @@ fn lock_settings(claude_dir: &Path) -> Result<std::fs::File> {
 /// concurrent installs serialize instead of racing: the second reads what the
 /// first wrote, finds its hook already present, and returns
 /// [`HookInstall::AlreadyPresent`] without touching the file.
-pub(crate) fn install_claude_hook(claude_dir: &Path) -> Result<(PathBuf, HookInstall)> {
+pub(crate) fn install_claude_hook(
+    claude_dir: &Path,
+    script: HookScript,
+) -> Result<(PathBuf, HookInstall)> {
     let hook_script = hook_script_path(claude_dir);
     let hooks_dir = hook_script.parent().expect("hook script has a parent dir");
     std::fs::create_dir_all(hooks_dir)
@@ -349,8 +373,10 @@ pub(crate) fn install_claude_hook(claude_dir: &Path) -> Result<(PathBuf, HookIns
     // silently lost. Dropped on every exit path, including `?` and panic.
     let _settings_lock = lock_settings(claude_dir)?;
 
-    write_atomic(&hook_script, TURN_SIGNAL_SCRIPT, Some(0o755))
-        .with_context(|| format!("write {}", hook_script.display()))?;
+    if script == HookScript::Replace || crate::hook::script_unusable(&hook_script).is_some() {
+        write_atomic(&hook_script, TURN_SIGNAL_SCRIPT, Some(0o755))
+            .with_context(|| format!("write {}", hook_script.display()))?;
+    }
     // The Stop hook fires in every Claude session regardless of cwd — the hook
     // command must be an absolute path, never relative to whatever directory a
     // panel's agent happens to run in.
@@ -657,7 +683,7 @@ mod tests {
     fn installed_hook_script_is_executable() {
         use std::os::unix::fs::PermissionsExt;
         let claude = TempDir::new().unwrap();
-        let (script, _) = install_claude_hook(claude.path()).unwrap();
+        let (script, _) = install_claude_hook(claude.path(), HookScript::Replace).unwrap();
         let mode = std::fs::metadata(&script).unwrap().permissions().mode();
         assert_ne!(mode & 0o111, 0, "turn-signal script must be executable");
     }
@@ -665,7 +691,7 @@ mod tests {
     #[test]
     fn install_writes_the_script_outside_any_project() {
         let claude = TempDir::new().unwrap();
-        let (script, install) = install_claude_hook(claude.path()).unwrap();
+        let (script, install) = install_claude_hook(claude.path(), HookScript::Replace).unwrap();
 
         assert!(script.is_file());
         let body = std::fs::read_to_string(&script).unwrap();
@@ -696,12 +722,12 @@ mod tests {
     fn reinstalling_never_leaves_a_broken_script_behind() {
         use std::os::unix::fs::PermissionsExt;
         let claude = TempDir::new().unwrap();
-        let (script, _) = install_claude_hook(claude.path()).unwrap();
+        let (script, _) = install_claude_hook(claude.path(), HookScript::Replace).unwrap();
 
         // Reinstall over the live script, as a `cargo install` upgrade would.
         // The rewrite is a rename over a fully-written, already-chmod'd inode,
         // so the path never names an empty or non-executable script.
-        install_claude_hook(claude.path()).unwrap();
+        install_claude_hook(claude.path(), HookScript::Replace).unwrap();
 
         let body = std::fs::read_to_string(&script).unwrap();
         assert_eq!(body, TURN_SIGNAL_SCRIPT, "script is complete after rewrite");
@@ -724,8 +750,8 @@ mod tests {
         // every panel in project A. Installing twice — as two projects would —
         // must leave one hook, wired to the same machine-wide script.
         let claude = TempDir::new().unwrap();
-        let (first, _) = install_claude_hook(claude.path()).unwrap();
-        let (second, install) = install_claude_hook(claude.path()).unwrap();
+        let (first, _) = install_claude_hook(claude.path(), HookScript::Replace).unwrap();
+        let (second, install) = install_claude_hook(claude.path(), HookScript::Replace).unwrap();
 
         assert_eq!(first, second, "both projects wire the same script");
         assert!(
@@ -760,7 +786,7 @@ mod tests {
         )
         .unwrap();
 
-        let (script, install) = install_claude_hook(claude.path()).unwrap();
+        let (script, install) = install_claude_hook(claude.path(), HookScript::Replace).unwrap();
         assert!(
             matches!(install, HookInstall::Merged { .. }),
             "missing lifecycle events mean a merge, not AlreadyPresent"
@@ -839,7 +865,7 @@ mod tests {
                 let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    install_claude_hook(&dir)
+                    install_claude_hook(&dir, HookScript::Replace)
                 })
             })
             .collect();
@@ -900,7 +926,7 @@ mod tests {
         // settings.json is written by rename too, so its temp file must not
         // survive either — `~/.claude` is the user's directory, not a scratch pad.
         let claude = TempDir::new().unwrap();
-        install_claude_hook(claude.path()).unwrap();
+        install_claude_hook(claude.path(), HookScript::Replace).unwrap();
         let leftovers: Vec<_> = std::fs::read_dir(claude.path())
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.file_name()))
@@ -927,7 +953,7 @@ mod tests {
         )
         .unwrap();
 
-        let (script, install) = install_claude_hook(claude.path()).unwrap();
+        let (script, install) = install_claude_hook(claude.path(), HookScript::Replace).unwrap();
         assert!(
             matches!(install, HookInstall::Merged { migrated: true, .. }),
             "the dead project-local hook is reported as migrated"

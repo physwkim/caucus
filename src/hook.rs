@@ -68,29 +68,57 @@ pub(crate) fn hook_script_path(claude_dir: &Path) -> PathBuf {
     claude_dir.join("hooks").join(GLOBAL_HOOK_FILENAME)
 }
 
+/// The line a turn-signal script declares its version on, followed by it.
+const SCRIPT_VERSION_LINE: &str = "# caucus-turn-signal v";
+
+/// The version `script` declares; none for a script from before versions.
+pub(crate) fn script_version(script: &str) -> Option<u32> {
+    script
+        .lines()
+        .find_map(|line| line.strip_prefix(SCRIPT_VERSION_LINE)?.trim().parse().ok())
+}
+
+/// Why the turn-signal script at `script` does not serve this caucus: it is
+/// missing, not executable, or older than
+/// [`TURN_SIGNAL_MIN`](crate::init::TURN_SIGNAL_MIN). Any version since
+/// serves, another build's included.
+pub(crate) fn script_unusable(script: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable =
+        std::fs::metadata(script).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if !runnable {
+        return Some("is missing or not executable".into());
+    }
+    let min = crate::init::TURN_SIGNAL_MIN;
+    match std::fs::read_to_string(script)
+        .ok()
+        .as_deref()
+        .and_then(script_version)
+    {
+        Some(version) if version >= min => None,
+        Some(version) => Some(format!(
+            "is v{version}, older than the v{min} this caucus needs"
+        )),
+        None => Some(format!(
+            "declares no version, older than the v{min} this caucus needs"
+        )),
+    }
+}
+
 /// Whether caucus's hooks are installed under `claude_dir`: the turn-signal
-/// script is there, runnable and the one this caucus writes, and
+/// script there serves this caucus ([`script_unusable`]), and
 /// `settings.json` runs it for every event of [`HOOK_EVENTS`]. A claude panel
 /// is started only where they are, so its hooks report its submits, turns and
-/// local commands from its first byte; `Err` says what is missing. An older
-/// script runs another build's caucus by name, so it fails too; caucus never
-/// rewrites it unasked.
+/// local commands from its first byte; `Err` says what is missing. Nothing
+/// here writes: `caucus init --install-hook` writes this build's script, and
+/// a sub-host's bridge writes it, on each connect, only where it would not
+/// serve ([`HookScript::KeepCompatible`](crate::init::HookScript)).
 pub(crate) fn check_installed(claude_dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     const FIX: &str = "run `caucus init --install-hook`";
     let script = hook_script_path(claude_dir);
-    let runnable = std::fs::metadata(&script)
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if !runnable {
+    if let Some(why) = script_unusable(&script) {
         return Err(format!(
-            "the turn-signal hook script {} is missing or not executable; {FIX}",
-            script.display()
-        ));
-    }
-    if std::fs::read_to_string(&script).ok().as_deref() != Some(crate::init::TURN_SIGNAL_SCRIPT) {
-        return Err(format!(
-            "the turn-signal hook script {} is outdated: it is not the one this caucus \
-             writes; {FIX}",
+            "the turn-signal hook script {} {why}; {FIX}",
             script.display()
         ));
     }
@@ -200,7 +228,7 @@ mod tests {
         let err = check_installed(&dir).unwrap_err();
         assert!(err.contains("missing or not executable"), "{err}");
 
-        crate::init::install_claude_hook(&dir).unwrap();
+        crate::init::install_claude_hook(&dir, crate::init::HookScript::Replace).unwrap();
         assert_eq!(check_installed(&dir), Ok(()));
 
         let path = dir.join("settings.json");
@@ -220,21 +248,47 @@ mod tests {
         assert!(err.contains("not JSON"), "{err}");
     }
 
-    /// A script another caucus wrote, still executable and still listed for
-    /// every event, is refused with the fix, and left as it was.
+    /// A script serves this caucus by the version it declares: one newer,
+    /// another build's, is accepted, and a bridge's install keeps it; one
+    /// older or declaring none is refused with the fix and left as it was by
+    /// the check, and a bridge's install writes this build's over it, as
+    /// `caucus init --install-hook` does over any.
     #[test]
-    fn check_installed_refuses_an_outdated_script() {
+    fn a_hook_script_serves_by_the_version_it_declares() {
+        use crate::init::{HookScript, TURN_SIGNAL_MIN, TURN_SIGNAL_SCRIPT, install_claude_hook};
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("claude");
-        crate::init::install_claude_hook(&dir).unwrap();
+        install_claude_hook(&dir, HookScript::Replace).unwrap();
+        assert!(script_version(TURN_SIGNAL_SCRIPT) >= Some(TURN_SIGNAL_MIN));
         let script = hook_script_path(&dir);
-        let old = "#!/bin/sh\nexec caucus signal post --kind \"${1:-stop}\"\n";
-        std::fs::write(&script, old).unwrap();
+        let read = || std::fs::read_to_string(&script).unwrap();
+        let declaring = |v: u32| format!("#!/bin/sh\n# caucus-turn-signal v{v}\nexit 0\n");
 
-        let err = check_installed(&dir).unwrap_err();
-        assert!(err.contains("outdated"), "{err}");
-        assert!(err.contains("run `caucus init --install-hook`"), "{err}");
-        assert_eq!(std::fs::read_to_string(&script).unwrap(), old);
+        let newer = declaring(TURN_SIGNAL_MIN + 1);
+        std::fs::write(&script, &newer).unwrap();
+        assert_eq!(check_installed(&dir), Ok(()));
+        install_claude_hook(&dir, HookScript::KeepCompatible).unwrap();
+        assert_eq!(read(), newer);
+
+        let unversioned = "#!/bin/sh\nexec caucus signal post --kind \"${1:-stop}\"\n";
+        for old in [declaring(TURN_SIGNAL_MIN - 1), unversioned.to_string()] {
+            std::fs::write(&script, &old).unwrap();
+            let err = check_installed(&dir).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "older than the v{TURN_SIGNAL_MIN} this caucus needs"
+                )),
+                "{err}"
+            );
+            assert!(err.contains("run `caucus init --install-hook`"), "{err}");
+            assert_eq!(read(), old);
+            install_claude_hook(&dir, HookScript::KeepCompatible).unwrap();
+            assert_eq!(read(), TURN_SIGNAL_SCRIPT);
+        }
+
+        std::fs::write(&script, &newer).unwrap();
+        install_claude_hook(&dir, HookScript::Replace).unwrap();
+        assert_eq!(read(), TURN_SIGNAL_SCRIPT);
     }
 
     /// The current, machine-wide hook script.
