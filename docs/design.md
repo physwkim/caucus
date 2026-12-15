@@ -1125,11 +1125,12 @@ claude 안에서 태어났으면 패널의 것이 아니다.** 신호는 그 증
   Ctrl-C가 통한다), 그 실행이 이 머신에 claude를 띄울 때만(`fresh_starts_claude`,
   `resume_starts_claude`) — 아니면 같은 증명을 곧바로 루프 밖에서 시작하고
   (`prove_claude_in_background`), 끝나기 전에 온 claude spawn은 "caucus is still
-  checking claude; retry in a few seconds"로 곧바로 거부한다. daemon은 링크를 곧바로 받으며 자기
-  스레드에서(`daemon::run`) — 결과가 나기 전의 welcome은 "this host is still
-  checking claude"를 싣고, 결과는 나는 대로 `DaemonFrame::ClaudeProof`로 링크마다
-  전해진다. 그동안 그 호스트의 claude는 곧바로 거부되고, 복원은 HOOKS_WAIT까지
-  사본을 기다린다. claude spawn은 그 결과를 읽기만 하고
+  checking claude; retry in a few seconds"로 곧바로 거부한다. daemon은 링크를 받기
+  전에(`daemon::run`) 한다 — 그래서 welcome은 언제나 끝난 결과를 싣고, 링크가 다시
+  보내는 Spawn도 끝난 결과를 만난다. 증명이 기다릴 수 있는 한계(`PROVE_LIMIT`: 두 번 ×
+  (`claude --version` 5초 + 읽기 1초))는 main의 handshake 대기(`HANDSHAKE_WAIT`, 15초)
+  안에 ssh·bridge·daemon 시작 몫 3초를 남기고 들어가며, 이는 컴파일 때 확인한다.
+  claude spawn은 그 결과를 읽기만 하고
   기다리지 않는다: 통과면 예전처럼 띄우는 그 호출에서 패널을 올리고, 실패면 그
   이유로 거부하며 루프 밖 재검사 하나를 띄운다 — 재검사는 통과일 때만 결과를
   바꾼다. restart는 옛 패널을 내리기 전에 같은 결과를 읽고, resume은 아무것도
@@ -1246,7 +1247,7 @@ welcome으로만 알려지므로 `HOOKS_WAIT`(60초)가 지나면 그 Task를 �
 설치하고 다시 resume하라고 알린다. 그 복원은 거기서 끝나, 뒤에 통과가 전해져도 아무것도
 띄우지 않고, 패널은 다음 resume을 위해 세션 기록에 남는다(`hosts.unrestored`). 이
 기다림은 하나(`wait_for_claude`)여서, worktree를 다시 체크아웃한 뒤 띄우려는 복원도 띄우기
-직전에 같은 기다림을 거친다 — 그사이 daemon이 다시 떠 아직 확인 중이어도 기다리고, 만료면
+직전에 같은 기다림을 거친다 — 그사이 다시 뜬 daemon이 claude를 증명하지 못해도 기다리고, 만료면
 체크아웃을 지우고(branch는 남는다) 같은 길로 세션 기록에 남는다. hook을 `--settings`로 넘기지 않으므로 설치된 hook과
 겹쳐 한 이벤트가 두 번 오는 일이 없다. codex와 다른 CLI는 Screen 모드다: 어떤
 hook(Stop, 제출, lifecycle — codex notify도)도 그 턴이나 로컬 커맨드를 바꾸지 않고,

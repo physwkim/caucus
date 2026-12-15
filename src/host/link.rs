@@ -47,6 +47,14 @@ const PANEL_QUEUE: usize = 1024;
 const INPUT_REPLAY: usize = 1 << 20;
 /// How long a connection has to answer `hello`.
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(15);
+/// What a fresh daemon's welcome waits on besides its claude proof: ssh,
+/// the bridge and the daemon's start.
+const HANDSHAKE_ROOM: Duration = Duration::from_secs(3);
+const _: () = assert!(
+    crate::agent::claude_proof::PROVE_LIMIT.as_secs() + HANDSHAKE_ROOM.as_secs()
+        <= HANDSHAKE_WAIT.as_secs(),
+    "a fresh daemon proves its claude before its welcome, within HANDSHAKE_WAIT"
+);
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// How long a connection stays up before its drop restarts the backoff.

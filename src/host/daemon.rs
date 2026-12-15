@@ -62,8 +62,6 @@ const HELLO_WAIT: Duration = Duration::from_secs(10);
 const LOAD_EVERY: Duration = Duration::from_secs(5);
 /// How often the daemon looks for a change of its claude's proof.
 const CLAUDE_PROOF_EVERY: Duration = Duration::from_secs(1);
-/// A claude refused while the daemon's first proof runs.
-pub(crate) const STILL_CHECKING: &str = "this host is still checking claude";
 /// How long a link may go without a connection before the daemon kills its
 /// panels and drops its signals. A resume after that starts them again.
 const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -151,8 +149,7 @@ async fn terminated() {
 
 /// Serve until `shutdown` resolves, or until a main in another protocol finds
 /// no panel here and another build in this daemon's file; then kill every
-/// panel. `prove` proves this host's claude off the loop: a link is welcomed
-/// at once and told the verdict when it comes.
+/// panel. `prove` proves this host's claude, once before any link.
 pub(crate) async fn run(
     paths: HostPaths,
     lock: DaemonLock,
@@ -179,16 +176,17 @@ pub(crate) async fn run(
         signal = %paths.signal_sock.display(),
         "caucus host daemon listening"
     );
-    // On its own thread, so neither a link nor the daemon's exit waits on it.
-    let (proven, mut proving) = oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = proven.send(prove());
-    });
+    // Before any link is accepted, so every welcome, and every Spawn a link
+    // replays, finds a finished verdict; `PROVE_LIMIT` fits within a main's
+    // handshake wait.
+    let claude = tokio::task::spawn_blocking(prove)
+        .await
+        .context("prove this host's claude")?;
 
     let (events_tx, mut events) = mpsc::channel(1024);
     let accept = tokio::spawn(accept_loop(listener, events_tx));
     let (chores_done, mut chore_replies) = mpsc::unbounded_channel();
-    let mut daemon = Daemon::new(paths.clone(), chores_done, None);
+    let mut daemon = Daemon::new(paths.clone(), chores_done, claude);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut claude_tick = tokio::time::interval(CLAUDE_PROOF_EVERY);
@@ -203,9 +201,6 @@ pub(crate) async fn run(
         tokio::select! {
             biased;
             () = &mut shutdown => break,
-            claude = &mut proving, if daemon.claude.is_none() => {
-                daemon.proven(claude.unwrap_or_else(|_| ClaudeProof::unproven()));
-            }
             Some(event) = events.recv() => if let Some(other) = daemon.on_event(event) {
                 if replaced(&daemon.caucus_bin, own_build).await {
                     stepped_aside = Some(other);
@@ -780,8 +775,8 @@ struct Daemon {
     /// `None` once shutdown has drained it.
     chores: Option<Chores>,
     /// Whether a claude started here proves its hook signals: one that does
-    /// not is refused, as is any while the first proof runs (`None`).
-    claude: Option<ClaudeProof>,
+    /// not is refused.
+    claude: ClaudeProof,
 }
 
 impl Daemon {
@@ -790,7 +785,7 @@ impl Daemon {
     fn new(
         paths: HostPaths,
         chores_done: mpsc::UnboundedSender<(Link, DaemonFrame)>,
-        claude: Option<ClaudeProof>,
+        claude: ClaudeProof,
     ) -> Self {
         let caucus_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("caucus"));
         Self {
@@ -910,7 +905,7 @@ impl Daemon {
                     .as_deref()
                     .ok_or_else(|| "$HOME is not set".to_owned())
                     .and_then(crate::hook::check_installed),
-                claude_proof: self.claude_check(),
+                claude_proof: self.claude.check(),
                 caucus_bin: self.caucus_bin.clone(),
                 signal_sock: self.paths.signal_sock.clone(),
                 session_dir,
@@ -980,27 +975,10 @@ impl Daemon {
     }
 
     /// Tell every connection a change of the claude proof its welcome gave.
-    fn claude_check(&mut self) -> Result<(), String> {
-        self.claude
-            .as_mut()
-            .map_or_else(|| Err(STILL_CHECKING.into()), ClaudeProof::check)
-    }
-
-    /// The first proof came: every link welcomed meanwhile is told it.
-    fn proven(&mut self, mut claude: ClaudeProof) {
-        let proof = claude.check();
-        self.claude = Some(claude);
-        self.tell_claude(proof);
-    }
-
     fn refresh_claude(&mut self) {
-        let Some(proof) = self.claude.as_mut().and_then(ClaudeProof::refresh) else {
+        let Some(proof) = self.claude.refresh() else {
             return;
         };
-        self.tell_claude(proof);
-    }
-
-    fn tell_claude(&mut self, proof: Result<(), String>) {
         let line = encode(&DaemonFrame::ClaudeProof { proof });
         for state in self.links.values_mut() {
             if let Attachment::Connected(client) = &mut state.attached {
@@ -1106,7 +1084,7 @@ impl Daemon {
             ClientFrame::Spawn { panel, spec } => {
                 if !self.panels.contains_key(&panel) {
                     let claude = if spec.claude {
-                        self.claude_check()
+                        self.claude.check()
                     } else {
                         Ok(())
                     };
@@ -1490,7 +1468,7 @@ mod tests {
                 claude_dir: None,
             },
             chores_done,
-            Some(ClaudeProof::passed()),
+            ClaudeProof::passed(),
         );
         let (tx, rx) = mpsc::channel(CONNECTION_QUEUE);
         let (kick, _kicked) = oneshot::channel();
@@ -1518,12 +1496,10 @@ mod tests {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let session = SessionId::new();
         let (mut daemon, mut rx, _state) = daemon_with_client(link(session, "sub-1"));
-        daemon.claude = Some(ClaudeProof::scripted(|| {
-            match CALLS.fetch_add(1, Ordering::SeqCst) {
-                0 => Err("claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246".into()),
-                _ => Ok(()),
-            }
-        }));
+        daemon.claude = ClaudeProof::scripted(|| match CALLS.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246".into()),
+            _ => Ok(()),
+        });
         let spawn = |daemon: &mut Daemon| {
             let panel = PanelId::new();
             let spec = SpawnSpec {
@@ -1556,7 +1532,7 @@ mod tests {
         );
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while daemon.claude_check().is_err() {
+        while daemon.claude.check().is_err() {
             assert!(Instant::now() < deadline, "never re-proven");
             std::thread::sleep(Duration::from_millis(5));
         }

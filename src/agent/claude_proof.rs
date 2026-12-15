@@ -13,10 +13,15 @@ use crate::signal::post::claude_of;
 /// The oldest Claude Code known to set `CLAUDE_PID` for its hooks.
 const CLAUDE_PID_SINCE: [u32; 3] = [2, 1, 246];
 
-const VERSION_PROBE_LIMIT: Duration = Duration::from_secs(10);
+const VERSION_PROBE_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long a child's birth environment may stay unreadable.
-const READ_LIMIT: Duration = Duration::from_secs(2);
+const READ_LIMIT: Duration = Duration::from_secs(1);
+
+/// The longest [`ClaudeProof::prove`] waits: two tries, each a version probe
+/// and a read.
+pub(crate) const PROVE_LIMIT: Duration =
+    Duration::from_secs(2 * (VERSION_PROBE_LIMIT.as_secs() + READ_LIMIT.as_secs()));
 
 /// How often [`ClaudeProof::refresh`] probes a failed verdict again.
 const REPROBE_EVERY: Duration = Duration::from_secs(10);

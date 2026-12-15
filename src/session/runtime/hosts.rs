@@ -900,18 +900,16 @@ mod tests {
         daemon.stop().await;
     }
 
-    /// A host links while its daemon still proves its claude: a claude is
-    /// refused there at once meanwhile, and starts once the verdict is told.
+    /// A host's welcome carries its daemon's finished claude proof, however
+    /// long that proof takes within its limit: no verdict is still to come
+    /// for main's spawns, nor for a Spawn its link replays, to meet.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_host_links_before_its_claude_is_proven() {
+    async fn a_hosts_welcome_carries_its_finished_claude_proof() {
         use crate::agent::claude_proof::ClaudeProof;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static PROVEN: AtomicBool = AtomicBool::new(false);
+        const OLD: &str = "claude 2.1.200 predates 2.1.246: update claude to ≥2.1.246";
         fn slow() -> ClaudeProof {
-            while !PROVEN.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            ClaudeProof::passed()
+            std::thread::sleep(Duration::from_millis(500));
+            ClaudeProof::scripted(|| Err(OLD.into()))
         }
         let tmp = TempDir::new().unwrap();
         let host_tmp = TempDir::new().unwrap();
@@ -919,32 +917,19 @@ mod tests {
         init_repo(tmp.path());
         init_repo(&there);
         let paths = test_paths(&host_tmp);
-        let mut daemon = TestDaemon::launch(&paths, slow).await;
+        let mut daemon = TestDaemon::proving(&paths, slow).await;
         let mut mux = mux(&tmp);
         mux.connect_host(HostConfig {
-            dir: there.clone(),
+            dir: there,
             ..socket_host("box", paths.control_sock.clone())
         });
-        until("box to connect", || mux.remote_target("box").is_ok()).await;
-        let checking = Err(crate::host::daemon::STILL_CHECKING.to_owned());
-        assert_eq!(
-            mux.remote_target("box").unwrap().info.claude_proof,
-            checking
-        );
-
-        let (tx, mut rx) = oneshot::channel();
-        mux.begin_spawn_role_worktree("reviewer".into(), Some("box".into()), None, None, None, tx);
-        let refused = error_of(rx.try_recv().expect("refused at once"));
-        assert!(refused.contains("still checking claude"), "{refused}");
-        assert_eq!(lanes_in(&there), (String::new(), false));
-
-        PROVEN.store(true, Ordering::SeqCst);
-        until("the verdict to be told", || {
-            mux.remote_target("box").unwrap().info.claude_proof.is_ok()
+        let mut welcomed = None;
+        until("box to connect", || {
+            welcomed = mux.remote_target("box").ok().map(|t| t.info.claude_proof);
+            welcomed.is_some()
         })
         .await;
-        mux.admit_worktree_spawn("reviewer", Some("box"), None, None, false)
-            .unwrap();
+        assert_eq!(welcomed, Some(Err(OLD.to_owned())));
         mux.shutdown();
         mux.close_hosts().await;
         daemon.stop().await;
