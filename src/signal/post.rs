@@ -697,8 +697,6 @@ mod tests {
         assert_eq!(extract_last_message(&payload), None);
     }
 
-    /// A Claude Code at or past the first to set `CLAUDE_PID` proves its
-    /// hooks; an older one, or an answer naming no version, does not.
     /// A non-`agent-turn-complete` codex event is a silent no-op: it must not
     /// even open the socket (so a missing socket is no error), since codex fires
     /// `notify` for events other than turn completion.
