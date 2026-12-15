@@ -84,7 +84,7 @@ pub(crate) fn run(
     if !wants_reply {
         return send_line(sock_path, &signal);
     }
-    let stream = send_line_on(sock_path, &signal)?;
+    let stream = send_line_on(sock_path, &signal, Some(HOOK_REPLY_READ_TIMEOUT))?;
     if let Some(reason) = read_deliver_reason(stream) {
         // Claude's Stop-hook block JSON: `reason` continues the same turn.
         println!(
@@ -224,7 +224,7 @@ fn broadcast_unbound(socks: &[std::path::PathBuf], signal: &UnboundSignal) -> Op
     for sock in socks {
         // A dead socket file or a foreign-user socket refuses the connect —
         // skip it; the signal still reaches every live server.
-        let Ok(stream) = send_line_on(sock, signal) else {
+        let Ok(stream) = send_line_on(sock, signal, Some(HOOK_REPLY_READ_TIMEOUT)) else {
             continue;
         };
         let delivered = read_deliver_reason(stream);
@@ -564,7 +564,7 @@ pub(crate) fn run_codex_notify(
 /// ([`run`]), codex notify ([`run_codex_notify`]), and mid-turn notes
 /// ([`run_note`]).
 fn send_line<T: serde::Serialize>(sock_path: &Path, value: &T) -> Result<()> {
-    send_line_on(sock_path, value).map(drop)
+    send_line_on(sock_path, value, None).map(drop)
 }
 
 /// [`send_line`], returning once the server has queued the line: it closes
@@ -573,13 +573,10 @@ fn send_line<T: serde::Serialize>(sock_path: &Path, value: &T) -> Result<()> {
 /// has the line in the socket buffer.
 fn send_line_queued<T: serde::Serialize>(sock_path: &Path, value: &T) -> Result<()> {
     use std::io::Read;
-    let mut stream = send_line_on(sock_path, value)?;
+    let mut stream = send_line_on(sock_path, value, Some(QUEUED_WAIT))?;
     stream
         .shutdown(std::net::Shutdown::Write)
         .context("finish the signal line")?;
-    stream
-        .set_read_timeout(Some(QUEUED_WAIT))
-        .context("set the queue wait")?;
     let mut sink = [0u8; 256];
     while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
     Ok(())
@@ -590,19 +587,31 @@ const QUEUED_WAIT: Duration = Duration::from_secs(2);
 
 /// [`send_line`], returning the connected stream so a reply-reading caller
 /// ([`run`] under `wants_reply`) can keep the connection open for the server's
-/// reply line.
-fn send_line_on<T: serde::Serialize>(sock_path: &Path, value: &T) -> Result<UnixStream> {
+/// reply line. `read_wait` bounds every read on it, and is set before the line
+/// is written: once the server has the line it may close, and macOS refuses
+/// any socket option on a connection whose peer has closed (`EINVAL`).
+fn send_line_on<T: serde::Serialize>(
+    sock_path: &Path,
+    value: &T,
+    read_wait: Option<Duration>,
+) -> Result<UnixStream> {
     let mut line = serde_json::to_string(value).context("serialise signal line")?;
     line.push('\n');
 
     let mut stream = UnixStream::connect(sock_path)
         .with_context(|| format!("connect to caucus socket {}", sock_path.display()))?;
+    if let Some(wait) = read_wait {
+        stream
+            .set_read_timeout(Some(wait))
+            .context("set the reply wait")?;
+    }
     std::io::Write::write_all(&mut stream, line.as_bytes())
         .context("write signal line to caucus socket")?;
     Ok(stream)
 }
 
-/// Read the server's one reply line off `stream` and extract a deliver reason.
+/// Read the server's one reply line off `stream`, which [`send_line_on`]
+/// opened with its reply wait, and extract a deliver reason.
 ///
 /// Fail-open by construction: returns `None` — meaning "allow, print nothing"
 /// — on a read timeout, EOF before a full line, an oversized line, a parse
@@ -610,11 +619,7 @@ fn send_line_on<T: serde::Serialize>(sock_path: &Path, value: &T) -> Result<Unix
 /// wedge or fail the main worker's turn because the caucus that answers is
 /// old, gone, or slow; the only path that changes anything is a well-formed
 /// deliver reply.
-fn read_deliver_reason(stream: UnixStream) -> Option<String> {
-    stream
-        .set_read_timeout(Some(HOOK_REPLY_READ_TIMEOUT))
-        .ok()?;
-    let mut stream = stream;
+fn read_deliver_reason(mut stream: UnixStream) -> Option<String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     while !buf.contains(&b'\n') {
@@ -1281,26 +1286,39 @@ mod tests {
         );
     }
 
-    /// Write `reply` to one end of a socket pair, signal end-of-input, and run
-    /// [`read_deliver_reason`] on the other end.
-    ///
-    /// The write side is half-closed with `shutdown(Write)` — a graceful EOF —
-    /// rather than a full `drop(writer)`. A `drop` here races the reader on
-    /// macOS AF_UNIX, which can discard buffered bytes the reader has not yet
-    /// consumed when the sender fully closes, so the reader sees EOF with no
-    /// data and a deliver reply reads as `None`. `shutdown(Write)` sends the
-    /// EOF while the fd stays open, so the reader reliably observes the
-    /// buffered reply then EOF on every platform. Production never hits the
-    /// race: the server keeps the connection open after replying
-    /// (`signal::server`), so it never close-races the client.
-    fn deliver_reason_for(reply: &[u8]) -> Option<String> {
-        use std::io::Write as _;
-        let (mut writer, reader) = UnixStream::pair().unwrap();
-        writer.write_all(reply).unwrap();
-        writer.shutdown(std::net::Shutdown::Write).unwrap();
-        let out = read_deliver_reason(reader);
-        drop(writer);
-        out
+    /// A server at a fresh socket that takes one line, answers `reply`, and
+    /// closes, with the line it took.
+    fn answering_server(
+        reply: &'static [u8],
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::thread::JoinHandle<String>,
+    ) {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut conn = std::io::BufReader::new(conn);
+            let mut line = String::new();
+            conn.read_line(&mut line).unwrap();
+            conn.get_mut().write_all(reply).unwrap();
+            line
+        });
+        (dir, sock, server)
+    }
+
+    /// Post a line to a server that answers `reply` and closes, and read the
+    /// answer only once it has closed — the order a quick server makes, and
+    /// the one macOS refuses a socket option in.
+    fn deliver_reason_for(reply: &'static [u8]) -> Option<String> {
+        let (_dir, sock, server) = answering_server(reply);
+        let stream =
+            send_line_on(&sock, &serde_json::json!({}), Some(HOOK_REPLY_READ_TIMEOUT)).unwrap();
+        server.join().unwrap();
+        read_deliver_reason(stream)
     }
 
     /// The client fail-open matrix (`docs/design.md` §7.6): only a well-formed
@@ -1341,7 +1359,12 @@ mod tests {
     /// [`HOOK_REPLY_READ_TIMEOUT`] (2.5s) of real time by design.
     #[test]
     fn read_deliver_reason_times_out_to_allow() {
-        let (writer, reader) = UnixStream::pair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let reader =
+            send_line_on(&sock, &serde_json::json!({}), Some(HOOK_REPLY_READ_TIMEOUT)).unwrap();
+        let (writer, _) = listener.accept().unwrap();
         let started = std::time::Instant::now();
         assert_eq!(read_deliver_reason(reader), None);
         // The read must *wait out* the timeout rather than failing open early —
@@ -1359,5 +1382,39 @@ mod tests {
             "the read must wait out the timeout before failing open, waited {waited:?}"
         );
         drop(writer);
+    }
+
+    /// A queued post returns as soon as its server has taken the line and
+    /// closed, however soon after the post's end-of-line it closes.
+    #[test]
+    fn a_queued_post_returns_once_its_server_closes() {
+        use std::io::Read;
+        const POSTS: usize = 200;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            (0..POSTS)
+                .map(|_| {
+                    let (mut conn, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    conn.read_to_string(&mut line).unwrap();
+                    line
+                })
+                .collect::<Vec<_>>()
+        });
+        for n in 0..POSTS {
+            let started = std::time::Instant::now();
+            send_line_queued(&sock, &serde_json::json!({ "n": n })).unwrap();
+            assert!(started.elapsed() < QUEUED_WAIT, "post {n} waited it out");
+        }
+        let lines = server.join().unwrap();
+        assert_eq!(lines.len(), POSTS);
+        assert!(
+            lines
+                .iter()
+                .enumerate()
+                .all(|(n, line)| *line == format!("{{\"n\":{n}}}\n"))
+        );
     }
 }
