@@ -197,12 +197,15 @@ pub enum ControlRequest {
     /// Type `text` into a panel's PTY; append a newline when `enter`. With a
     /// `condition` (`if_state` / `if_role`) nothing is written while the panel
     /// does not meet it, and the reply waits until the whole input, Enter
-    /// included, is written or refused.
+    /// included, is written or refused. Without `watch` (`watch: false`) the
+    /// turn it opens arms no watch, so main hears nothing of it; a watch the
+    /// panel already has stays.
     SendKeys {
         panel: PanelId,
         text: String,
         enter: bool,
         condition: Option<SendCondition>,
+        watch: bool,
     },
     /// Send a single raw key to a panel's PTY — the escape hatch for keys
     /// `SendKeys` text cannot express (`esc`, arrows, `ctrl-*`, `tab`, function
@@ -509,11 +512,18 @@ impl ControlRequest {
                 };
                 let condition =
                     (states.is_some() || role.is_some()).then_some(SendCondition { states, role });
+                let watch = match args.get("watch") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| "`watch` must be a boolean".to_string())?,
+                };
                 Ok(Self::SendKeys {
                     panel: panel(args)?,
                     text,
                     enter,
                     condition,
+                    watch,
                 })
             }
             "send_key" => {
@@ -1109,8 +1119,33 @@ mod tests {
                 text: "/clear".into(),
                 enter: true,
                 condition: None,
+                watch: true,
             }
         );
+    }
+
+    #[test]
+    fn send_keys_takes_an_optional_boolean_watch() {
+        let id = PanelId::new().to_string();
+        let watch_of = |args: Value| match ControlRequest::from_call("send_keys", &args) {
+            Ok(ControlRequest::SendKeys { watch, .. }) => Ok(watch),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        let base = json!({"panel": id, "text": "/clear", "enter": true});
+        assert_eq!(watch_of(base.clone()), Ok(true));
+        for (watch, want) in [
+            (json!(false), Ok(false)),
+            (json!(true), Ok(true)),
+            (Value::Null, Ok(true)),
+        ] {
+            let mut args = base.clone();
+            args["watch"] = watch;
+            assert_eq!(watch_of(args), want);
+        }
+        let mut args = base;
+        args["watch"] = json!("false");
+        assert_eq!(watch_of(args), Err("`watch` must be a boolean".to_string()));
     }
 
     #[test]

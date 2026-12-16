@@ -5,6 +5,18 @@ All notable changes to caucus are recorded here. The format follows
 CLI, MCP tool surface, and keybindings may still shift between minor
 versions.
 
+## [Unreleased]
+
+### Added
+
+- **`send_keys` takes `watch`.** With `"watch": false` the text is typed
+  without arming a watch, so nothing reaches main when the turn it opens
+  ends; a watch the panel already has stays. This holds for a slash command
+  such as `/clear` as well, whose submit names no send: caucus matches it to
+  the send by the offset of its Enter. The default, `true`, arms a watch as
+  before. A client that typed into a panel and then called `stop_watching`
+  to keep main from being prompted can pass `"watch": false` instead.
+
 ## [0.14.0] — 2026-12-16
 
 Panels hand each other work as A2A tasks. The main worker delegates with

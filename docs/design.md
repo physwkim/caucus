@@ -164,7 +164,8 @@ push한다. 라운드라는 묶음도, 파일 안건도, `response-*.md` 수집�
      broadcast(panels=[<worker-1>,<worker-2>,<worker-3>], text="<공통 안건>", enter=true)
      (패널별로 다른 sub-task면 send_keys를 패널마다)
    caucus가 프롬프트를 전달한 sub-panel은 **그 순간 자동으로 감시 대상**이 된다
-   (`arm_worker_watch`) — 등록 단계가 없다. 워커 하나에 옵션이나 후속 task 큐가
+   (`arm_worker_watch`) — 등록 단계가 없다. `send_keys`에 `watch: false`를 준 send만
+   예외다(§10.3). 워커 하나에 옵션이나 후속 task 큐가
    필요할 때만 queue_tasks를 덧붙인다:
      queue_tasks(panel=<worker>, tasks=[후속 task,...])                    — 아래 **백로그**
      queue_tasks(panel=<worker>, selection_hints={prefer:[...],avoid:[...]}) — 아래 **선택 힌트**
@@ -1986,6 +1987,24 @@ caucus가 종료하면 `failed`로 답한다.
     "if_state":["idle","working"],"if_role":"bl-main"}}
 ← {"id":"g1","error":{"code":"condition_failed","message":"…","state":"awaiting_selection",
     "role":"bl-main"}}
+```
+
+**watch 없는 `send_keys`.** `watch`(불리언, 기본 `true`)를 `false`로 주면 그 send가 여는
+턴은 watch를 무장하지 않아, 턴이 끝나도 main에 아무것도 가지 않는다. 에이전트 lane에
+`/clear`나 알림을 치는 게이트 같은 클라이언트를 위한 것이다. 패널에 이미 있는 watch(앞선
+프롬프트나 `queue_tasks`로 main이 둔 것)는 그대로 남는다. 불리언이 아닌 값은 거부한다.
+send의 종류(`Submission::Unwatched`)는 그 send가 여는 턴마다 따라간다. marker가 있는 send는
+submit hook이 marker로 이름 대고, marker가 없는 send(`/clear` 같은 slash 명령, `!` 줄)는
+Enter의 입력 offset으로 찾는다: send를 이름 대지 않는 submit은, 그 hook이 불리기 전에
+Enter가 쓰인 marker 없는 send 중 가장 오래된 것의 것이다(`SendBook::take_unmarked`).
+그런 send가 없거나 offset을 모르면 전처럼 사용자의 Work 턴이다. 그 Enter 뒤에 불린 Stop은
+아직 남은 그 기록을 지운다 — 그 send의 submit이 있었다면 Stop보다 먼저 왔다. 메뉴에 쓴 답은
+submit hook이 없으니 기록하지 않는다.
+
+```
+→ {"id":"g2","method":"send_keys","params":{"panel":"<id>","text":"/clear","enter":true,
+    "watch":false}}
+← {"id":"g2","result":{"type":"ok"}}
 ```
 
 `subscribe_events`(params 없음)만 연결을 유지한다. MCP 툴이 아니라 제어 소켓에서만

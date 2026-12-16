@@ -372,8 +372,11 @@ pub(crate) enum Note {
     /// The user took, or Ctrl-C cleared, the line holding the paste of a
     /// send whose Enter was owed, `send` its marker: nothing was submitted.
     Dropped { send: Option<SendId> },
-    /// Keys that answer the chooser on screen.
-    Answer,
+    /// Keys that answer the chooser on screen, `opens` the turn they resume.
+    Answer { opens: Submission },
+    /// The Enter of a send of `kind` submitted a line no marker names it
+    /// in, `end` the input offset past that Enter: its submit names no send.
+    Unmarked { kind: Submission, end: u64 },
 }
 
 /// The input caucus owes one panel. Empty and dropped when nothing is owed
@@ -414,6 +417,7 @@ enum Line {
 #[derive(Debug, Clone)]
 struct Owed {
     id: InputId,
+    kind: Submission,
     due: Instant,
     /// Its line is a local command a hook will close.
     local: bool,
@@ -584,7 +588,9 @@ pub(crate) fn step(
             out.write(
                 bytes,
                 Some(id),
-                vec![Note::Answer],
+                vec![Note::Answer {
+                    opens: Submission::Work,
+                }],
                 vec![(id, Answer::Written)],
             );
         }
@@ -742,7 +748,7 @@ impl Lane {
             if enter {
                 let mut done = Vec::new();
                 let end = out.end_of(1);
-                let notes = self.submit_line(kind, now, end, view, &mut done);
+                let notes = self.submit_line(Some(kind), now, end, view, &mut done);
                 done.push((id, Answer::Submitted));
                 out.write(b"\r".to_vec(), Some(id), notes, done);
             } else {
@@ -777,6 +783,7 @@ impl Lane {
         if view.bracketed && enter {
             self.owed = Some(Owed {
                 id,
+                kind,
                 due: now + submit_delay_for(line.len()),
                 local,
                 send: marker,
@@ -802,13 +809,11 @@ impl Lane {
             let mut bytes = line.into_bytes();
             bytes.push(b'\r');
             let end = out.end_of(bytes.len());
-            let submit = self.submit(local, None, marker, now, end, view);
-            out.write(
-                bytes,
-                Some(id),
-                vec![written, submit],
-                vec![(id, Answer::Submitted)],
-            );
+            let mut notes = vec![written, self.submit(local, None, marker, now, end, view)];
+            if marker.is_none() && !on_chooser {
+                notes.push(Note::Unmarked { kind, end });
+            }
+            out.write(bytes, Some(id), notes, vec![(id, Answer::Submitted)]);
         }
     }
 
@@ -817,13 +822,26 @@ impl Lane {
             self.line = Line::Empty;
         }
         let end = out.end_of(1);
-        let submit = self.submit(owed.local, None, owed.send, now, end, view);
+        let id = owed.id;
+        let notes = self.submit_owed(owed, now, end, view);
         out.write(
             b"\r".to_vec(),
-            Some(owed.id),
-            vec![submit],
-            vec![(owed.id, Answer::Submitted)],
+            Some(id),
+            notes,
+            vec![(id, Answer::Submitted)],
         );
+    }
+
+    /// The notes of the `\r` that submits `owed`'s paste, whoever wrote it.
+    fn submit_owed(&mut self, owed: Owed, now: Instant, end: u64, view: &View) -> Vec<Note> {
+        let mut notes = vec![self.submit(owed.local, None, owed.send, now, end, view)];
+        if owed.send.is_none() && !owed.on_chooser {
+            notes.push(Note::Unmarked {
+                kind: owed.kind,
+                end,
+            });
+        }
+        notes
     }
 
     /// The chooser `owed`'s paste answered went with its text.
@@ -841,28 +859,40 @@ impl Lane {
 
     /// The notes of a `\r` that is not a send's own: it answers the chooser
     /// on screen, or submits the line, and with it an owed Enter's paste.
+    /// `by` is the kind of the empty send whose `\r` it is; `None` for a key.
     fn submit_line(
         &mut self,
-        kind: Submission,
+        by: Option<Submission>,
         now: Instant,
         end: u64,
         view: &View,
         done: &mut Vec<(InputId, Answer)>,
     ) -> Vec<Note> {
         if view.chooser {
-            if let Some(owed) = self.owed.take_if(|owed| owed.on_chooser) {
-                done.push((owed.id, Answer::Submitted));
-            }
-            return vec![Note::Answer];
+            let opens = match self.owed.take_if(|owed| owed.on_chooser) {
+                Some(owed) => {
+                    done.push((owed.id, Answer::Submitted));
+                    owed.kind
+                }
+                None => by.unwrap_or(Submission::Work),
+            };
+            return vec![Note::Answer { opens }];
         }
         let line = std::mem::take(&mut self.line);
         if let Some(owed) = self.owed.take_if(|owed| !owed.on_chooser) {
             done.push((owed.id, Answer::Submitted));
-            return vec![self.submit(owed.local, None, owed.send, now, end, view)];
+            return self.submit_owed(owed, now, end, view);
         }
         match line {
             Line::Empty => Vec::new(),
-            Line::User => vec![self.submit(false, Some(kind), None, now, end, view)],
+            Line::User => {
+                let opens = by.unwrap_or(Submission::Work);
+                let mut notes = vec![self.submit(false, Some(opens), None, now, end, view)];
+                if let Some(kind) = by {
+                    notes.push(Note::Unmarked { kind, end });
+                }
+                notes
+            }
         }
     }
 
@@ -901,7 +931,7 @@ impl Lane {
             KeyEffect::Interrupt => self.interrupt(view, &mut done),
             KeyEffect::Submit => {
                 let end = out.end_of(bytes.len());
-                self.submit_line(Submission::Work, now, end, view, &mut done)
+                self.submit_line(None, now, end, view, &mut done)
             }
             KeyEffect::Escape => {
                 self.command = None;
@@ -1208,6 +1238,86 @@ mod tests {
             assert!(lane.owes_enter(), "the second send's Enter");
         }
 
+        /// The Enter that submits a send whose text has no marker notes the
+        /// send's kind and where it ends, whoever writes it; a marked send's
+        /// does not, nor one answering a chooser, which no submit names.
+        #[test]
+        fn the_enter_of_an_unmarked_send_notes_its_kind() {
+            let unmarked = |writes: &[Write]| -> Vec<Note> {
+                writes
+                    .iter()
+                    .flat_map(|w| w.notes.clone())
+                    .filter(|n| matches!(n, Note::Unmarked { .. }))
+                    .collect()
+            };
+            let (t0, mut v) = (Instant::now(), view());
+            let due = t0 + submit_delay_for(64);
+            let enter = || Event::User {
+                bytes: b"\r".to_vec(),
+            };
+            for (text, by_user, want) in [
+                ("/clear", false, true),
+                ("/clear", true, true),
+                ("[gate] note", false, false),
+            ] {
+                let mut sent = send(1, text, true);
+                sent.kind = Submission::Unwatched;
+                let (lane, writes, _) = go(Lane::default(), Event::Send(sent), t0, &v);
+                assert!(unmarked(&writes).is_empty(), "{text}: noted at its paste");
+                let (_, writes, _) = if by_user {
+                    go(lane, enter(), t0, &v)
+                } else {
+                    go(lane, Event::Tick, due, &v)
+                };
+                let want = want
+                    .then_some(Note::Unmarked {
+                        kind: Submission::Unwatched,
+                        end: 1,
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                assert_eq!(unmarked(&writes), want, "{text}, by the user: {by_user}");
+            }
+
+            v.chooser = true;
+            let mut answer = send(1, "2", true);
+            answer.kind = Submission::Unwatched;
+            let (lane, _, _) = go(Lane::default(), Event::Send(answer), t0, &v);
+            let (_, writes, _) = go(lane, Event::Tick, due, &v);
+            assert!(unmarked(&writes).is_empty(), "a chooser's answer was noted");
+        }
+
+        /// Keys that answer a chooser resume the turn as the send whose
+        /// answer they submit, or whose own `\r` they are; a key of its own
+        /// is work.
+        #[test]
+        fn a_chooser_answer_opens_as_the_send_it_submits() {
+            let (t0, mut v) = (Instant::now(), view());
+            v.chooser = true;
+            let enter = Event::User {
+                bytes: b"\r".to_vec(),
+            };
+            let answer_opens = |writes: &[Write]| {
+                writes.iter().flat_map(|w| &w.notes).find_map(|n| match n {
+                    Note::Answer { opens } => Some(*opens),
+                    _ => None,
+                })
+            };
+            let mut pasted = send(1, "2", true);
+            pasted.kind = Submission::Unwatched;
+            let (lane, _, _) = go(Lane::default(), Event::Send(pasted), t0, &v);
+            let (_, writes, _) = go(lane, enter.clone(), t0, &v);
+            assert_eq!(answer_opens(&writes), Some(Submission::Unwatched));
+
+            let mut bare = send(2, "", true);
+            bare.kind = Submission::Unwatched;
+            let (_, writes, _) = go(Lane::default(), Event::Send(bare), t0, &v);
+            assert_eq!(answer_opens(&writes), Some(Submission::Unwatched));
+
+            let (_, writes, _) = go(Lane::default(), enter, t0, &v);
+            assert_eq!(answer_opens(&writes), Some(Submission::Work));
+        }
+
         /// A bare `\r` on the line holding an owed paste is that send's
         /// Enter, whoever presses it: it takes the paste's marker and
         /// answers the send. Onto a chooser that came over the line it is the
@@ -1227,7 +1337,12 @@ mod tests {
             };
             v.chooser = true;
             let (lane, writes, answers) = go(lane, enter.clone(), t0, &v);
-            assert_eq!(writes[0].notes, [Note::Answer]);
+            assert_eq!(
+                writes[0].notes,
+                [Note::Answer {
+                    opens: Submission::Work
+                }]
+            );
             assert!(answers.is_empty() && lane.owes_enter());
 
             v.chooser = false;

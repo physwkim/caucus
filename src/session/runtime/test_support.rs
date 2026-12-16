@@ -15,14 +15,21 @@ pub(crate) fn area() -> Rect {
 /// `tokio::spawn`. Its claude panels run their hooks from a Claude Code
 /// config in the temp dir, where caucus's hooks are installed.
 pub(crate) fn mux(tmp: &TempDir) -> Multiplexer {
+    mux_and_control(tmp).0
+}
+
+/// [`mux`], and the control server whose calls it drains.
+pub(crate) fn mux_and_control(
+    tmp: &TempDir,
+) -> (Multiplexer, crate::mcp::control_server::ControlServer) {
     let session = Session::new("test", tmp.path().to_path_buf());
     let config = Config::load(tmp.path()).unwrap();
-    let (mut mux, _signal, _control) =
+    let (mut mux, _signal, control) =
         Multiplexer::new(session, config, area(), 'a', LaunchMode::Fresh).unwrap();
     let claude_dir = tmp.path().join(".claude-config");
     crate::init::install_claude_hook(&claude_dir, crate::init::HookScript::Replace).unwrap();
     mux.claude_dir = Some(claude_dir);
-    mux
+    (mux, control)
 }
 
 /// Make `mux`'s main worker one whose claude was left untracked.

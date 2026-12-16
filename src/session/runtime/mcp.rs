@@ -325,13 +325,15 @@ fn response(answer: Answer) -> ControlResponse {
 
 impl Multiplexer {
     /// `send_keys` from the control socket, `condition` its `if_state` /
-    /// `if_role`: `reply` is answered once the send is ([`lane::step`]).
-    pub(crate) fn begin_send_keys(
+    /// `if_role`, `kind` what the turns it opens are: `reply` is answered
+    /// once the send is ([`lane::step`]).
+    pub(super) fn begin_send_keys(
         &mut self,
         panel: PanelId,
         text: &str,
         enter: bool,
         condition: Option<SendCondition>,
+        kind: Submission,
         reply: oneshot::Sender<ControlResponse>,
     ) {
         let id = self.input_id();
@@ -343,7 +345,7 @@ impl Multiplexer {
                 condition,
                 envelope: false,
                 now_only: false,
-                kind: Submission::Work,
+                kind,
             },
             panel,
             reply,
@@ -715,10 +717,15 @@ impl Multiplexer {
                         self.open_turn(panel, kind);
                     }
                 }
-                Note::Answer => {
+                Note::Answer { opens } => {
                     self.pasted_turn.remove(&panel);
                     if !hooked {
-                        self.open_turn(panel, Submission::Work);
+                        self.open_turn(panel, opens);
+                    }
+                }
+                Note::Unmarked { kind, end } => {
+                    if hooked {
+                        self.sends.unmarked(panel, kind, end);
                     }
                 }
                 // A submit hook that names it later finds no record: the
@@ -1411,7 +1418,7 @@ mod tests {
         enter: bool,
     ) -> oneshot::Receiver<ControlResponse> {
         let (tx, rx) = oneshot::channel();
-        mux.begin_send_keys(id, text, enter, None, tx);
+        mux.begin_send_keys(id, text, enter, None, Submission::Work, tx);
         rx
     }
 
@@ -1461,6 +1468,7 @@ mod tests {
             "by role",
             true,
             Some(when(&["idle"], Some("bl-main"))),
+            Submission::Work,
             tx,
         );
         let (state, role, message) = refused(rx.await.unwrap());
@@ -1474,6 +1482,7 @@ mod tests {
             "by state",
             true,
             Some(when(&["idle", "working"], Some("reviewer"))),
+            Submission::Work,
             tx,
         );
         let (state, role, _) = refused(rx.await.unwrap());
@@ -1496,7 +1505,14 @@ mod tests {
         let mut mux = mux(&tmp);
         let id = codex_panel(&mut mux);
         let (tx, mut rx) = oneshot::channel();
-        mux.begin_send_keys(id, "inline", true, Some(when(&["idle"], None)), tx);
+        mux.begin_send_keys(
+            id,
+            "inline",
+            true,
+            Some(when(&["idle"], None)),
+            Submission::Work,
+            tx,
+        );
         assert_eq!(rx.try_recv(), Ok(ControlResponse::Ok));
         mux.shutdown();
     }
@@ -1511,7 +1527,14 @@ mod tests {
         let id = agent_panel(&mut mux);
         bracket(&mut mux, id);
         let (tx, mut rx) = oneshot::channel();
-        mux.begin_send_keys(id, "pasted", true, Some(when(&["idle"], None)), tx);
+        mux.begin_send_keys(
+            id,
+            "pasted",
+            true,
+            Some(when(&["idle"], None)),
+            Submission::Work,
+            tx,
+        );
         assert!(mux.submit_pending(id));
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert_eq!(mux.reported_state(id).unwrap().as_str(), "working");
@@ -1537,7 +1560,7 @@ mod tests {
         bracket(&mut mux, id);
         let (tx, mut rx) = oneshot::channel();
         let reviewer = when(&["idle", "working"], Some("reviewer"));
-        mux.begin_send_keys(id, "pasted", true, Some(reviewer), tx);
+        mux.begin_send_keys(id, "pasted", true, Some(reviewer), Submission::Work, tx);
         mux.panels.iter_mut().find(|p| p.id == id).unwrap().role = "other".into();
         let _second = send(&mut mux, id, "second", true);
         show_menu(&mut mux, id);
@@ -1569,7 +1592,7 @@ mod tests {
         bracket(&mut mux, id);
         show_menu(&mut mux, id);
         let (tx, mut rx) = oneshot::channel();
-        mux.begin_send_keys(id, "answer", true, None, tx);
+        mux.begin_send_keys(id, "answer", true, None, Submission::Work, tx);
         assert!(mux.submit_pending(id));
         mux.screen_scan_cache.remove(&id);
         enters_due(&mut mux);
@@ -1638,6 +1661,7 @@ mod tests {
             "pasted",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         assert_eq!(state_of(&mux, id), PanelState::Working);
@@ -1671,7 +1695,7 @@ mod tests {
                 assert!(mux.arm_worker_watch(id).is_some());
             }
             let (tx, _rx) = oneshot::channel();
-            mux.begin_send_keys(id, "pasted", true, None, tx);
+            mux.begin_send_keys(id, "pasted", true, None, Submission::Work, tx);
             assert!(mux.worker_watched(id));
             take_line(&mut mux, id);
             assert_eq!(state_of(&mux, id), PanelState::Idle);
@@ -1696,7 +1720,7 @@ mod tests {
         assert!(!mux.worker_watched(id));
 
         let (tx, _rx) = oneshot::channel();
-        mux.begin_send_keys(id, "pasted", true, None, tx);
+        mux.begin_send_keys(id, "pasted", true, None, Submission::Work, tx);
         assert!(mux.worker_watched(id), "the paste armed it");
         take_line(&mut mux, id);
         assert!(!mux.worker_watched(id), "the taken paste's watch stayed");
@@ -1719,7 +1743,7 @@ mod tests {
         panel.state = PanelState::Working;
 
         let (tx, _rx) = oneshot::channel();
-        mux.begin_send_keys(id, "pasted", true, None, tx);
+        mux.begin_send_keys(id, "pasted", true, None, Submission::Work, tx);
         assert!(mux.worker_watched(id), "the paste armed it");
         let mode = Some(ReadPanelMode::SinceLastTurn);
         mux.queue_tasks(id, Vec::new(), mode, None, None);
@@ -1781,6 +1805,7 @@ mod tests {
             "pasted",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         let mut bare = send(&mut mux, id, "", true);
@@ -1812,6 +1837,7 @@ mod tests {
             "queued",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         take_line(&mut mux, id);
@@ -1839,6 +1865,7 @@ mod tests {
             "queued",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         take_line(&mut mux, id);
@@ -2032,6 +2059,7 @@ mod tests {
             "never",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         mux.poll_pending_submits();
@@ -2064,6 +2092,7 @@ mod tests {
             "pasted",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         let sends = owed(&mux, id);
@@ -2082,7 +2111,14 @@ mod tests {
         let mut mux = mux(&tmp);
         let id = hooked_panel(&mut mux);
         let (tx, mut rx) = oneshot::channel();
-        mux.begin_send_keys(id, "yes", true, Some(when(&["idle", "working"], None)), tx);
+        mux.begin_send_keys(
+            id,
+            "yes",
+            true,
+            Some(when(&["idle", "working"], None)),
+            Submission::Work,
+            tx,
+        );
 
         submitted(&mut mux, id, "p1", &[]);
         submitted(&mut mux, id, "p1", &[SendId::new()]);
@@ -2234,6 +2270,7 @@ mod tests {
             "first task",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         let sends = owed(&mux, id);
@@ -2621,7 +2658,14 @@ mod tests {
         mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Spawning;
         let (tx, mut rx) = oneshot::channel();
         let starting = when(&["spawning", "idle"], None);
-        mux.begin_send_keys(id, "instruction", true, Some(starting), tx);
+        mux.begin_send_keys(
+            id,
+            "instruction",
+            true,
+            Some(starting),
+            Submission::Work,
+            tx,
+        );
         mux.held_input_overdue();
         mux.poll_pending_submits();
         match rx.try_recv() {
@@ -2725,6 +2769,7 @@ mod tests {
             "pasted",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         show_menu(&mut mux, id);
@@ -2776,7 +2821,14 @@ mod tests {
         let panel = mux.panels.iter_mut().find(|p| p.id == id).unwrap();
         panel.state = PanelState::Spawning;
         let (tx, mut rx) = oneshot::channel();
-        mux.begin_send_keys(id, "held", true, Some(when(&["spawning"], None)), tx);
+        mux.begin_send_keys(
+            id,
+            "held",
+            true,
+            Some(when(&["spawning"], None)),
+            Submission::Work,
+            tx,
+        );
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert_eq!(mux.reported_state(id).unwrap().as_str(), "spawning");
 
@@ -2807,6 +2859,7 @@ mod tests {
             "pasted",
             true,
             Some(when(&["idle", "working"], None)),
+            Submission::Work,
             tx,
         );
         show_menu(&mut mux, id);
@@ -3153,9 +3206,23 @@ mod tests {
         bracket(&mut mux, gone);
         bracket(&mut mux, kept);
         let (tx, mut gone_rx) = oneshot::channel();
-        mux.begin_send_keys(gone, "a", true, Some(when(&["idle"], None)), tx);
+        mux.begin_send_keys(
+            gone,
+            "a",
+            true,
+            Some(when(&["idle"], None)),
+            Submission::Work,
+            tx,
+        );
         let (tx, mut kept_rx) = oneshot::channel();
-        mux.begin_send_keys(kept, "b", true, Some(when(&["idle"], None)), tx);
+        mux.begin_send_keys(
+            kept,
+            "b",
+            true,
+            Some(when(&["idle"], None)),
+            Submission::Work,
+            tx,
+        );
 
         Multiplexer::kill_panel(&mut mux, gone).unwrap();
         mux.poll_pending_submits();
@@ -3273,5 +3340,125 @@ mod tests {
         assert!(text.contains("❯ 2. beta"), "cursor option marked: {text:?}");
         assert!(text.contains("  1. alpha"));
         assert!(text.contains("select_option"));
+    }
+
+    /// `send_keys` with `args` to `panel`, decoded and run as a call on the
+    /// control socket is.
+    fn control_send_keys(
+        mux: &mut Multiplexer,
+        control: &mut crate::mcp::control_server::ControlServer,
+        panel: PanelId,
+        mut args: serde_json::Value,
+    ) -> oneshot::Receiver<ControlResponse> {
+        args["panel"] = panel.to_string().into();
+        let request = crate::mcp::protocol::ControlRequest::from_call("send_keys", &args).unwrap();
+        let (reply, answer) = oneshot::channel();
+        control
+            .queue_directly()
+            .send(crate::mcp::control_server::ControlJob {
+                request,
+                reply,
+                written: oneshot::channel().1,
+            })
+            .unwrap();
+        mux.drain_control(control);
+        answer
+    }
+
+    /// The submit hook of `id`'s last Enter, naming the marked `sends`, as
+    /// this machine's hook comes in: after that Enter is written.
+    fn submit_hook(mux: &mut Multiplexer, id: PanelId, prompt_id: &str, sends: &[SendId]) {
+        mux.enters_written(id);
+        let signal = crate::signal::LifecycleSignal::now(
+            mux.session.id,
+            id,
+            crate::signal::LifecycleKind::PromptSubmit {
+                prompt_id: Some(prompt_id.to_string()),
+                sends: sends.to_vec(),
+            },
+            serde_json::Value::Null,
+        )
+        .proven();
+        mux.ingest_signal(crate::signal::SignalEvent::Lifecycle(signal), None, None);
+    }
+
+    /// `text` sent with `watch` (absent when `None`) to an idle hooked worker,
+    /// submitted and stopped, as the gate's notices and `/clear` are: whether
+    /// its submit left the panel watched, and what main was handed once it
+    /// stopped.
+    async fn sent_and_stopped(text: &str, watch: Option<bool>) -> (bool, Vec<String>) {
+        let tmp = TempDir::new().unwrap();
+        let (mut mux, mut control) = mux_and_control(&tmp);
+        let id = hooked_worker(&mut mux);
+        let mut args = serde_json::json!({"text": text, "enter": true});
+        if let Some(watch) = watch {
+            args["watch"] = watch.into();
+        }
+        let mut answer = control_send_keys(&mut mux, &mut control, id, args);
+        let marked = owed(&mux, id);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(answer.try_recv(), Ok(ControlResponse::Ok), "{text}");
+        submit_hook(&mut mux, id, "p1", &marked);
+        assert_eq!(state_of(&mux, id), PanelState::Working, "{text}");
+        let watched = mux.worker_watched(id);
+        stopped(&mut mux, id, &marked);
+        let handed = mux.take_ready_round_deliveries();
+        mux.shutdown();
+        (watched, handed)
+    }
+
+    /// A send with `watch: false` arms no watch, whether its submit names it
+    /// (a marked notice) or not (`/clear`), so nothing reaches main when its
+    /// turn ends; without the option the same send arms one, as before.
+    #[tokio::test]
+    async fn a_send_with_watch_false_arms_no_watch_and_main_hears_nothing() {
+        for text in ["[gate task=7] recorded", "/clear"] {
+            let (watched, handed) = sent_and_stopped(text, Some(false)).await;
+            assert!(!watched, "{text}: watch:false armed a watch");
+            assert!(handed.is_empty(), "{text}: main was handed {handed:?}");
+
+            let (watched, handed) = sent_and_stopped(text, None).await;
+            assert!(watched, "{text}: the default armed no watch");
+            assert_eq!(handed.len(), 1, "{text}: main was handed {handed:?}");
+        }
+    }
+
+    /// A watch main armed stays through later `watch: false` sends: a
+    /// submitted `/clear`, and a notice the user takes, whose withdrawal
+    /// disarms only what it armed. It still hands main the panel's turn.
+    #[tokio::test]
+    async fn a_watch_main_armed_outlives_a_send_with_watch_false() {
+        use crate::mcp::ReadPanelMode;
+        let tmp = TempDir::new().unwrap();
+        let (mut mux, mut control) = mux_and_control(&tmp);
+        let id = hooked_worker(&mut mux);
+        let mode = Some(ReadPanelMode::SinceLastTurn);
+        mux.queue_tasks(id, Vec::new(), mode, None, None);
+        assert!(mux.worker_watched(id));
+        let unwatched =
+            |text: &str| serde_json::json!({"text": text, "enter": true, "watch": false});
+
+        let _clear = control_send_keys(&mut mux, &mut control, id, unwatched("/clear"));
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        submit_hook(&mut mux, id, "p1", &[]);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        assert!(
+            mux.worker_watched(id),
+            "the submitted send dropped main's watch"
+        );
+
+        let _taken = control_send_keys(&mut mux, &mut control, id, unwatched("[gate task=8] note"));
+        take_line(&mut mux, id);
+        assert!(
+            mux.worker_watched(id),
+            "the taken send dropped main's watch"
+        );
+        assert_eq!(mux.watches[0].read_mode, ReadPanelMode::SinceLastTurn);
+
+        stopped(&mut mux, id, &[]);
+        assert_eq!(mux.take_ready_round_deliveries().len(), 1);
+        mux.shutdown();
     }
 }

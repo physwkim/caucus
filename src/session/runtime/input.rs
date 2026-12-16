@@ -174,15 +174,20 @@ pub(super) struct PastedTurn {
     pub(super) mark: crate::agent::manifest::TurnMark,
 }
 
-/// What a submitted line is, for [`Multiplexer::open_turn`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a submitted line is, for [`Multiplexer::open_turn`]. Declared in
+/// rank: a turn that several sends opened together is the highest of them
+/// ([`SendBook::enter`](super::sends::SendBook::enter)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Submission {
-    /// Work for the panel: a prompt, an answer, a hand-typed line.
-    Work,
     /// A task envelope (`docs/design.md` §13.7) to a panel holding a task
     /// not settled: the turn's result comes back as that task, not as the
     /// panel's screen.
     TaskEnvelope,
+    /// Work its sender asked caucus not to watch (`send_keys` with
+    /// `watch: false`): main hears nothing of the turn it opens.
+    Unwatched,
+    /// Work for the panel: a prompt, an answer, a hand-typed line.
+    Work,
 }
 
 impl Multiplexer {
@@ -475,9 +480,9 @@ impl Multiplexer {
 
         // Whether a send claude submitted runs next, queued behind the turn
         // that just ended, making this *not* the panel's return to idle.
-        let queued_prompt_pending = self
-            .sends
-            .take_reported(signal.panel_id, &signal.sends_taken);
+        let queued_prompt_pending =
+            self.sends
+                .take_reported(signal.panel_id, &signal.sends_taken, signal.entered);
 
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == signal.panel_id) else {
             // An unknown panel's reply sender (if any) drops here — allow.
@@ -677,11 +682,14 @@ impl Multiplexer {
     /// settled ([`Multiplexer::hook_came`]). Its sends are submitted, and
     /// the turn opens as theirs (again, if a Stop closed it before their
     /// `\r`); a submit with none caucus knows is someone else's prompt, the
-    /// user's line holding a send's paste they took included. Under a
-    /// `prompt_id` new to a running turn, that turn ended without a Stop,
-    /// interrupted, so its capture closes. A submit consumes no send: claude
-    /// submits a prompt it queues at once, before it runs it, so only its
-    /// Stop's transcript says a send was taken
+    /// user's line holding a send's paste they took included, unless it
+    /// names none at all and a send with no marker was entered before it
+    /// fired: then it is that send's
+    /// ([`sends::SendBook::take_unmarked`](super::sends::SendBook::take_unmarked)).
+    /// Under a `prompt_id` new to a running turn, that turn ended without a
+    /// Stop, interrupted, so its capture closes. A submit consumes no marked
+    /// send: claude submits a prompt it queues at once, before it runs it, so
+    /// only its Stop's transcript says a send was taken
     /// ([`sends::SendBook::take_reported`](super::sends::SendBook::take_reported)).
     pub(super) fn handle_prompt_submit(
         &mut self,
@@ -722,7 +730,11 @@ impl Multiplexer {
             }
             Some(_) => {}
             None => {
-                self.open_turn(panel_id, Submission::Work);
+                let unmarked = sends
+                    .is_empty()
+                    .then(|| self.sends.take_unmarked(panel_id, entered))
+                    .flatten();
+                self.open_turn(panel_id, unmarked.unwrap_or(Submission::Work));
             }
         }
     }
@@ -1096,10 +1108,10 @@ impl Multiplexer {
             Submission::TaskEnvelope => {
                 self.task_turns.insert(panel_id);
             }
-            Submission::Work if opened => {
+            Submission::Work | Submission::Unwatched if opened => {
                 self.task_turns.remove(&panel_id);
             }
-            Submission::Work => {}
+            Submission::Work | Submission::Unwatched => {}
         }
         // This is the only `Idle -> Working` path, so it is where a delivered
         // prompt becomes a fact — the timeline's `PromptDelivered` is written
@@ -1110,10 +1122,11 @@ impl Multiplexer {
         // Same reason this is the arming point: a worker that has been given
         // work is watched from here on, so its result reaches main whether or
         // not main registered a round, and the watch re-arms on every later
-        // prompt ([`Multiplexer::arm_worker_watch`]). A task envelope is the
+        // prompt ([`Multiplexer::arm_worker_watch`]). A task envelope is an
         // exception: its result comes back as the task (`docs/design.md`
         // §13.7), and the turn's screen delivered as well would report the
-        // same work twice.
+        // same work twice. Unwatched work is the other: its sender asked that
+        // main not be told.
         Opened {
             working: opened,
             watch: (kind == Submission::Work)

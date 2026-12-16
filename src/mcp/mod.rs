@@ -241,6 +241,14 @@ pub fn tool_catalogue() -> Vec<ToolDef> {
                     "if_role": {
                         "type": "string",
                         "description": "Write only if the panel has this role."
+                    },
+                    "watch": {
+                        "type": "boolean",
+                        "description": "Watch the panel for the turn this opens, so its \
+                                        result reaches you when it ends. false types \
+                                        without arming a watch; a watch the panel already \
+                                        has stays.",
+                        "default": true
                     }
                 },
                 "required": ["panel", "text"]
