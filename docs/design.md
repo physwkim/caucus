@@ -164,7 +164,8 @@ push한다. 라운드라는 묶음도, 파일 안건도, `response-*.md` 수집�
      broadcast(panels=[<worker-1>,<worker-2>,<worker-3>], text="<공통 안건>", enter=true)
      (패널별로 다른 sub-task면 send_keys를 패널마다)
    caucus가 프롬프트를 전달한 sub-panel은 **그 순간 자동으로 감시 대상**이 된다
-   (`arm_worker_watch`) — 등록 단계가 없다. 워커 하나에 옵션이나 후속 task 큐가
+   (`arm_worker_watch`) — 등록 단계가 없다. `send_keys`에 `watch: false`를 준 send만
+   예외다(§10.3). 워커 하나에 옵션이나 후속 task 큐가
    필요할 때만 queue_tasks를 덧붙인다:
      queue_tasks(panel=<worker>, tasks=[후속 task,...])                    — 아래 **백로그**
      queue_tasks(panel=<worker>, selection_hints={prefer:[...],avoid:[...]}) — 아래 **선택 힌트**
@@ -1988,6 +1989,26 @@ caucus가 종료하면 `failed`로 답한다.
     "role":"bl-main"}}
 ```
 
+**watch 없는 `send_keys`.** `watch`(불리언, 기본 `true`)를 `false`로 주면 그 send가 여는
+턴은 watch를 무장하지 않아, 턴이 끝나도 main에 아무것도 가지 않는다. 그 턴을 도는 패널은 main을
+stranded로 만들지도 않는다(§13.7). 에이전트 lane에
+`/clear`나 알림을 치는 게이트 같은 클라이언트를 위한 것이다. 패널에 이미 있는 watch(앞선
+프롬프트나 `queue_tasks`로 main이 둔 것)는 그대로 남는다. 불리언이 아닌 값은 거부한다.
+send의 종류(`Submission::Unwatched`)는 그 send가 여는 턴마다 따라간다. marker가 있는 send는
+submit hook이 marker로 이름 대고, marker가 없는 send(`/clear` 같은 slash 명령, `!` 줄)는
+Enter의 입력 offset으로 찾는다: send를 이름 대지 않는 submit은, 그 hook이 불리기 전에 마지막으로
+쓰인 Enter가 marker 없는 send의 것일 때만 그 send의 것이다. 그 뒤에 다른 줄(사용자의 줄 포함)이
+들어갔거나 offset을 모르면 전처럼 Work 턴이다. 그 기록은 Enter 뒤에 불린 그 claude의 첫
+hook(submit, Stop, lifecycle)이 끝낸다 — caucus가 낸 local command를 끝내는 규칙과 같고, 같은
+곳(`hook_came`, `SendBook::hook`)이 한다. 그래서 hook을 내지 않는 줄(`/model`)의 기록도 나중 줄의
+submit이 가져가지 못한다. 메뉴에 쓴 답은 submit hook이 없으니 기록하지 않는다.
+
+```
+→ {"id":"g2","method":"send_keys","params":{"panel":"<id>","text":"/clear","enter":true,
+    "watch":false}}
+← {"id":"g2","result":{"type":"ok"}}
+```
+
 `subscribe_events`(params 없음)만 연결을 유지한다. MCP 툴이 아니라 제어 소켓에서만
 부를 수 있다. reply의 `panels`는 `list_panels` 행, `seq`는 그 행이 반영한 마지막
 이벤트 번호이고, 이후 `seq`가 그보다 큰 이벤트가 한 줄씩 온다. `session_id`는 이 세션의
@@ -2632,8 +2653,8 @@ problem"으로 보여 주므로, 보고는 main의 턴이 끝나 idle이 된 뒤
 Task를 `task(s) still running`으로 함께 보여 준다. Task envelope이 열었거나 돌던 중에 들어간 턴을 도는
 패널은 main을 stranded로 만들지 않는다(§7.6의 nudge 대상에서 빠진다): 그 일은 caucus가 준 것이다. 판정은
 턴이 어디서 왔는지로 하고 Task의 지금 상태로 하지 않는다 — Task를 completed로 보고하고 턴이 끝날 때까지 몇
-초 더 쓰는 패널은 그 턴을 마무리하는 중이다. 턴이 열리는 단 한 곳(`open_turn`)이 그것을 적는다
-(`task_turns`).
+초 더 쓰는 패널은 그 턴을 마무리하는 중이다. `watch: false`인 send(§10.3)가 열거나 들어간 턴도 같다. 턴이
+열리는 단 한 곳(`open_turn`)이 그것을 적는다(`unwatched_turns`).
 
 **main의 MCP 도구.** `delegate(panel, text)`, `task_reply(task, text)`, `task_cancel(task)`,
 `task_get(task)`, `task_list(state?, panel?)`. `decode_tool`이 각각을 A2A 호출(SendMessage, SendMessage

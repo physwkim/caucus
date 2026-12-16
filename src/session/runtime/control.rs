@@ -1,3 +1,4 @@
+use super::input::Submission;
 use super::*;
 use crate::mcp::control_server::{ControlJob, ControlServer};
 use crate::mcp::protocol::{ControlRequest, ControlResponse, Placement};
@@ -175,7 +176,15 @@ impl Multiplexer {
                     text,
                     enter,
                     condition,
-                } => self.begin_send_keys(panel, &text, enter, condition, reply),
+                    watch,
+                } => {
+                    let kind = if watch {
+                        Submission::Work
+                    } else {
+                        Submission::Unwatched
+                    };
+                    self.begin_send_keys(panel, &text, enter, condition, kind, reply)
+                }
                 ControlRequest::SendKey { panel, key } => self.begin_send_key(panel, &key, reply),
                 ControlRequest::Broadcast {
                     panels,
@@ -230,6 +239,7 @@ mod tests {
                 text: "hi".into(),
                 enter: true,
                 condition: None,
+                watch: true,
             },
             ControlRequest::SendKey {
                 panel: ghost,
@@ -310,6 +320,7 @@ mod tests {
                 states: Some(vec!["idle".into()]),
                 role: None,
             }),
+            watch: true,
         };
         assert!(matches!(
             mux.execute_control(request.clone()),

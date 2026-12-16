@@ -1523,12 +1523,14 @@ impl Multiplexer {
     /// Nothing owes main that panel's result, so without this main sits idle
     /// indefinitely. A `Spawning` panel is not busy: it runs nothing caucus
     /// did not hand it, and a task sent while it boots turns it `Working`.
-    /// A turn a task envelope opened or joined (`task_turns`) was handed to
-    /// the panel, and stays so until it ends, whatever its task's state.
+    /// A turn a task envelope or an unwatched send opened or joined
+    /// (`unwatched_turns`) was handed to the panel, and stays so until it
+    /// ends, whatever its task's state: its result comes back as the task,
+    /// or its sender asked that main not be told.
     ///
     /// Stranded ⟺ main exists and is `Idle`, `watches` is empty (a
     /// pending round *is* a wake path), and ≥1 non-main panel is
-    /// `Working` on a turn no task envelope is in. Fires only while stranded,
+    /// `Working` on a turn no task envelope or unwatched send is in. Fires only while stranded,
     /// the shared deliverability gate is open (`Multiplexer::main_deliverable`), and at
     /// least `STRANDED_NUDGE_COOLDOWN` has passed since the last nudge. The
     /// `main_stranded_last_nudge` latch is cleared the instant main is no longer
@@ -1545,7 +1547,7 @@ impl Multiplexer {
                 .filter(|p| {
                     p.id != main_id
                         && p.state() == PanelState::Working
-                        && !self.task_turns.contains(&p.id)
+                        && !self.unwatched_turns.contains(&p.id)
                 })
                 .map(|p| p.id)
                 .collect()
