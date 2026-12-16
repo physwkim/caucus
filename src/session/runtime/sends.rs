@@ -1,7 +1,7 @@
 //! The sends caucus pasted to claude panels, each known by the marker line
 //! its text ends with (`docs/design.md` §7.11).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use super::input::Submission;
 use crate::session::id::{PanelId, SendId};
@@ -38,14 +38,13 @@ struct Unmarked {
 /// ([`SendBook::lost_turn`]), or by the user taking its line before its
 /// Enter ([`SendBook::dropped`]).
 ///
-/// Beside them, in the order written, the unmarked sends entered whose
-/// submit has not come: a submit naming no send takes the oldest one
-/// entered before it fired ([`SendBook::take_unmarked`]), and a Stop that
-/// fired after one's Enter ends it, since its submit would have come first.
+/// Beside them, the unmarked sends entered that no hook of the panel's
+/// claude has fired after: the first that does settles one, as it ends a
+/// local command ([`SendBook::hook`]).
 #[derive(Default)]
 pub(super) struct SendBook {
     marked: HashMap<PanelId, Vec<Record>>,
-    unmarked: HashMap<PanelId, VecDeque<Unmarked>>,
+    unmarked: HashMap<PanelId, Vec<Unmarked>>,
 }
 
 impl SendBook {
@@ -80,45 +79,28 @@ impl SendBook {
         self.unmarked
             .entry(panel)
             .or_default()
-            .push_back(Unmarked { kind, end });
+            .push(Unmarked { kind, end });
     }
 
-    /// The kind of the unmarked send a submit on `panel` that names no send
-    /// took: the oldest one entered before the hook fired, `entered` the
-    /// input offset past the last Enter then. `None`, when there is none or
-    /// `entered` is not known, makes the submit someone else's.
-    pub(super) fn take_unmarked(
-        &mut self,
-        panel: PanelId,
-        entered: Option<u64>,
-    ) -> Option<Submission> {
+    /// A hook of `panel`'s claude fired once its input up to `entered` was
+    /// written: it settles the unmarked sends entered before it. Returns the
+    /// kind of the one whose Enter was the last written, which is the line a
+    /// submit naming no send submitted; any later line, the user's own
+    /// included, is not that send's. An unknown `entered` settles none.
+    pub(super) fn hook(&mut self, panel: PanelId, entered: Option<u64>) -> Option<Submission> {
         let entered = entered?;
-        let queue = self.unmarked.get_mut(&panel)?;
-        if queue.front()?.end > entered {
-            return None;
-        }
-        let taken = queue.pop_front()?;
-        if queue.is_empty() {
+        let sends = self.unmarked.get_mut(&panel)?;
+        let last = sends.iter().find(|u| u.end == entered).map(|u| u.kind);
+        sends.retain(|u| u.end > entered);
+        if sends.is_empty() {
             self.unmarked.remove(&panel);
         }
-        Some(taken.kind)
+        last
     }
 
     /// Drop the sends of `panel` a Stop reports claude took (`taken`), and
     /// say whether one submitted is left: claude runs it as a turn to come.
-    /// The unmarked sends entered before the Stop fired (`entered`) go too.
-    pub(super) fn take_reported(
-        &mut self,
-        panel: PanelId,
-        taken: &[SendId],
-        entered: Option<u64>,
-    ) -> bool {
-        if let (Some(entered), Some(queue)) = (entered, self.unmarked.get_mut(&panel)) {
-            queue.retain(|u| u.end > entered);
-            if queue.is_empty() {
-                self.unmarked.remove(&panel);
-            }
-        }
+    pub(super) fn take_reported(&mut self, panel: PanelId, taken: &[SendId]) -> bool {
         let Some(records) = self.marked.get_mut(&panel) else {
             return false;
         };
@@ -178,32 +160,30 @@ mod tests {
     use super::*;
     use Submission::{TaskEnvelope, Unwatched, Work};
 
-    /// A submit naming no send is the oldest unmarked send's whose Enter
-    /// came before it fired, in turn; one that fired before every Enter, or
-    /// at no known offset, is no send's.
+    /// A hook is an unmarked send's when that send's Enter is the last
+    /// written before it fired, and settles every one entered before it;
+    /// one that fired before an Enter, or at no known offset, leaves it.
     #[test]
-    fn a_submit_naming_no_send_takes_the_oldest_unmarked_send_entered_before_it() {
+    fn a_hook_is_the_unmarked_send_entered_last_before_it_and_settles_the_rest() {
         let (mut book, panel) = (SendBook::default(), PanelId::new());
-        book.unmarked(panel, Unwatched, 10);
-        book.unmarked(panel, Work, 20);
-        assert_eq!(book.take_unmarked(panel, None), None);
-        assert_eq!(book.take_unmarked(panel, Some(9)), None);
-        assert_eq!(book.take_unmarked(panel, Some(20)), Some(Unwatched));
-        assert_eq!(book.take_unmarked(panel, Some(20)), Some(Work));
-        assert_eq!(book.take_unmarked(panel, Some(30)), None);
+        book.unmarked(panel, Work, 10);
+        book.unmarked(panel, Unwatched, 20);
+        assert_eq!(book.hook(panel, None), None);
+        assert_eq!(book.hook(panel, Some(9)), None);
+        assert_eq!(book.hook(panel, Some(20)), Some(Unwatched));
+        assert_eq!(book.hook(panel, Some(10)), None);
+        assert_eq!(book.hook(panel, Some(20)), None);
     }
 
-    /// A Stop that fired after an unmarked send's Enter ends it; one entered
-    /// after the Stop, or a Stop at no known offset, leaves it.
+    /// An unmarked send whose line fired no hook is not the send of a line
+    /// entered after it: the hook of that line settles it.
     #[test]
-    fn a_stop_ends_the_unmarked_sends_entered_before_it() {
+    fn a_later_lines_hook_settles_an_unmarked_send_it_is_not() {
         let (mut book, panel) = (SendBook::default(), PanelId::new());
         book.unmarked(panel, Unwatched, 10);
+        assert_eq!(book.hook(panel, Some(13)), None);
         book.unmarked(panel, Unwatched, 20);
-        assert!(!book.take_reported(panel, &[], Some(15)));
-        book.take_reported(panel, &[], None);
-        assert_eq!(book.take_unmarked(panel, Some(20)), Some(Unwatched));
-        assert_eq!(book.take_unmarked(panel, Some(99)), None);
+        assert_eq!(book.hook(panel, Some(20)), Some(Unwatched));
     }
 
     /// Sends one submit names open its turn as the highest of their kinds.

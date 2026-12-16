@@ -825,9 +825,21 @@ impl Multiplexer {
     /// ([`crate::signal::TurnSignal::entered`]): its lane learns whether the
     /// claude is past a local command caucus submitted before the hook
     /// fired, and which owed paste another key submitted ([`Event::Hook`]).
+    /// By the same rule it settles the unmarked sends entered before it
+    /// fired, and returns the kind of the one entered last, whose line a
+    /// submit naming no send submitted ([`sends::SendBook::hook`](super::sends::SendBook::hook)).
     /// Only a Hook-mode panel's hooks reach it.
-    pub(super) fn hook_came(&mut self, panel: PanelId, submitted: &[SendId], entered: Option<u64>) {
-        if self.hook_mode(panel) && self.lanes.contains_key(&panel) {
+    pub(super) fn hook_came(
+        &mut self,
+        panel: PanelId,
+        submitted: &[SendId],
+        entered: Option<u64>,
+    ) -> Option<Submission> {
+        if !self.hook_mode(panel) {
+            return None;
+        }
+        let unmarked = self.sends.hook(panel, entered);
+        if self.lanes.contains_key(&panel) {
             self.feed(
                 panel,
                 Event::Hook {
@@ -836,6 +848,7 @@ impl Multiplexer {
                 },
             );
         }
+        unmarked
     }
 }
 
@@ -3507,6 +3520,29 @@ mod tests {
             mux.main_stranded_last_nudge.is_some(),
             "the loose panel strands main"
         );
+        mux.shutdown();
+    }
+
+    /// A `watch: false` send whose line fires no hook (`/model`) is not the
+    /// send of a line after it: the user's own prompt after it is watched.
+    #[tokio::test]
+    async fn a_line_after_an_unwatched_send_that_fired_no_hook_is_watched() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let tmp = TempDir::new().unwrap();
+        let (mut mux, mut control) = mux_and_control(&tmp);
+        let id = hooked_worker(&mut mux);
+        let model = serde_json::json!({"text": "/model", "enter": true, "watch": false});
+        let mut answer = control_send_keys(&mut mux, &mut control, id, model);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        assert_eq!(answer.try_recv(), Ok(ControlResponse::Ok));
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+
+        user_types(&mut mux, id);
+        mux.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        submit_hook(&mut mux, id, "p1", &[]);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        assert!(mux.worker_watched(id), "the user's prompt opened unwatched");
         mux.shutdown();
     }
 }

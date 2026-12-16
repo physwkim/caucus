@@ -480,9 +480,9 @@ impl Multiplexer {
 
         // Whether a send claude submitted runs next, queued behind the turn
         // that just ended, making this *not* the panel's return to idle.
-        let queued_prompt_pending =
-            self.sends
-                .take_reported(signal.panel_id, &signal.sends_taken, signal.entered);
+        let queued_prompt_pending = self
+            .sends
+            .take_reported(signal.panel_id, &signal.sends_taken);
 
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == signal.panel_id) else {
             // An unknown panel's reply sender (if any) drops here — allow.
@@ -683,9 +683,9 @@ impl Multiplexer {
     /// the turn opens as theirs (again, if a Stop closed it before their
     /// `\r`); a submit with none caucus knows is someone else's prompt, the
     /// user's line holding a send's paste they took included, unless it
-    /// names none at all and a send with no marker was entered before it
-    /// fired: then it is that send's
-    /// ([`sends::SendBook::take_unmarked`](super::sends::SendBook::take_unmarked)).
+    /// names none at all and the last Enter written before it fired was a
+    /// send's with no marker: then it is that send's
+    /// ([`Multiplexer::hook_came`]).
     /// Under a `prompt_id` new to a running turn, that turn ended without a
     /// Stop, interrupted, so its capture closes. A submit consumes no marked
     /// send: claude submits a prompt it queues at once, before it runs it, so
@@ -709,7 +709,7 @@ impl Multiplexer {
         if !self.hook_mode(panel_id) {
             return;
         }
-        self.hook_came(panel_id, sends, entered);
+        let unmarked = self.hook_came(panel_id, sends, entered);
         let sent = self.sends.enter(panel_id, sends);
         let prior = self.hooked_turns.remove(&panel_id);
         let interrupted = working
@@ -730,11 +730,8 @@ impl Multiplexer {
             }
             Some(_) => {}
             None => {
-                let unmarked = sends
-                    .is_empty()
-                    .then(|| self.sends.take_unmarked(panel_id, entered))
-                    .flatten();
-                self.open_turn(panel_id, unmarked.unwrap_or(Submission::Work));
+                let kind = unmarked.filter(|_| sends.is_empty());
+                self.open_turn(panel_id, kind.unwrap_or(Submission::Work));
             }
         }
     }

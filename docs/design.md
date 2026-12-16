@@ -1996,11 +1996,12 @@ stranded로 만들지도 않는다(§13.7). 에이전트 lane에
 프롬프트나 `queue_tasks`로 main이 둔 것)는 그대로 남는다. 불리언이 아닌 값은 거부한다.
 send의 종류(`Submission::Unwatched`)는 그 send가 여는 턴마다 따라간다. marker가 있는 send는
 submit hook이 marker로 이름 대고, marker가 없는 send(`/clear` 같은 slash 명령, `!` 줄)는
-Enter의 입력 offset으로 찾는다: send를 이름 대지 않는 submit은, 그 hook이 불리기 전에
-Enter가 쓰인 marker 없는 send 중 가장 오래된 것의 것이다(`SendBook::take_unmarked`).
-그런 send가 없거나 offset을 모르면 전처럼 사용자의 Work 턴이다. 그 Enter 뒤에 불린 Stop은
-아직 남은 그 기록을 지운다 — 그 send의 submit이 있었다면 Stop보다 먼저 왔다. 메뉴에 쓴 답은
-submit hook이 없으니 기록하지 않는다.
+Enter의 입력 offset으로 찾는다: send를 이름 대지 않는 submit은, 그 hook이 불리기 전에 마지막으로
+쓰인 Enter가 marker 없는 send의 것일 때만 그 send의 것이다. 그 뒤에 다른 줄(사용자의 줄 포함)이
+들어갔거나 offset을 모르면 전처럼 Work 턴이다. 그 기록은 Enter 뒤에 불린 그 claude의 첫
+hook(submit, Stop, lifecycle)이 끝낸다 — caucus가 낸 local command를 끝내는 규칙과 같고, 같은
+곳(`hook_came`, `SendBook::hook`)이 한다. 그래서 hook을 내지 않는 줄(`/model`)의 기록도 나중 줄의
+submit이 가져가지 못한다. 메뉴에 쓴 답은 submit hook이 없으니 기록하지 않는다.
 
 ```
 → {"id":"g2","method":"send_keys","params":{"panel":"<id>","text":"/clear","enter":true,
