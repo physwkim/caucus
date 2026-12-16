@@ -1990,7 +1990,8 @@ caucus가 종료하면 `failed`로 답한다.
 ```
 
 **watch 없는 `send_keys`.** `watch`(불리언, 기본 `true`)를 `false`로 주면 그 send가 여는
-턴은 watch를 무장하지 않아, 턴이 끝나도 main에 아무것도 가지 않는다. 에이전트 lane에
+턴은 watch를 무장하지 않아, 턴이 끝나도 main에 아무것도 가지 않는다. 그 턴을 도는 패널은 main을
+stranded로 만들지도 않는다(§13.7). 에이전트 lane에
 `/clear`나 알림을 치는 게이트 같은 클라이언트를 위한 것이다. 패널에 이미 있는 watch(앞선
 프롬프트나 `queue_tasks`로 main이 둔 것)는 그대로 남는다. 불리언이 아닌 값은 거부한다.
 send의 종류(`Submission::Unwatched`)는 그 send가 여는 턴마다 따라간다. marker가 있는 send는
@@ -2651,8 +2652,8 @@ problem"으로 보여 주므로, 보고는 main의 턴이 끝나 idle이 된 뒤
 Task를 `task(s) still running`으로 함께 보여 준다. Task envelope이 열었거나 돌던 중에 들어간 턴을 도는
 패널은 main을 stranded로 만들지 않는다(§7.6의 nudge 대상에서 빠진다): 그 일은 caucus가 준 것이다. 판정은
 턴이 어디서 왔는지로 하고 Task의 지금 상태로 하지 않는다 — Task를 completed로 보고하고 턴이 끝날 때까지 몇
-초 더 쓰는 패널은 그 턴을 마무리하는 중이다. 턴이 열리는 단 한 곳(`open_turn`)이 그것을 적는다
-(`task_turns`).
+초 더 쓰는 패널은 그 턴을 마무리하는 중이다. `watch: false`인 send(§10.3)가 열거나 들어간 턴도 같다. 턴이
+열리는 단 한 곳(`open_turn`)이 그것을 적는다(`unwatched_turns`).
 
 **main의 MCP 도구.** `delegate(panel, text)`, `task_reply(task, text)`, `task_cancel(task)`,
 `task_get(task)`, `task_list(state?, panel?)`. `decode_tool`이 각각을 A2A 호출(SendMessage, SendMessage

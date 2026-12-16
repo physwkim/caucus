@@ -1105,13 +1105,13 @@ impl Multiplexer {
                 .insert(panel_id, LostTurnProbe::new(generation, now, screen));
         }
         match kind {
-            Submission::TaskEnvelope => {
-                self.task_turns.insert(panel_id);
+            Submission::TaskEnvelope | Submission::Unwatched => {
+                self.unwatched_turns.insert(panel_id);
             }
-            Submission::Work | Submission::Unwatched if opened => {
-                self.task_turns.remove(&panel_id);
+            Submission::Work if opened => {
+                self.unwatched_turns.remove(&panel_id);
             }
-            Submission::Work | Submission::Unwatched => {}
+            Submission::Work => {}
         }
         // This is the only `Idle -> Working` path, so it is where a delivered
         // prompt becomes a fact — the timeline's `PromptDelivered` is written

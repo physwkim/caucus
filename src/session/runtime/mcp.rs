@@ -3461,4 +3461,52 @@ mod tests {
         assert_eq!(mux.take_ready_round_deliveries().len(), 1);
         mux.shutdown();
     }
+
+    /// A panel on a turn an unwatched send opened or joined was handed that
+    /// work, so main idle beside it is not stranded, a task envelope taken
+    /// with the send included; one working on its own is.
+    #[tokio::test]
+    async fn a_turn_holding_an_unwatched_send_does_not_strand_main() {
+        let tmp = TempDir::new().unwrap();
+        let (mut mux, mut control) = mux_and_control(&tmp);
+        let id = hooked_worker(&mut mux);
+        let main = mux.main_panel_id.unwrap();
+        input_up(&mut mux, main);
+        let unwatched =
+            serde_json::json!({"text": "[gate task=9] note", "enter": true, "watch": false});
+        let _sent = control_send_keys(&mut mux, &mut control, id, unwatched);
+        let sent = owed(&mux, id);
+        enters_due(&mut mux);
+        mux.poll_pending_submits();
+        submit_hook(&mut mux, id, "p1", &sent);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        assert!(!mux.worker_watched(id));
+        mux.poll_stranded_main();
+        assert!(
+            mux.main_stranded_last_nudge.is_none(),
+            "an unwatched send strands main"
+        );
+        stopped(&mut mux, id, &sent);
+        assert_eq!(state_of(&mux, id), PanelState::Idle);
+
+        let task = entered(&mut mux, id, "[task 1] do it", Submission::TaskEnvelope);
+        let note = entered(&mut mux, id, "[gate task=9] note", Submission::Unwatched);
+        mux.panels.iter_mut().find(|p| p.id == id).unwrap().state = PanelState::Idle;
+        submitted(&mut mux, id, "p2", &[task, note]);
+        assert_eq!(state_of(&mux, id), PanelState::Working);
+        mux.poll_stranded_main();
+        assert!(
+            mux.main_stranded_last_nudge.is_none(),
+            "a task taken with it strands main"
+        );
+
+        let loose = agent_panel(&mut mux);
+        mux.panels.iter_mut().find(|p| p.id == loose).unwrap().state = PanelState::Working;
+        mux.poll_stranded_main();
+        assert!(
+            mux.main_stranded_last_nudge.is_some(),
+            "the loose panel strands main"
+        );
+        mux.shutdown();
+    }
 }
