@@ -231,7 +231,8 @@ impl Multiplexer {
     /// settled here whatever comes of it: a started panel's waits on its
     /// host's answer ([`Self::settle_host_spawn`]), and one that failed
     /// before reaching its host keeps the lane it carried on, as one undone
-    /// after does ([`Self::keep_lane`]).
+    /// after does ([`Self::keep_lane`]). The caller persists: a restore poll
+    /// holds the other waiting lanes outside the record until it ends.
     fn spawn_panel_inner(
         &mut self,
         opts: SpawnPanelOpts<'_>,
@@ -244,9 +245,7 @@ impl Multiplexer {
                 Ok(panel)
             }
             (Err(err), Some(on)) => {
-                if self.keep_lane(on.kind) {
-                    self.persist_record();
-                }
+                self.keep_lane(on.kind);
                 Err(err)
             }
             (started, None) => started,
@@ -677,6 +676,7 @@ impl Multiplexer {
                 // surface the spawn failure.
                 self.retire_worktree(&orphan);
                 self.close_tasks_of(panel_id, "could not be restarted");
+                self.persist_record();
                 return Err(err);
             }
         };
