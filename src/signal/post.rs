@@ -927,31 +927,20 @@ mod tests {
     #[test]
     fn a_claude_names_the_claude_it_was_started_from() {
         let born = |parent: Option<&str>| {
-            let mut cmd = std::process::Command::new("sleep");
-            cmd.arg("30").env_remove("CLAUDE_PID");
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", READY]).env_remove("CLAUDE_PID");
             if let Some(parent) = parent {
                 cmd.env("CLAUDE_PID", parent);
             }
-            cmd.spawn().unwrap()
+            running(&mut cmd)
         };
         let mut nested = born(Some("4242"));
         let mut own = born(None);
-        let mut itself = std::process::Command::new("/bin/sh")
-            .args(["-c", "CLAUDE_PID=$$ exec sleep 30"])
-            .env_remove("CLAUDE_PID")
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !birth_env(itself.id()).is_some_and(|env| {
-            env.split(|&b| b == 0)
-                .any(|var| var.starts_with(b"CLAUDE_PID="))
-        }) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "sh never became sleep"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let mut itself = running(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("CLAUDE_PID=$$ exec /bin/sh -c '{READY}'")])
+                .env_remove("CLAUDE_PID"),
+        );
         let started_by = [&nested, &own, &itself].map(|child| claude_of(child.id()).started_by);
         for child in [&mut nested, &mut own, &mut itself] {
             child.kill().unwrap();
@@ -968,15 +957,36 @@ mod tests {
         assert_eq!(claude_of(u32::MAX).started_by, None, "no such process");
     }
 
+    /// A shell that says so once it runs, then waits on its stdin.
+    const READY: &str = "echo ready; read line";
+
+    /// `cmd`, running [`READY`] as its last program, once it has said so.
+    /// A spawn returns before the child's exec is done, while its birth
+    /// environment still reads as this process's or as none.
+    fn running(cmd: &mut std::process::Command) -> std::process::Child {
+        use std::io::BufRead;
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        child
+    }
+
     /// An empty birth environment proves nothing about where a claude came
     /// from.
     #[test]
     fn an_empty_birth_environment_is_no_evidence() {
-        let mut bare = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .env_clear()
-            .spawn()
-            .unwrap();
+        let mut bare = running(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", READY])
+                .env_clear(),
+        );
         let env = birth_env(bare.id());
         let started_by = claude_of(bare.id()).started_by;
         bare.kill().unwrap();

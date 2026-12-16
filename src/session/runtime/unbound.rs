@@ -1195,7 +1195,7 @@ mod tests {
             "claude",
             format!(
                 "echo $$ > '{own}'\n\
-                 CLAUDE_PID=$$ sh -c 'echo $$ > \"$0\"; exec sleep 600' '{nested}' &\n\
+                 CLAUDE_PID=$$ sh -c 'echo $$ > \"$0\"; sleep 600 & wait' '{nested}' &\n\
                  wait\n",
                 own = own_pid.display(),
                 nested = nested_pid.display(),
