@@ -5,7 +5,13 @@ All notable changes to caucus are recorded here. The format follows
 CLI, MCP tool surface, and keybindings may still shift between minor
 versions.
 
-## [Unreleased]
+## [0.14.1] — 2026-12-17
+
+A client that types into a panel can now leave main out of it: `send_keys`
+with `"watch": false` types without arming a watch, so a gate's `/clear` and
+notices into its agent lanes no longer prompt main when the turns they open
+end, and main is not nudged about those panels as stranded. A watch main
+armed on the panel stays.
 
 ### Added
 
