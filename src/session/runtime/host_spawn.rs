@@ -321,6 +321,45 @@ mod tests {
         mux.shutdown();
     }
 
+    /// A sub-host spawn that fails before reaching its host keeps the lane it
+    /// carried on and writes no session record: its caller writes it, once
+    /// every lane it holds aside (a restore poll's waiting ones) is back.
+    #[tokio::test]
+    async fn a_spawn_failing_before_its_host_leaves_the_record_to_its_caller() {
+        let tmp = TempDir::new().unwrap();
+        let mut mux = mux(&tmp);
+        let (id, record) = live_lane(&mut mux);
+        mux.take_panel(id).unwrap();
+        let file = mux
+            .session
+            .root_dir
+            .join(crate::session::record::SESSION_RECORD_FILE);
+        std::fs::remove_file(&file).unwrap();
+
+        let on = OnHost {
+            name: "nowhere".into(),
+            kind: SpawnKind::Restore(Box::new(record.clone())),
+        };
+        let spawned = mux.spawn_panel_resume(
+            "reviewer",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(on),
+        );
+        assert!(spawned.is_err());
+        assert_eq!(mux.hosts.unrestored, vec![record.clone()]);
+        assert!(!file.exists(), "the failed spawn wrote the session record");
+
+        mux.persist_record();
+        assert_eq!(named(&mux, &record), 1);
+        mux.shutdown();
+    }
+
     /// Undoing a restart keeps the lane it restarted for the next resume, as
     /// undoing a restore does, refused or unanswered alike; a refused new
     /// lane leaves no record.

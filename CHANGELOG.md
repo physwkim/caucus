@@ -5,6 +5,106 @@ All notable changes to caucus are recorded here. The format follows
 CLI, MCP tool surface, and keybindings may still shift between minor
 versions.
 
+## [0.14.0] — 2026-12-16
+
+Panels hand each other work as A2A tasks. The main worker delegates with
+`delegate` and hears each settled report once; any panel or outside client
+does the same over the control socket, and the assignee reports with `caucus
+task update`. A roles file can close the role set and restrict a role's tools
+for real, and a client can name the control socket, follow every lane event,
+and type only while a panel is in a given state. Claude's own hooks now count
+a Claude panel's turns, so a claude running inside a panel no longer ends the
+panel's turn, and the scroll wheel no longer reaches a panel. Run `caucus init
+--install-hook` again on every machine, since a Claude panel now starts only
+where the new hooks are installed (an ssh host installs them itself), and use
+Claude Code 2.1.246 or later, whose hooks carry the `CLAUDE_PID` caucus
+attributes them by. A 0.13 host daemon still running panels refuses this
+build until it is stopped there.
+
+### Added
+
+- **A2A tasks — `delegate`, `task_reply`, `task_cancel`, `task_get` and
+  `task_list`; the MCP surface is now twenty-one.** caucus types a `[task <id>
+  from <sender>]` message into the assignee, which reports with `caucus task
+  update <id> --state … --text …` (plus `--artifact` / `--artifact-file`),
+  from a sub-host too; each settled status reaches the delegator once, by
+  push, Stop hook or `collect_workers`. An instruction still unreported at the
+  assignee's Stop is reminded once. Tasks are written to the session's
+  `tasks/` directory, follow their panel through resume and `restart_panel`,
+  and fail when it is killed or cannot be restored.
+- **The control socket speaks A2A.** `SendMessage`, `GetTask`, `ListTasks`,
+  `CancelTask`, `SubscribeToTask` and `GetAgentCard` (Agent2Agent v1.0 method
+  names and JSON) let any panel or client delegate; a blocking `SendMessage`
+  returns when the task settles, and `subscribe_events` carries task changes
+  in the panel rows' sequence.
+- **Closed role sets and tool limits in `roles.toml`.** `closed = [...]` makes
+  those the only roles a spawn may name, with no inline `prompt` and no
+  `agent_cli` or `model` override; `main` names the main panel's role;
+  `tools`, `mcp_config` and `strict_mcp_config` pass claude's `--tools`,
+  `--mcp-config` and `--strict-mcp-config`, so such a role does not spawn on
+  codex; and `reports_via = "tool:<name>"` points a shell-less role's task
+  contract at that tool and drops its note contract.
+- **`caucus --roles-file <file>` and `caucus --sock <path>`.** The first reads
+  one file in place of both `roles.toml` layers, the second binds the control
+  socket where a client already looks for it; the session keeps both for
+  `caucus resume`.
+- **`subscribe_lane_events`** streams each lane event once it is written to
+  the panel's manifest. Manifests and lane events name the panel's host, and
+  the `subscribe_events` snapshot names the session.
+- **`send_keys` takes `if_state` / `if_role`.** The text is written only while
+  the panel meets them, checked at every write including a bracketed paste's
+  Enter; otherwise the call fails `condition_failed` with nothing written.
+- **`spawn_role` takes a `label`**, the caller's own name for the panel, kept
+  across resume, `restart_panel` and a sub-host relaunch and shown in
+  `list_panels`.
+- **`caucus doctor` shows `claude --version`**, as information only.
+
+### Changed
+
+- **Claude's hooks count a Claude panel's turns.** caucus installs a
+  `UserPromptSubmit` hook beside `Stop`, `PostCompact` and `SessionStart`, and
+  ends every text it submits to a Claude panel with a `[caucus send <id>]`
+  line. A turn opens at a prompt claude takes and ends at a Stop that reports
+  every marked send taken, instead of following the `\r`s caucus wrote. A
+  panel's mode is fixed at spawn: codex panels keep screen detection.
+- **A hook signal counts only for its panel's own claude.** Claude panels
+  start with `--session-id`, and a signal is attributed by the `CLAUDE_PID`
+  Claude Code 2.1.246 and later gives its hooks, so a nested `claude -p` no
+  longer settles its panel or moves its conversation. A panel whose claude
+  sets no `CLAUDE_PID` is reported once and left untracked; when that is main,
+  the status bar says to update claude.
+- **The turn-signal script declares a version and always exits 0.** It posts
+  through the caucus that started the panel (`CAUCUS_BIN`), falling back to
+  `caucus` by name, so an older caucus on `PATH` can no longer block a prompt
+  with exit 2. Any script of version 1 or later serves, so builds on one
+  machine share it; one from 0.13 or earlier is refused until `caucus init
+  --install-hook` replaces it.
+- **Every input to a panel goes through one queue.** A send is written whole
+  once nothing is owed before it, and waits while the user types into that
+  panel; a slash command goes to a claude only with its Enter and only when
+  it is idle; a line the user edits or takes becomes theirs, and a task whose
+  first instruction the user took fails instead of being typed twice.
+- **`broadcast` answers at once** with each panel's send as written, queued,
+  refused or failed; a later failure reaches the panel that broadcast.
+- **The scroll wheel belongs to caucus.** It no longer sends `PageUp` /
+  `PageDown` to a panel, which could take a line caucus was typing; a notch up
+  opens the scrollback pager, as tmux's wheel opens copy mode, and in the
+  pager it pages.
+
+### Fixed
+
+- **A send holding `ESC[201~` can no longer type keys into a panel.** The
+  sequence ended the bracketed paste and the rest of the text arrived as
+  keystrokes; every ESC in a pasted body is now written as `␛`.
+- **`caucus doctor`'s hook self-test passes on macOS and the BSDs.** An
+  accepted socket inherits the listener's non-blocking mode there, so a hook
+  that connected before it wrote was reported as silent.
+- **`caucus doctor` no longer hangs on a command that leaves a process
+  behind.** A process holding the command's output, such as ssh's connection
+  master or a claude wrapper's child, kept the check waiting with no limit.
+  A command is now answered 200 ms after it exits, and its process group is
+  killed then or at the deadline, keeping what it wrote.
+
 ## [0.13.0] — 2026-11-24
 
 The main worker can run sub-agent panels on other machines. Hosts listed in

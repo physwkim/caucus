@@ -23,6 +23,7 @@ struct Machine {
     old_bin: PathBuf,
     old_ran: PathBuf,
     empty: PathBuf,
+    payload: PathBuf,
 }
 
 impl Machine {
@@ -70,12 +71,15 @@ impl Machine {
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let payload = tmp.path().join("payload.json");
+        std::fs::write(&payload, PAYLOAD).unwrap();
         Self {
             _tmp: tmp,
             home,
             old_bin,
             old_ran,
             empty,
+            payload,
         }
     }
 
@@ -99,7 +103,9 @@ impl Machine {
     }
 
     /// Run `command` as Claude Code runs a hook: through the shell, the
-    /// payload on stdin, in `env` and nothing else of this process's.
+    /// payload on stdin, in `env` and nothing else of this process's. The
+    /// payload is a file, so a hook that exits without reading it is no
+    /// failed write here.
     fn run(&self, command: &str, env: &[(&str, &str)]) -> Output {
         let path = format!("{}:/usr/bin:/bin", self.old_bin.display());
         let mut cmd = Command::new("/bin/sh");
@@ -108,15 +114,13 @@ impl Machine {
             .env("PATH", path)
             .env("HOME", &self.home)
             .env("TMPDIR", &self.empty)
-            .stdin(Stdio::piped())
+            .stdin(std::fs::File::open(&self.payload).unwrap())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (key, value) in env {
             cmd.env(key, value);
         }
-        let mut child = cmd.spawn().unwrap();
-        std::io::Write::write_all(&mut child.stdin.take().unwrap(), PAYLOAD.as_bytes()).unwrap();
-        child.wait_with_output().unwrap()
+        cmd.spawn().unwrap().wait_with_output().unwrap()
     }
 
     fn old_ran(&self) -> bool {
