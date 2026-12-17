@@ -147,7 +147,15 @@ pub enum LaneEventKind {
     /// working, and caucus sent it the one reminder that instruction is owed
     /// (`docs/design.md` §13.7). Not a task transition: caucus never invents
     /// a result. Produced by `Multiplexer::remind_unreported_tasks`.
-    TaskReminded { task: String },
+    TaskReminded {
+        task: String,
+        /// How many instructions the task had when caucus reminded: the
+        /// reminder is for its first `upto`, and one that arrives while the
+        /// reminder waits to be typed is not among them. `None` only in an
+        /// event a caucus before 0.14.2 recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upto: Option<usize>,
+    },
 }
 
 /// One timestamped lane event.
@@ -196,6 +204,27 @@ mod tests {
         let s = serde_json::to_string(&ev).unwrap();
         let back: LaneEvent = serde_json::from_str(&s).unwrap();
         assert_eq!(ev, back);
+    }
+
+    /// `task_reminded` carries how many instructions it is for as `upto`;
+    /// one an older caucus wrote without it still reads back, and is written
+    /// back as it was.
+    #[test]
+    fn task_reminded_carries_upto_and_reads_one_without_it() {
+        let ev = LaneEventKind::TaskReminded {
+            task: "t".into(),
+            upto: Some(2),
+        };
+        let wire = serde_json::json!({"kind": "task_reminded", "task": "t", "upto": 2});
+        assert_eq!(serde_json::to_value(&ev).unwrap(), wire);
+        let old = serde_json::json!({"kind": "task_reminded", "task": "t"});
+        let back: LaneEventKind = serde_json::from_value(old.clone()).unwrap();
+        let unsaid = LaneEventKind::TaskReminded {
+            task: "t".into(),
+            upto: None,
+        };
+        assert_eq!(back, unsaid);
+        assert_eq!(serde_json::to_value(&back).unwrap(), old);
     }
 
     /// Every variant is written by a real production site — the invariant this
@@ -306,7 +335,10 @@ mod tests {
             },
             LaneEventKind::WorktreeCreated { path: path.clone() },
             LaneEventKind::WorktreeRemoved { path },
-            LaneEventKind::TaskReminded { task: "t".into() },
+            LaneEventKind::TaskReminded {
+                task: "t".into(),
+                upto: Some(1),
+            },
         ] {
             let (src, needle) = producer(&kind);
             assert!(

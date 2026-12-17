@@ -408,6 +408,7 @@ impl Multiplexer {
                         panel,
                         LaneEventKind::TaskReminded {
                             task: task.to_string(),
+                            upto: Some(upto),
                         },
                     );
                 }
@@ -3415,6 +3416,46 @@ mod tests {
                 1,
                 "an input-required task is not reminded"
             );
+            mux.shutdown();
+        }
+
+        /// A reminder's lane event says how many instructions it is for: those
+        /// its task had when the turn ended. A follow-up that comes while the
+        /// reminder waits to be typed is not among them, and is reminded of
+        /// on its own once a turn ends with it unreported.
+        #[tokio::test]
+        async fn a_reminder_says_how_many_instructions_it_is_for() {
+            let tmp = TempDir::new().unwrap();
+            let mut mux = mux(&tmp);
+            let worker = agent(&mut mux, "worker");
+            let task = delegate_as(&mut mux, Principal::User, worker, "do it");
+            deliver(&mut mux);
+            deliver(&mut mux);
+            stop(&mut mux, worker);
+            assert_eq!(mux.outbox.notices[&worker].len(), 1, "reminder queued");
+            let raw = task.to_string();
+            let follow_up =
+                mux.tasks
+                    .message(&raw, Principal::User, message("and this"), Utc::now());
+            mux.apply_task_delta(follow_up.unwrap());
+            let typed = mux.pump_until(|mux| {
+                deliver(mux);
+                reminders(mux, worker) == 1 && mux.tasks.undelivered().is_empty()
+            });
+            assert!(typed, "the reminder and the follow-up were not typed");
+            stop(&mut mux, worker);
+            let again = mux.pump_until(|mux| {
+                deliver(mux);
+                reminders(mux, worker) == 2
+            });
+            assert!(again, "the follow-up was not reminded of");
+            let said: Vec<_> = (mux.manifests[&worker].lane_events().iter())
+                .filter_map(|e| match &e.kind {
+                    LaneEventKind::TaskReminded { task: t, upto } if *t == raw => Some(*upto),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said, [Some(1), Some(2)]);
             mux.shutdown();
         }
 

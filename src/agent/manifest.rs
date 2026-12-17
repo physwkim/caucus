@@ -790,7 +790,11 @@ fn event_label(kind: &LaneEventKind) -> String {
         LaneEventKind::WorktreeRemoved { path } => {
             format!("worktree_removed ({})", path.display())
         }
-        LaneEventKind::TaskReminded { task } => format!("task_reminded ({task})"),
+        LaneEventKind::TaskReminded {
+            task,
+            upto: Some(upto),
+        } => format!("task_reminded ({task}, upto {upto})"),
+        LaneEventKind::TaskReminded { task, upto: None } => format!("task_reminded ({task})"),
     }
 }
 
