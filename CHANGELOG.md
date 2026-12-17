@@ -5,6 +5,24 @@ All notable changes to caucus are recorded here. The format follows
 CLI, MCP tool surface, and keybindings may still shift between minor
 versions.
 
+## [0.14.2] — 2026-12-17
+
+A client that follows lane events can now tell which instructions a
+reminder covers: `task_reminded` carries `upto`, the count its task had when
+caucus decided to remind, so a follow-up that arrives meanwhile is no longer
+mistaken for one the reminder already covered.
+
+### Added
+
+- **`task_reminded` says how many instructions it is for.** The lane event
+  carries `upto`, the number of instructions its task had when the turn
+  ended and caucus decided to remind; one that arrives while the reminder
+  waits to be typed is not among them. Task changes come on another stream,
+  so a client that counted the task's instructions with `GetTask` once the
+  reminder reached it could count that later one too, and take a follow-up
+  for something the reminder covered. Events recorded before this version
+  have no `upto`.
+
 ## [0.14.1] — 2026-12-17
 
 A client that types into a panel can now leave main out of it: `send_keys`

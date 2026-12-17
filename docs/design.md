@@ -1500,10 +1500,11 @@ enum LaneEventKind {
                        // 상태 전이 없음, settle 의미론 없음
     WorktreeCreated { path: PathBuf },       // Multiplexer::spawn_panel_inner
     WorktreeRemoved { path: PathBuf },       // worktree::cleanup::record_removals
-    TaskReminded { task: String },
+    TaskReminded { task: String, upto: Option<usize> },
                        // Multiplexer::remind_unreported_tasks — 맡은 A2A Task를
                        // 보고 없이 둔 채 턴을 끝내 리마인더를 보냄 (§13.7).
-                       // Task 상태 전이 아님
+                       // Task 상태 전이 아님. upto는 그 리마인더가 다루는 지시의
+                       // 수(0.14.2 전 caucus가 남긴 것에는 없음)
 }
 ```
 
@@ -2553,8 +2554,12 @@ Task가 바뀌면 그 순간 `subscribe_events` 피드에 한 줄이 나간다. 
 쓰인 변화만 나간다. 구독 전 변화는 재생하지 않는다: 다시 붙는 구독자는 먼저 구독하고 그다음
 `ListTasks{statusTimestampAfter}`로 놓친 Task를 읽는다.
 
-리마인더(13.7)는 상태 전이가 아니므로 맡은 패널의 lane event `task_reminded {task}`로 남는다
-(`subscribe_lane_events`).
+리마인더(13.7)는 상태 전이가 아니므로 맡은 패널의 lane event `task_reminded {task, upto}`로 남는다
+(`subscribe_lane_events`). `upto`는 caucus가 리마인더를 정한 때(턴이 끝난 때) 그 Task가 가진 지시의
+수다: 리마인더는 처음 `upto`개의 지시에 대한 것이고, 리마인더가 타이핑을 기다리는 사이 온 지시는
+들지 않는다. Task 기록은 다른 스트림(`subscribe_events`)으로 오므로, 구독자가 리마인더를 받은 뒤
+`GetTask`로 지시를 세면 그 사이 온 지시까지 센다 — 리마인더 뒤에 지시가 왔는지는 `upto`로 판단한다.
+0.14.2 전 caucus의 `task_reminded`에는 `upto`가 없다.
 
 ### 13.7 전달과 깨우기
 
@@ -2628,7 +2633,7 @@ UTF-8 text part로 담는다(`filename`, 확장자로 정한 `mediaType`).
 **리마인더.** 패널의 턴이 Stop 신호로 진짜로 끝났을 때(미결 프롬프트 0, I-9) 그 패널에 맡겨져 envelope이 전달된
 Task가 아직 SUBMITTED·WORKING이면 — 정착하는 보고 없이 턴을 끝낸 것이다 — 리마인더 envelope 하나를
 보낸다. Task마다 지시(새 Task 또는 이어지는 메시지) 하나에 한 번뿐이다: 큐에 기다리는 동안 다시 넣지
-않고, send가 쓰인 뒤에 Task 파일의 리마인더 표시와 `task_reminded`를 기록한다.
+않고, send가 쓰인 뒤에 Task 파일의 리마인더 표시와 `task_reminded`(그 지시 수 `upto`와 함께)를 기록한다.
 리마인더의 글은 보낼 때 쓴다: 큐에서 기다리는 사이 Task가 정착했거나 다른 패널로 옮겨 갔으면 보내지
 않고 버린다(`Notice::Reminder`) — 이미 닫힌 Task를 보고하라고 하지 않게.
 자기가 맡긴 Task가 아직 정착하지 않은(SUBMITTED·WORKING) 패널은 그것을 기다리는 중이므로 리마인더를 받지 않는다(맡긴 Task가 입력·승인을 물으면 그쪽이 이 패널을 기다리는 것이므로 리마인더를 막지 않는다). caucus는 결과를
