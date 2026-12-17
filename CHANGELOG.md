@@ -5,7 +5,12 @@ All notable changes to caucus are recorded here. The format follows
 CLI, MCP tool surface, and keybindings may still shift between minor
 versions.
 
-## [Unreleased]
+## [0.14.2] — 2026-12-17
+
+A client that follows lane events can now tell which instructions a
+reminder covers: `task_reminded` carries `upto`, the count its task had when
+caucus decided to remind, so a follow-up that arrives meanwhile is no longer
+mistaken for one the reminder already covered.
 
 ### Added
 
